@@ -1,0 +1,434 @@
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "cjs"
+}
+datasource db {
+  provider = "postgresql"
+}
+
+enum TenantVertical {
+  GENERIC
+  HEALTHCARE
+  LEGAL
+  ACCOUNTING
+  REAL_ESTATE
+  EDUCATION
+  LOGISTICS
+}
+
+enum TenantStatus {
+  ACTIVE
+  INACTIVE
+  SUSPENDED
+}
+
+enum UserStatus {
+  ACTIVE
+  INACTIVE
+  INVITED
+}
+
+enum DocumentStatus {
+  PENDING
+  PROCESSING
+  PROCESSED
+  FAILED
+  ARCHIVED
+}
+
+enum ConversationChannel {
+  WEB
+  WHATSAPP
+  EMAIL
+  INTERNAL
+}
+
+enum MessageSenderType {
+  USER
+  CONTACT
+  AGENT
+  SYSTEM
+}
+
+enum ApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  CANCELED
+}
+
+model Tenant {
+  id        String       @id @default(uuid()) @db.Uuid
+  name      String
+  slug      String       @unique
+  vertical  TenantVertical @default(GENERIC)
+  status    TenantStatus @default(ACTIVE)
+
+  users         User[]
+  roles         Role[]
+  permissions   Permission[]
+  contacts      Contact[]
+  professionals Professional[]
+  cases         CaseRecord[]
+  events        Event[]
+  documents     Document[]
+  conversations Conversation[]
+  agents        Agent[]
+  approvals     Approval[]
+  auditLogs     AuditLog[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("tenants")
+}
+
+model User {
+  id           String     @id @default(uuid()) @db.Uuid
+  tenantId     String     @db.Uuid
+  name         String
+  email        String
+  passwordHash String?
+  status       UserStatus @default(ACTIVE)
+
+  tenant     Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  roles      UserRole[]
+  auditLogs  AuditLog[]
+  messages   Message[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([tenantId, email])
+  @@index([tenantId])
+  @@map("users")
+}
+
+model Role {
+  id          String @id @default(uuid()) @db.Uuid
+  tenantId    String @db.Uuid
+  name        String
+  description String?
+
+  tenant      Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  users       UserRole[]
+  permissions RolePermission[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([tenantId, name])
+  @@index([tenantId])
+  @@map("roles")
+}
+
+model Permission {
+  id          String @id @default(uuid()) @db.Uuid
+  tenantId    String @db.Uuid
+  key         String
+  description String?
+
+  tenant Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  roles  RolePermission[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([tenantId, key])
+  @@index([tenantId])
+  @@map("permissions")
+}
+
+model UserRole {
+  userId String @db.Uuid
+  roleId String @db.Uuid
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role Role @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@id([userId, roleId])
+  @@map("user_roles")
+}
+
+model RolePermission {
+  roleId       String @db.Uuid
+  permissionId String @db.Uuid
+
+  role       Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@id([roleId, permissionId])
+  @@map("role_permissions")
+}
+
+model Contact {
+  id             String  @id @default(uuid()) @db.Uuid
+  tenantId       String  @db.Uuid
+  name           String
+  email          String?
+  phone          String?
+  documentNumber String?
+  metadata       Json?
+
+  tenant        Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  cases         CaseRecord[]
+  events        Event[]
+  documents     Document[]
+  conversations Conversation[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([tenantId])
+  @@index([tenantId, email])
+  @@index([tenantId, phone])
+  @@map("contacts")
+}
+
+model Professional {
+  id       String  @id @default(uuid()) @db.Uuid
+  tenantId String  @db.Uuid
+  name     String
+  email    String?
+  phone    String?
+  metadata Json?
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  events Event[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([tenantId])
+  @@map("professionals")
+}
+
+model CaseRecord {
+  id        String  @id @default(uuid()) @db.Uuid
+  tenantId  String  @db.Uuid
+  contactId String? @db.Uuid
+  title     String
+  status    String  @default("open")
+  metadata  Json?
+
+  tenant    Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  contact   Contact?  @relation(fields: [contactId], references: [id], onDelete: SetNull)
+  events    Event[]
+  documents Document[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([tenantId])
+  @@index([tenantId, contactId])
+  @@map("cases")
+}
+
+model Event {
+  id             String   @id @default(uuid()) @db.Uuid
+  tenantId       String   @db.Uuid
+  contactId      String?  @db.Uuid
+  caseId         String?  @db.Uuid
+  professionalId String?  @db.Uuid
+  title          String
+  type           String?
+  startsAt       DateTime
+  endsAt         DateTime?
+  status         String   @default("scheduled")
+  metadata       Json?
+
+  tenant       Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  contact      Contact?      @relation(fields: [contactId], references: [id], onDelete: SetNull)
+  caseRecord   CaseRecord?   @relation(fields: [caseId], references: [id], onDelete: SetNull)
+  professional Professional? @relation(fields: [professionalId], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([tenantId])
+  @@index([tenantId, startsAt])
+  @@map("events")
+}
+
+model Document {
+  id           String         @id @default(uuid()) @db.Uuid
+  tenantId     String         @db.Uuid
+  contactId    String?        @db.Uuid
+  caseId       String?        @db.Uuid
+  title        String
+  documentType String
+  storageUrl   String?
+  status       DocumentStatus @default(PENDING)
+  metadata     Json?
+
+  tenant     Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  contact    Contact?        @relation(fields: [contactId], references: [id], onDelete: SetNull)
+  caseRecord CaseRecord?     @relation(fields: [caseId], references: [id], onDelete: SetNull)
+  chunks     DocumentChunk[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([tenantId])
+  @@index([tenantId, documentType])
+  @@map("documents")
+}
+
+model DocumentChunk {
+  id         String @id @default(uuid()) @db.Uuid
+  tenantId   String @db.Uuid
+  documentId String @db.Uuid
+  content    String
+  metadata   Json?
+
+  document Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([tenantId])
+  @@index([documentId])
+  @@map("document_chunks")
+}
+
+model Conversation {
+  id        String              @id @default(uuid()) @db.Uuid
+  tenantId  String              @db.Uuid
+  contactId String?             @db.Uuid
+  channel   ConversationChannel @default(WEB)
+  status    String              @default("open")
+  metadata  Json?
+
+  tenant   Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  contact  Contact?  @relation(fields: [contactId], references: [id], onDelete: SetNull)
+  messages Message[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([tenantId])
+  @@index([tenantId, contactId])
+  @@map("conversations")
+}
+
+model Message {
+  id              String            @id @default(uuid()) @db.Uuid
+  conversationId  String            @db.Uuid
+  userId          String?           @db.Uuid
+  senderType      MessageSenderType
+  content         String
+  metadata        Json?
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  user         User?        @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+
+  @@index([conversationId])
+  @@map("messages")
+}
+
+model Agent {
+  id              String  @id @default(uuid()) @db.Uuid
+  tenantId        String  @db.Uuid
+  name            String
+  agentType       String
+  vertical        TenantVertical @default(GENERIC)
+  instructions    String?
+  allowedTools    Json?
+  forbiddenActions Json?
+  approvalRules   Json?
+  status          String  @default("active")
+
+  tenant    Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  runs      AgentRun[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([tenantId])
+  @@map("agents")
+}
+
+model AgentRun {
+  id             String  @id @default(uuid()) @db.Uuid
+  agentId        String  @db.Uuid
+  conversationId String? @db.Uuid
+  input          Json?
+  output         Json?
+  status         String  @default("created")
+  model          String?
+  tokensUsed     Int?
+  cost           Decimal?
+  latencyMs      Int?
+
+  agent     Agent      @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  toolCalls ToolCall[]
+  approvals Approval[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([agentId])
+  @@map("agent_runs")
+}
+
+model ToolCall {
+  id        String @id @default(uuid()) @db.Uuid
+  agentRunId String @db.Uuid
+  toolName  String
+  input     Json?
+  output    Json?
+  status    String @default("created")
+
+  agentRun AgentRun @relation(fields: [agentRunId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@index([agentRunId])
+  @@map("tool_calls")
+}
+
+model Approval {
+  id          String         @id @default(uuid()) @db.Uuid
+  tenantId    String         @db.Uuid
+  agentRunId  String?        @db.Uuid
+  requestedBy String?
+  approvedBy  String?
+  status      ApprovalStatus @default(PENDING)
+  reason      String?
+  metadata    Json?
+
+  tenant   Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  agentRun AgentRun? @relation(fields: [agentRunId], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([tenantId])
+  @@map("approvals")
+}
+
+model AuditLog {
+  id           String @id @default(uuid()) @db.Uuid
+  tenantId     String @db.Uuid
+  userId       String? @db.Uuid
+  action       String
+  resourceType String?
+  resourceId   String?
+  metadata     Json?
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  user   User?  @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+
+  @@index([tenantId])
+  @@index([tenantId, action])
+  @@map("audit_logs")
+}

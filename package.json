@@ -7,9 +7,14 @@
     "dev:web": "pnpm --filter web dev",
     "build:web": "pnpm --filter web build",
     "lint:web": "pnpm --filter web lint",
-
     "dev:api": "pnpm --filter api start:dev",
     "build:api": "pnpm --filter api build",
     "test:api": "pnpm --filter api test"
-  }
+  },
+  "devDependencies": {
+    "dotenv": "^17.4.2"
+  },
+  "prisma": {
+  "seed": "tsx prisma/seed.ts"
+}
 }
