@@ -78,6 +78,7 @@ model Tenant {
   agents        Agent[]
   approvals     Approval[]
   auditLogs     AuditLog[]
+  notifications Notification[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -435,4 +436,22 @@ model AuditLog {
   @@index([tenantId])
   @@index([tenantId, action])
   @@map("audit_logs")
+}
+
+model Notification {
+  id       String  @id @default(uuid()) @db.Uuid
+  tenantId String  @db.Uuid
+  type     String
+  title    String
+  body     String
+  read     Boolean @default(false)
+  metadata Json?
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@index([tenantId])
+  @@index([tenantId, read])
+  @@map("notifications")
 }

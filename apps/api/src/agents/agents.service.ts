@@ -1,6 +1,7 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { AiServiceService } from '../ai-service/ai-service.service';
+import { NotificationsService } from '../notifications/notifications.service';
 import { ApprovalStatus, TenantVertical } from '../generated/prisma/enums';
 import { CreateAgentDto } from './dto/create-agent.dto';
 import * as uuid from 'node:crypto';
@@ -27,6 +28,7 @@ export class AgentsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly aiService: AiServiceService,
+    private readonly notificationsService: NotificationsService,
   ) {}
 
   async list(tenantId: string) {
@@ -182,6 +184,21 @@ export class AgentsService {
           },
         },
       });
+      await this.notificationsService.create(
+        tenantId,
+        'approval_requested',
+        'Aprovação solicitada',
+        `Agente ${agentRecord.name} requer revisão humana antes do envio.`,
+        { agentRunId: agentRun.id, agentName: agentRecord.name },
+      );
+    } else {
+      await this.notificationsService.create(
+        tenantId,
+        'agent_completed',
+        'Agente concluiu',
+        `${agentRecord.name} finalizou a execução com sucesso.`,
+        { agentRunId: agentRun.id, agentName: agentRecord.name },
+      );
     }
 
     return {
