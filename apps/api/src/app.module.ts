@@ -19,6 +19,7 @@ import { PrismaModule } from './prisma/prisma.module';
 import { EventsModule } from './events/events.module';
 import { NotificationsModule } from './notifications/notifications.module';
 import { TenantsModule } from './tenants/tenants.module';
+import { UsersModule } from './users/users.module';
 
 @Module({
   imports: [
@@ -43,6 +44,7 @@ import { TenantsModule } from './tenants/tenants.module';
     DashboardModule,
     EventsModule,
     NotificationsModule,
+    UsersModule,
   ],
   providers: [
     {
