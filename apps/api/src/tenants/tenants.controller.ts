@@ -1,14 +1,33 @@
-import { Controller, Get } from '@nestjs/common';
-import { ApiTags } from '@nestjs/swagger';
+import { Body, Controller, Get, Patch, Request } from '@nestjs/common';
+import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { TenantsService } from './tenants.service';
 
 @ApiTags('Tenants')
-@Controller('tenants')
+@ApiBearerAuth()
+@Controller()
 export class TenantsController {
   constructor(private readonly tenantsService: TenantsService) {}
 
-  @Get()
+  @Get('tenants')
   findAll() {
     return this.tenantsService.findAll();
+  }
+
+  @Get('tenant/settings')
+  getSettings(@Request() req: { user: { tenantId: string } }) {
+    return this.tenantsService.getSettings(req.user.tenantId);
+  }
+
+  @Patch('tenant/settings')
+  updateSettings(
+    @Body() body: Record<string, unknown>,
+    @Request() req: { user: { tenantId: string } },
+  ) {
+    return this.tenantsService.updateSettings(req.user.tenantId, body);
+  }
+
+  @Get('vertical-packs')
+  listPacks() {
+    return this.tenantsService.listVerticalPacks();
   }
 }

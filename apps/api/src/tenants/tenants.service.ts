@@ -1,15 +1,115 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+
+interface TenantMeta {
+  toneOfVoice?: string;
+  businessHours?: string;
+  approvalThreshold?: 'low' | 'medium' | 'high';
+  enabledChannels?: { whatsapp: boolean; email: boolean; calendar: boolean };
+}
+
+const VERTICAL_PACKS = [
+  {
+    vertical: 'healthcare',
+    label: 'Healthcare',
+    description: 'Recepção, agenda, pré-consulta, documentação clínica e follow-up.',
+    agents: ['Recepção', 'Pré-consulta', 'Follow-up', 'Compliance'],
+    documentTypes: ['Anamnese', 'Protocolo', 'Termo', 'Exame', 'Orientação'],
+    safetyRules: ['Não diagnosticar', 'Não prescrever', 'Não interpretar exame autonomamente', 'Aprovação humana para resposta clínica'],
+  },
+  {
+    vertical: 'legal',
+    label: 'Legal',
+    description: 'Triagem jurídica, contratos, prazos e andamentos.',
+    agents: ['Triagem', 'Contratos', 'Prazos', 'Compliance'],
+    documentTypes: ['Procuração', 'Petição', 'Contrato', 'Parecer'],
+    safetyRules: ['Não garantir resultado', 'Não inventar jurisprudência', 'Exigir revisão de advogado'],
+  },
+  {
+    vertical: 'accounting',
+    label: 'Accounting',
+    description: 'Obrigações, documentos fiscais e calendário tributário.',
+    agents: ['Atendimento', 'Obrigações', 'Documentos'],
+    documentTypes: ['Nota', 'Guia', 'Relatório'],
+    safetyRules: ['Não emitir parecer fiscal sem revisão', 'Não acessar dados sem permissão'],
+  },
+  {
+    vertical: 'real_estate',
+    label: 'Real Estate',
+    description: 'Captação, visitas e documentação imobiliária.',
+    agents: ['Atendimento', 'Agenda de visitas', 'Documentos'],
+    documentTypes: ['Proposta', 'Contrato', 'Vistoria'],
+    safetyRules: ['Não negociar valor sem aprovação', 'Não comprometer disponibilidade sem confirmar'],
+  },
+  {
+    vertical: 'education',
+    label: 'Education',
+    description: 'Matrículas, comunicação com alunos/responsáveis e materiais.',
+    agents: ['Atendimento', 'Matrículas', 'Acadêmico'],
+    documentTypes: ['Matrícula', 'Boletim', 'Comunicado'],
+    safetyRules: ['Proteger dados de menores', 'Não divulgar nota sem autorização'],
+  },
+];
 
 @Injectable()
 export class TenantsService {
   constructor(private readonly prisma: PrismaService) {}
 
   findAll() {
-    return this.prisma.tenant.findMany({
-      orderBy: {
-        createdAt: 'desc',
+    return this.prisma.tenant.findMany({ orderBy: { createdAt: 'desc' } });
+  }
+
+  async getSettings(tenantId: string) {
+    const tenant = await this.prisma.tenant.findUnique({ where: { id: tenantId } });
+    if (!tenant) throw new NotFoundException('Tenant não encontrado');
+    const meta = (tenant.metadata ?? {}) as TenantMeta;
+    return {
+      id: tenant.id,
+      name: tenant.name,
+      slug: tenant.slug,
+      vertical: tenant.vertical.toLowerCase(),
+      toneOfVoice: meta.toneOfVoice ?? '',
+      businessHours: meta.businessHours ?? 'Seg–Sex 08:00–18:00',
+      approvalThreshold: meta.approvalThreshold ?? 'medium',
+      enabledChannels: meta.enabledChannels ?? { whatsapp: false, email: false, calendar: false },
+    };
+  }
+
+  async updateSettings(tenantId: string, patch: Partial<TenantMeta> & { name?: string; slug?: string }) {
+    const tenant = await this.prisma.tenant.findUnique({ where: { id: tenantId } });
+    if (!tenant) throw new NotFoundException('Tenant não encontrado');
+    const currentMeta = (tenant.metadata ?? {}) as TenantMeta;
+    const newMeta: TenantMeta = {
+      ...currentMeta,
+      ...(patch.toneOfVoice !== undefined && { toneOfVoice: patch.toneOfVoice }),
+      ...(patch.businessHours !== undefined && { businessHours: patch.businessHours }),
+      ...(patch.approvalThreshold !== undefined && { approvalThreshold: patch.approvalThreshold }),
+      ...(patch.enabledChannels !== undefined && { enabledChannels: patch.enabledChannels }),
+    };
+    const updated = await this.prisma.tenant.update({
+      where: { id: tenantId },
+      data: {
+        ...(patch.name !== undefined && { name: patch.name }),
+        ...(patch.slug !== undefined && { slug: patch.slug }),
+        // JSON.parse(JSON.stringify(...)) yields `any`, satisfying Prisma's InputJsonValue
+        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
+        metadata: JSON.parse(JSON.stringify(newMeta)),
       },
     });
+    const meta = (updated.metadata ?? {}) as TenantMeta;
+    return {
+      id: updated.id,
+      name: updated.name,
+      slug: updated.slug,
+      vertical: updated.vertical.toLowerCase(),
+      toneOfVoice: meta.toneOfVoice ?? '',
+      businessHours: meta.businessHours ?? 'Seg–Sex 08:00–18:00',
+      approvalThreshold: meta.approvalThreshold ?? 'medium',
+      enabledChannels: meta.enabledChannels ?? { whatsapp: false, email: false, calendar: false },
+    };
+  }
+
+  listVerticalPacks() {
+    return VERTICAL_PACKS;
   }
 }

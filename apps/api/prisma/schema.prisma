@@ -64,6 +64,7 @@ model Tenant {
   slug      String       @unique
   vertical  TenantVertical @default(GENERIC)
   status    TenantStatus @default(ACTIVE)
+  metadata  Json?
 
   users         User[]
   roles         Role[]

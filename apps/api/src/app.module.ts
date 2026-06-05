@@ -10,6 +10,7 @@ import { validateEnv } from './common/env.validation';
 import { ContactsModule } from './contacts/contacts.module';
 import { DatabaseModule } from './database/database.module';
 import { AgentsModule } from './agents/agents.module';
+import { DashboardModule } from './dashboard/dashboard.module';
 import { ApprovalsModule } from './approvals/approvals.module';
 import { ConversationsModule } from './conversations/conversations.module';
 import { DocumentsModule } from './documents/documents.module';
@@ -37,6 +38,7 @@ import { TenantsModule } from './tenants/tenants.module';
     ConversationsModule,
     AgentsModule,
     ApprovalsModule,
+    DashboardModule,
   ],
   providers: [
     {
