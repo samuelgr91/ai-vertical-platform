@@ -1,9 +1,20 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
+import { APP_GUARD } from '@nestjs/core';
+import { AiServiceModule } from './ai-service/ai-service.module';
+import { AuthModule } from './auth/auth.module';
+import { StorageModule } from './storage/storage.module';
+import { JwtAuthGuard } from './auth/guards/jwt-auth.guard';
+import { CasesModule } from './cases/cases.module';
 import { validateEnv } from './common/env.validation';
+import { ContactsModule } from './contacts/contacts.module';
+import { DatabaseModule } from './database/database.module';
+import { AgentsModule } from './agents/agents.module';
+import { ApprovalsModule } from './approvals/approvals.module';
+import { ConversationsModule } from './conversations/conversations.module';
+import { DocumentsModule } from './documents/documents.module';
 import { HealthModule } from './health/health.module';
 import { PrismaModule } from './prisma/prisma.module';
-import { DatabaseModule } from './database/database.module';
 import { TenantsModule } from './tenants/tenants.module';
 
 @Module({
@@ -14,9 +25,24 @@ import { TenantsModule } from './tenants/tenants.module';
       envFilePath: '.env',
     }),
     PrismaModule,
+    StorageModule,
+    AuthModule,
+    AiServiceModule,
     HealthModule,
     DatabaseModule,
     TenantsModule,
+    ContactsModule,
+    CasesModule,
+    DocumentsModule,
+    ConversationsModule,
+    AgentsModule,
+    ApprovalsModule,
+  ],
+  providers: [
+    {
+      provide: APP_GUARD,
+      useClass: JwtAuthGuard,
+    },
   ],
 })
 export class AppModule {}

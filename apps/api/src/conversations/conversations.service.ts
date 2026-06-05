@@ -1,0 +1,139 @@
+import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { MessageSenderType } from '../generated/prisma/enums';
+import { PrismaService } from '../prisma/prisma.service';
+import { AiServiceService, RagSource } from '../ai-service/ai-service.service';
+import { CreateConversationDto } from './dto/create-conversation.dto';
+
+interface MessageMeta {
+  agent?: string;
+  sources?: { documentId: string; title: string; score: number }[];
+}
+
+@Injectable()
+export class ConversationsService {
+  private readonly logger = new Logger(ConversationsService.name);
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly aiService: AiServiceService,
+  ) {}
+
+  async listThreads(tenantId: string) {
+    const convs = await this.prisma.conversation.findMany({
+      where: { tenantId, status: 'open' },
+      include: { _count: { select: { messages: true } }, messages: { orderBy: { createdAt: 'desc' }, take: 1 } },
+      orderBy: { updatedAt: 'desc' },
+    });
+
+    return convs.map((c) => {
+      const meta = (c.metadata ?? {}) as Record<string, unknown>;
+      const lastMsg = c.messages[0];
+      return {
+        id: c.id,
+        title: (meta.title as string) ?? `Conversa ${c.createdAt.toLocaleDateString('pt-BR')}`,
+        updatedAt: c.updatedAt.toISOString(),
+        messageCount: c._count.messages,
+        lastMessage: lastMsg ? (lastMsg.content.slice(0, 80)) : null,
+      };
+    });
+  }
+
+  async createThread(tenantId: string, dto: CreateConversationDto) {
+    const conv = await this.prisma.conversation.create({
+      data: {
+        tenantId,
+        contactId: dto.contactId,
+        channel: 'WEB',
+        status: 'open',
+        metadata: { title: dto.title ?? 'Nova conversa' },
+      },
+    });
+
+    return {
+      id: conv.id,
+      title: dto.title ?? 'Nova conversa',
+      updatedAt: conv.updatedAt.toISOString(),
+      messageCount: 0,
+      lastMessage: null,
+    };
+  }
+
+  async getMessages(tenantId: string, conversationId: string) {
+    const conv = await this.prisma.conversation.findFirst({ where: { id: conversationId, tenantId } });
+    if (!conv) throw new NotFoundException('Conversa não encontrada');
+
+    const msgs = await this.prisma.message.findMany({
+      where: { conversationId },
+      orderBy: { createdAt: 'asc' },
+    });
+
+    return msgs.map((m) => this.toMessageResponse(m));
+  }
+
+  async sendMessage(tenantId: string, conversationId: string, userId: string, content: string) {
+    const conv = await this.prisma.conversation.findFirst({ where: { id: conversationId, tenantId } });
+    if (!conv) throw new NotFoundException('Conversa não encontrada');
+
+    // Persist user message
+    await this.prisma.message.create({
+      data: { conversationId, userId, senderType: MessageSenderType.USER, content },
+    });
+
+    // Call RAG → get AI reply
+    let replyContent = '';
+    let sources: RagSource[] = [];
+    let model = 'unknown';
+
+    try {
+      const ragResult = await this.aiService.queryRag(content, tenantId);
+      replyContent = ragResult.answer;
+      sources = ragResult.sources;
+      model = ragResult.model;
+    } catch (err: unknown) {
+      this.logger.warn('RAG query failed, falling back to generic reply', err);
+      replyContent = 'Não foi possível processar sua pergunta no momento. Tente novamente em instantes.';
+    }
+
+    const meta: MessageMeta = {
+      agent: 'Assistente IA',
+      sources: sources.map((s) => ({ documentId: s.document_id, title: s.title, score: s.score })),
+    };
+
+    const agentMsg = await this.prisma.message.create({
+      data: {
+        conversationId,
+        senderType: MessageSenderType.AGENT,
+        content: replyContent,
+        metadata: meta as object,
+      },
+    });
+
+    // Update conversation timestamp
+    await this.prisma.conversation.update({
+      where: { id: conversationId },
+      data: { updatedAt: new Date() },
+    });
+
+    return this.toMessageResponse(agentMsg);
+  }
+
+  private toMessageResponse(m: {
+    id: string;
+    senderType: MessageSenderType;
+    content: string;
+    metadata: unknown;
+    createdAt: Date;
+  }) {
+    const meta = (m.metadata ?? {}) as MessageMeta;
+    const role: 'user' | 'assistant' = m.senderType === MessageSenderType.USER ? 'user' : 'assistant';
+
+    return {
+      id: m.id,
+      role,
+      content: m.content,
+      createdAt: m.createdAt.toISOString(),
+      agent: meta.agent,
+      sources: meta.sources?.map((s) => ({ documentId: s.documentId, title: s.title })) ?? [],
+    };
+  }
+}

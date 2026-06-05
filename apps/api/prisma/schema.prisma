@@ -280,11 +280,14 @@ model Document {
 }
 
 model DocumentChunk {
-  id         String @id @default(uuid()) @db.Uuid
-  tenantId   String @db.Uuid
-  documentId String @db.Uuid
-  content    String
-  metadata   Json?
+  id           String @id @default(uuid()) @db.Uuid
+  tenantId     String @db.Uuid
+  documentId   String @db.Uuid
+  chunkIndex   Int    @default(0)
+  content      String
+  metadata     Json?
+  /// pgvector embedding — managed via raw SQL, not Prisma migrations
+  embedding    Unsupported("vector(1536)")?
 
   document Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
 

@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:16
+    image: pgvector/pgvector:pg16
     container_name: ai_vertical_postgres
     restart: unless-stopped
     environment:
@@ -11,12 +11,30 @@ services:
       - "5433:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+
   redis:
     image: redis:7
     container_name: ai_vertical_redis
     restart: unless-stopped
     ports:
       - "6379:6379"
+
+  ai-service:
+    build:
+      context: ./apps/ai-service
+      dockerfile: Dockerfile
+    container_name: ai_vertical_ai_service
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      AI_SERVICE_HOST: "0.0.0.0"
+      AI_SERVICE_PORT: "8000"
+      CORE_API_URL: "http://host.docker.internal:3000/api"
+    depends_on:
+      - postgres
 
 volumes:
   postgres_data:
