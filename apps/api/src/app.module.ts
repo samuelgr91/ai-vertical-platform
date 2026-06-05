@@ -16,6 +16,7 @@ import { ConversationsModule } from './conversations/conversations.module';
 import { DocumentsModule } from './documents/documents.module';
 import { HealthModule } from './health/health.module';
 import { PrismaModule } from './prisma/prisma.module';
+import { EventsModule } from './events/events.module';
 import { TenantsModule } from './tenants/tenants.module';
 
 @Module({
@@ -39,6 +40,7 @@ import { TenantsModule } from './tenants/tenants.module';
     AgentsModule,
     ApprovalsModule,
     DashboardModule,
+    EventsModule,
   ],
   providers: [
     {
