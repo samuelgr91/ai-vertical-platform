@@ -54,6 +54,56 @@ export class ContactsService {
     return this.toResponse(contact);
   }
 
+  async findProfile(tenantId: string, id: string) {
+    const contact = await this.prisma.contact.findFirst({ where: { id, tenantId } });
+    if (!contact) throw new NotFoundException('Contato não encontrado');
+
+    const [cases, events, conversations, documents] = await Promise.all([
+      this.prisma.caseRecord.findMany({
+        where: { tenantId, contactId: id },
+        orderBy: { updatedAt: 'desc' },
+        take: 10,
+      }),
+      this.prisma.event.findMany({
+        where: { tenantId, contactId: id, status: { not: 'cancelled' } },
+        orderBy: { startsAt: 'asc' },
+        take: 10,
+      }),
+      this.prisma.conversation.findMany({
+        where: { tenantId, contactId: id },
+        include: { _count: { select: { messages: true } } },
+        orderBy: { updatedAt: 'desc' },
+        take: 5,
+      }),
+      this.prisma.document.findMany({
+        where: { tenantId, contactId: id },
+        orderBy: { createdAt: 'desc' },
+        take: 10,
+      }),
+    ]);
+
+    const meta = (contact.metadata ?? {}) as Record<string, unknown>;
+    return {
+      contact: {
+        id: contact.id,
+        name: contact.name,
+        email: contact.email ?? '',
+        phone: contact.phone ?? '',
+        documentNumber: contact.documentNumber ?? '',
+        tags: Array.isArray(meta.tags) ? (meta.tags as string[]) : [],
+        createdAt: contact.createdAt.toISOString(),
+        lastInteractionAt: (meta.lastInteractionAt as string | null) ?? null,
+      },
+      cases: cases.map((c) => {
+        const m = (c.metadata ?? {}) as Record<string, unknown>;
+        return { id: c.id, title: c.title, status: c.status, priority: (m.priority as string) ?? 'medium', updatedAt: c.updatedAt.toISOString() };
+      }),
+      events: events.map((e) => ({ id: e.id, title: e.title, type: e.type ?? 'consulta', startsAt: e.startsAt.toISOString(), status: e.status })),
+      conversations: conversations.map((cv) => ({ id: cv.id, channel: cv.channel.toLowerCase(), status: cv.status, messageCount: cv._count.messages, updatedAt: cv.updatedAt.toISOString() })),
+      documents: documents.map((d) => ({ id: d.id, title: d.title, documentType: d.documentType, status: d.status.toLowerCase(), createdAt: d.createdAt.toISOString() })),
+    };
+  }
+
   async remove(tenantId: string, id: string) {
     await this.findOne(tenantId, id);
     await this.prisma.contact.delete({ where: { id } });

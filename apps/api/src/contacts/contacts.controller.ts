@@ -30,6 +30,11 @@ export class ContactsController {
     return this.contactsService.findOne(user.tenantId, id);
   }
 
+  @Get(':id/profile')
+  findProfile(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
+    return this.contactsService.findProfile(user.tenantId, id);
+  }
+
   @Post()
   create(@CurrentUser() user: JwtPayload, @Body() dto: CreateContactDto) {
     return this.contactsService.create(user.tenantId, dto);
