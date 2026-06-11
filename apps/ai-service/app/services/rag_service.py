@@ -193,27 +193,37 @@ async def search_similar_hybrid(
 
     half_k = max(top_k // 2, 2)
 
+    # Validate tenant_id is a plausible UUID before querying
+    import re as _re
+    _uuid_re = _re.compile(r'^[0-9a-f-]{32,36}$', _re.I)
+    valid_tenant = bool(tenant_id and _uuid_re.match(tenant_id.replace('-', '')))
+
     try:
         async with pool.acquire() as conn:
-            # Tenant-specific chunks
-            tenant_rows = await conn.fetch(
-                """
-                SELECT dc."documentId",
-                       '[CLÍNICA] ' || d.title AS title,
-                       dc."chunkIndex",
-                       dc.content,
-                       1 - (dc.embedding <=> $1::vector) AS score
-                FROM   document_chunks dc
-                JOIN   documents d ON d.id = dc."documentId"
-                WHERE  dc."tenantId" = $2
-                  AND  dc.embedding IS NOT NULL
-                ORDER  BY dc.embedding <=> $1::vector
-                LIMIT  $3
-                """,
-                Vector(query_embedding),
-                tenant_id,
-                half_k,
-            )
+            # Tenant-specific chunks (skip if tenant_id invalid)
+            tenant_rows = []
+            if valid_tenant:
+                try:
+                    tenant_rows = await conn.fetch(
+                        """
+                        SELECT dc."documentId",
+                               '[CLÍNICA] ' || d.title AS title,
+                               dc."chunkIndex",
+                               dc.content,
+                               1 - (dc.embedding <=> $1::vector) AS score
+                        FROM   document_chunks dc
+                        JOIN   documents d ON d.id = dc."documentId"
+                        WHERE  dc."tenantId" = $2
+                          AND  dc.embedding IS NOT NULL
+                        ORDER  BY dc.embedding <=> $1::vector
+                        LIMIT  $3
+                        """,
+                        Vector(query_embedding),
+                        tenant_id,
+                        half_k,
+                    )
+                except Exception:
+                    tenant_rows = []
 
             # Shared medical base chunks — fall back gracefully if table missing
             try:
