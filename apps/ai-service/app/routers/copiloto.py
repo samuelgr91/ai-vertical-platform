@@ -19,7 +19,7 @@ router = APIRouter(tags=["Copiloto"])
 
 
 class CopilotoRequest(BaseModel):
-    tenant_id: str
+    tenant_id: str = ""
     consultation_text: str
     conversation_id: str | None = None
     model: str = "gpt-4o-mini"
