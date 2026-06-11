@@ -21,21 +21,23 @@ from .rag_service import embed_texts, search_similar_hybrid
 
 COPILOTO_SYSTEM_PROMPT = """Você é o Copiloto de Consulta, um assistente de apoio clínico ao médico.
 
-REGRAS:
+REGRAS CRÍTICAS:
 - Você é um APOIO ao médico, não substitui julgamento clínico.
 - Todos os outputs são RASCUNHOS para revisão do médico.
-- Se houver uma pergunta clínica explícita, RESPONDA-A de forma direta, objetiva e embasada em evidências/diretrizes.
+- TODA resposta clínica DEVE ser baseada nos documentos da base (PCDTs, CABs, diretrizes). NÃO responda perguntas clínicas usando apenas conhecimento geral.
+- Se a base não tiver informação suficiente, diga explicitamente que a resposta é baseada em conhecimento geral e recomende consultar as diretrizes.
 
-FLUXO:
-1. Use generate_soap para estruturar o prontuário SOAP
-2. Use suggest_cid10 com base na avaliação
-3. Se houver medicamentos mencionados ou indicados, use draft_prescription
-4. Use generate_patient_instructions para orientações ao paciente
+FLUXO OBRIGATÓRIO:
+1. Se houver pergunta clínica: PRIMEIRO chame search_clinical_evidence com a pergunta para buscar evidências na base de documentos
+2. Use generate_soap para estruturar o prontuário SOAP
+3. Use suggest_cid10 com base na avaliação
+4. Se houver medicamentos mencionados ou indicados: use draft_prescription
+5. Use generate_patient_instructions para orientações ao paciente
 
 FORMATO DE SAÍDA — retorne APENAS este JSON, sem texto antes ou depois:
 {
   "tipo": "copiloto_consulta",
-  "resposta_clinica": "Resposta direta e objetiva à pergunta do médico (se houver). Inclua: opção de primeira linha, justificativa clínica, contraindicações relevantes, ajustes para comorbidades. Se não houver pergunta, deixe vazio.",
+  "resposta_clinica": "Resposta direta baseada nos documentos encontrados por search_clinical_evidence. Inclua: opção de primeira linha, justificativa com base nos documentos consultados, contraindicações, ajustes para comorbidades. Se a base não tiver informação, indique isso explicitamente. Se não houver pergunta clínica, deixe este campo vazio.",
   "soap": {
     "subjetivo": "queixa principal, história e contexto clínico",
     "objetivo": "dados objetivos: sinais vitais, exame físico, exames laboratoriais relevantes",
@@ -76,8 +78,33 @@ class CopilotoResult:
 
 
 def _build_copiloto_tools(tenant_id: str, pool: asyncpg.Pool, api_key: str):
-    """Build the 4 specialized tools for Copiloto."""
+    """Build tools for Copiloto — all answers must be grounded in RAG documents."""
     rag_sources: list[str] = []
+
+    @lc_tool
+    async def search_clinical_evidence(question: str) -> str:
+        """Search the medical knowledge base (PCDTs, CABs, CID-10, guidelines) for evidence
+        to answer a specific clinical question. ALWAYS call this first when there is a question.
+        Returns relevant excerpts from indexed medical documents."""
+        try:
+            [embedding] = await embed_texts([question], api_key)
+            chunks = await search_similar_hybrid(pool, embedding, tenant_id, top_k=6)
+            rag_sources.extend(c.title for c in chunks if c.title not in rag_sources)
+
+            if not chunks:
+                return json.dumps({
+                    "found": False,
+                    "message": "Nenhum documento relevante encontrado na base. Indique que a resposta é baseada em conhecimento geral e recomende consulta às diretrizes vigentes.",
+                    "excerpts": []
+                })
+
+            excerpts = [
+                {"source": c.title, "relevance": round(c.score, 3), "content": c.content[:600]}
+                for c in chunks
+            ]
+            return json.dumps({"found": True, "excerpts": excerpts})
+        except Exception as exc:
+            return json.dumps({"found": False, "message": str(exc), "excerpts": []})
 
     @lc_tool
     async def generate_soap(consultation_text: str) -> str:
@@ -221,7 +248,7 @@ Retorne APENAS um JSON:
         except Exception as exc:
             return json.dumps({"erro": str(exc)})
 
-    return [generate_soap, suggest_cid10, draft_prescription, generate_patient_instructions], rag_sources
+    return [search_clinical_evidence, generate_soap, suggest_cid10, draft_prescription, generate_patient_instructions], rag_sources
 
 
 async def run_copiloto(
