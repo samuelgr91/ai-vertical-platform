@@ -259,24 +259,43 @@ async def run_copiloto(
 
 def _parse_copiloto_output(text: str, rag_sources: list[str]) -> dict:
     """Extract and validate the JSON output from the agent."""
-    # Try to find JSON block in the response
-    match = re.search(r'\{.*"tipo"\s*:\s*"copiloto_consulta".*\}', text, re.DOTALL)
-    if match:
+    # Strip markdown code fences if present
+    clean = re.sub(r"```(?:json)?\s*", "", text).strip().rstrip("`").strip()
+
+    # Try multiple extraction strategies
+    candidates = [clean, text]
+    for candidate in candidates:
+        # Try full parse first
         try:
-            data = json.loads(match.group(0))
-            data["fontes_rag"] = list(set(rag_sources))
-            return data
+            data = json.loads(candidate)
+            if isinstance(data, dict):
+                data["fontes_rag"] = list(set(rag_sources))
+                return data
         except json.JSONDecodeError:
             pass
+        # Try to find JSON block
+        match = re.search(r'\{.*\}', candidate, re.DOTALL)
+        if match:
+            try:
+                data = json.loads(match.group(0))
+                if isinstance(data, dict):
+                    data["fontes_rag"] = list(set(rag_sources))
+                    return data
+            except json.JSONDecodeError:
+                pass
 
-    # Fallback: return the raw text wrapped in structure
+    # Fallback: preserve raw text in plano for debugging but keep structure valid
     return {
         "tipo": "copiloto_consulta",
-        "soap": {"subjetivo": "", "objetivo": "", "avaliacao": "", "plano": text},
+        "soap": {
+            "subjetivo": "Não foi possível estruturar automaticamente. Veja o texto bruto abaixo.",
+            "objetivo": "",
+            "avaliacao": "",
+            "plano": clean[:2000] if clean else text[:2000],
+        },
         "cid10": [],
         "prescricao": None,
         "orientacoes_paciente": {"titulo": "Orientações", "instrucoes": [], "alertas": [], "retorno": ""},
         "aviso": "Este documento é um rascunho gerado por IA. Revise e valide antes de assinar.",
         "fontes_rag": list(set(rag_sources)),
-        "raw_output": text,
     }
