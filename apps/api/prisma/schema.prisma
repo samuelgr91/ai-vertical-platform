@@ -17,6 +17,23 @@ enum TenantVertical {
   LOGISTICS
 }
 
+enum Plan {
+  SOLO
+  CLINIC
+  ENTERPRISE
+}
+
+enum AgentSlug {
+  COPILOTO_CONSULTA
+  RECEPCIONISTA_VIRTUAL
+  ANAMNESE_PRE_CONSULTA
+  FOLLOWUP_POS_CONSULTA
+  AGENTE_FATURAMENTO
+  AGENTE_COMPLIANCE
+  AGENTE_PRESCRICAO
+  PESQUISA_CLINICA
+}
+
 enum TenantStatus {
   ACTIVE
   INACTIVE
@@ -59,12 +76,14 @@ enum ApprovalStatus {
 }
 
 model Tenant {
-  id        String       @id @default(uuid()) @db.Uuid
-  name      String
-  slug      String       @unique
-  vertical  TenantVertical @default(GENERIC)
-  status    TenantStatus @default(ACTIVE)
-  metadata  Json?
+  id            String         @id @default(uuid()) @db.Uuid
+  name          String
+  slug          String         @unique
+  vertical      TenantVertical @default(GENERIC)
+  status        TenantStatus   @default(ACTIVE)
+  plan          Plan           @default(SOLO)
+  planExpiresAt DateTime?
+  metadata      Json?
 
   users         User[]
   roles         Role[]
@@ -79,6 +98,7 @@ model Tenant {
   approvals     Approval[]
   auditLogs     AuditLog[]
   notifications Notification[]
+  tenantAgents  TenantAgent[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -339,25 +359,96 @@ model Message {
 }
 
 model Agent {
-  id              String  @id @default(uuid()) @db.Uuid
-  tenantId        String  @db.Uuid
-  name            String
-  agentType       String
-  vertical        TenantVertical @default(GENERIC)
-  instructions    String?
-  allowedTools    Json?
+  id               String         @id @default(uuid()) @db.Uuid
+  tenantId         String         @db.Uuid
+  templateId       String?        @db.Uuid
+  name             String
+  agentType        String
+  vertical         TenantVertical @default(GENERIC)
+  instructions     String?
+  allowedTools     Json?
   forbiddenActions Json?
-  approvalRules   Json?
-  status          String  @default("active")
+  approvalRules    Json?
+  status           String         @default("active")
 
-  tenant    Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  runs      AgentRun[]
+  tenant   Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  template AgentTemplate? @relation(fields: [templateId], references: [id])
+  runs     AgentRun[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@index([tenantId])
   @@map("agents")
+}
+
+model AgentTemplate {
+  id           String         @id @default(uuid()) @db.Uuid
+  slug         AgentSlug      @unique
+  name         String
+  description  String
+  vertical     TenantVertical
+  requiredPlan Plan
+  systemPrompt String         @db.Text
+  toolsConfig  Json
+  isActive     Boolean        @default(true)
+
+  tenantAgents TenantAgent[]
+  agents       Agent[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("agent_templates")
+}
+
+model TenantAgent {
+  id           String   @id @default(uuid()) @db.Uuid
+  tenantId     String   @db.Uuid
+  templateId   String   @db.Uuid
+  isEnabled    Boolean  @default(true)
+  customConfig Json?
+  activatedAt  DateTime @default(now())
+
+  tenant   Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  template AgentTemplate @relation(fields: [templateId], references: [id])
+
+  @@unique([tenantId, templateId])
+  @@index([tenantId])
+  @@map("tenant_agents")
+}
+
+model SharedDocument {
+  id         String         @id @default(uuid()) @db.Uuid
+  name       String
+  category   String
+  vertical   TenantVertical
+  fileUrl    String?
+  status     DocumentStatus @default(PENDING)
+  chunkCount Int            @default(0)
+
+  chunks SharedDocumentChunk[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("shared_documents")
+}
+
+model SharedDocumentChunk {
+  id         String @id @default(uuid()) @db.Uuid
+  documentId String @db.Uuid
+  chunkIndex Int    @default(0)
+  content    String
+  /// pgvector embedding — managed via raw SQL
+  embedding  Unsupported("vector(1536)")?
+
+  document SharedDocument @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@index([documentId])
+  @@map("shared_document_chunks")
 }
 
 model AgentRun {

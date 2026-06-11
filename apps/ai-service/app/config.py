@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     OPENAI_CHAT_MODEL: str = "gpt-4o-mini"
 
     DATABASE_URL: str = ""
+    INTERNAL_SERVICE_TOKEN: str = "dev-internal-token-change-in-production"
 
 
 @lru_cache

@@ -20,6 +20,8 @@ export class DashboardService {
       documentsIndexed,
       conversations24h,
       pendingApprovals,
+      noShowEvents,
+      totalPastEvents,
       agentRunsMonth,
       recentRuns,
     ] = await Promise.all([
@@ -28,6 +30,8 @@ export class DashboardService {
       this.prisma.document.count({ where: { tenantId, status: DocumentStatus.PROCESSED } }),
       this.prisma.conversation.count({ where: { tenantId, createdAt: { gte: yesterday } } }),
       this.prisma.approval.count({ where: { tenantId, status: ApprovalStatus.PENDING } }),
+      this.prisma.event.count({ where: { tenantId, status: 'no_show' } }),
+      this.prisma.event.count({ where: { tenantId, startsAt: { lte: new Date() } } }),
       // Cost: all AgentRuns for the tenant this month
       this.prisma.agentRun.findMany({
         where: {
@@ -59,16 +63,82 @@ export class DashboardService {
         ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length)
         : 0;
 
+    const noShowRate = totalPastEvents > 0
+      ? Math.round((noShowEvents / totalPastEvents) * 100) / 100
+      : 0;
+
     return {
       contacts,
       openCases,
       documentsIndexed,
       conversations24h,
       pendingApprovals,
+      noShowRate,
       aiCostUsd: Math.round(aiCostUsd * 100) / 100,
       avgLatencyMs,
       successRate: Math.round(successRate * 100) / 100,
     };
+  }
+
+  async getCharts(tenantId: string) {
+    const sevenDaysAgo = new Date(Date.now() - 7 * 86_400_000);
+    const days = this.buildDayLabels(7);
+
+    const [conversations, agentRuns, caseGroups] = await Promise.all([
+      this.prisma.conversation.findMany({
+        where: { tenantId, createdAt: { gte: sevenDaysAgo } },
+        select: { createdAt: true },
+      }),
+      this.prisma.agentRun.findMany({
+        where: { agent: { tenantId }, createdAt: { gte: sevenDaysAgo } },
+        select: { createdAt: true, status: true },
+      }),
+      this.prisma.caseRecord.groupBy({
+        by: ['status'],
+        where: { tenantId },
+        _count: { status: true },
+      }),
+    ]);
+
+    const statusLabel: Record<string, string> = {
+      open: 'Aberto', in_progress: 'Em andamento', waiting: 'Aguardando', closed: 'Concluído',
+    };
+
+    return {
+      conversationsByDay: days.map(({ date, label }) => ({
+        day: label,
+        conversas: this.countInDay(conversations, date),
+      })),
+      agentRunsByDay: days.map(({ date, label }) => ({
+        day: label,
+        concluídos: this.countInDayByStatus(agentRuns, date, 'completed'),
+        pendentes: this.countInDayByStatus(agentRuns, date, 'awaiting_approval'),
+        falhos: this.countInDayByStatus(agentRuns, date, 'failed'),
+      })),
+      casesByStatus: caseGroups.map((g) => ({
+        status: statusLabel[g.status] ?? g.status,
+        total: g._count.status,
+      })),
+    };
+  }
+
+  private buildDayLabels(n: number) {
+    return Array.from({ length: n }, (_, i) => {
+      const d = new Date();
+      d.setDate(d.getDate() - (n - 1 - i));
+      d.setHours(0, 0, 0, 0);
+      return { date: new Date(d), label: d.toLocaleDateString('pt-BR', { day: '2-digit', month: 'short' }) };
+    });
+  }
+
+  private countInDay(items: { createdAt: Date }[], day: Date) {
+    const next = new Date(day); next.setDate(next.getDate() + 1);
+    return items.filter((i) => i.createdAt >= day && i.createdAt < next).length;
+  }
+
+  private countInDayByStatus(items: { createdAt: Date; status: string }[], day: Date, status: string) {
+    const next = new Date(day); next.setDate(next.getDate() + 1);
+    return items.filter((i) => i.status === status && i.createdAt >= day && i.createdAt < next).length;
   }
 
   async getActivity(tenantId: string) {

@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post, Request } from '@nestjs/common';
+import { Body, Controller, Get, Param, Patch, Post, Request } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { ConversationsService } from './conversations.service';
 import { CreateConversationDto } from './dto/create-conversation.dto';
@@ -27,6 +27,15 @@ export class ConversationsController {
   @Get(':id/messages')
   getMessages(@Param('id') id: string, @Request() req: AuthRequest) {
     return this.conversationsService.getMessages(req.user.tenantId, id);
+  }
+
+  @Patch(':id/status')
+  updateStatus(
+    @Param('id') id: string,
+    @Body() dto: { status: string },
+    @Request() req: AuthRequest,
+  ) {
+    return this.conversationsService.updateStatus(req.user.tenantId, id, dto.status);
   }
 
   @Post(':id/messages')

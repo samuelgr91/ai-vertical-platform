@@ -17,4 +17,9 @@ export class DashboardController {
   getActivity(@Request() req: { user: { tenantId: string } }) {
     return this.dashboardService.getActivity(req.user.tenantId);
   }
+
+  @Get('charts')
+  getCharts(@Request() req: { user: { tenantId: string } }) {
+    return this.dashboardService.getCharts(req.user.tenantId);
+  }
 }

@@ -1,0 +1,81 @@
+import { Injectable } from '@nestjs/common';
+import { PrismaService } from '../prisma/prisma.service';
+
+const COST_PER_TOKEN = 0.0003 / 1000;
+
+@Injectable()
+export class ReportsService {
+  constructor(private readonly prisma: PrismaService) {}
+
+  async getSummary(tenantId: string, from: Date, to: Date) {
+    const range = { gte: from, lte: to };
+
+    const [contacts, cases, conversations, documents, agentRuns] = await Promise.all([
+      this.prisma.contact.count({ where: { tenantId, createdAt: range } }),
+      this.prisma.caseRecord.count({ where: { tenantId, createdAt: range } }),
+      this.prisma.conversation.count({ where: { tenantId, createdAt: range } }),
+      this.prisma.document.count({ where: { tenantId, createdAt: range } }),
+      this.prisma.agentRun.findMany({
+        where: { agent: { tenantId }, createdAt: range },
+        select: { status: true, tokensUsed: true },
+      }),
+    ]);
+
+    const totalTokens = agentRuns.reduce((s, r) => s + (r.tokensUsed ?? 0), 0);
+    const completedRuns = agentRuns.filter((r) => r.status === 'completed').length;
+
+    return {
+      contacts,
+      cases,
+      conversations,
+      documents,
+      agentRuns: agentRuns.length,
+      completedRuns,
+      successRate: agentRuns.length > 0 ? Math.round((completedRuns / agentRuns.length) * 100) : 100,
+      totalTokens,
+      estimatedCostUsd: Math.round(totalTokens * COST_PER_TOKEN * 100) / 100,
+    };
+  }
+
+  async getAiUsage(tenantId: string, from: Date, to: Date) {
+    const agents = await this.prisma.agent.findMany({
+      where: { tenantId },
+      select: { id: true, name: true, agentType: true },
+    });
+
+    const rows = await Promise.all(
+      agents.map(async (agent) => {
+        const runs = await this.prisma.agentRun.findMany({
+          where: { agentId: agent.id, createdAt: { gte: from, lte: to } },
+          select: { status: true, tokensUsed: true, latencyMs: true },
+        });
+
+        const totalRuns = runs.length;
+        const completed = runs.filter((r) => r.status === 'completed').length;
+        const failed = runs.filter((r) => r.status === 'failed').length;
+        const awaiting = runs.filter((r) => r.status === 'awaiting_approval').length;
+        const totalTokens = runs.reduce((s, r) => s + (r.tokensUsed ?? 0), 0);
+        const latencies = runs.map((r) => r.latencyMs).filter((l): l is number => l !== null);
+        const avgLatencyMs = latencies.length > 0
+          ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length)
+          : null;
+
+        return {
+          agentId: agent.id,
+          agentName: agent.name,
+          agentType: agent.agentType,
+          totalRuns,
+          completed,
+          failed,
+          awaiting,
+          successRate: totalRuns > 0 ? Math.round((completed / totalRuns) * 100) : 100,
+          totalTokens,
+          estimatedCostUsd: Math.round(totalTokens * COST_PER_TOKEN * 100) / 100,
+          avgLatencyMs,
+        };
+      }),
+    );
+
+    return rows.sort((a, b) => b.totalRuns - a.totalRuns);
+  }
+}

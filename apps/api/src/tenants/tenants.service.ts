@@ -1,12 +1,25 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { Plan } from '../generated/prisma/enums';
+import { PlansService } from '../plans/plans.service';
+
+interface WhatsAppConfig {
+  enabled: boolean;
+  phoneNumberId?: string;
+  wabaId?: string;
+  apiToken?: string;
+  verifyToken?: string;
+}
 
 interface TenantMeta {
   toneOfVoice?: string;
   businessHours?: string;
   approvalThreshold?: 'low' | 'medium' | 'high';
   enabledChannels?: { whatsapp: boolean; email: boolean; calendar: boolean };
+  whatsappConfig?: WhatsAppConfig;
 }
+
+export type { WhatsAppConfig, TenantMeta };
 
 const VERTICAL_PACKS = [
   {
@@ -53,10 +66,26 @@ const VERTICAL_PACKS = [
 
 @Injectable()
 export class TenantsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly plansService: PlansService,
+  ) {}
 
   findAll() {
     return this.prisma.tenant.findMany({ orderBy: { createdAt: 'desc' } });
+  }
+
+  async create(data: { name: string; slug: string; vertical: string }) {
+    const tenant = await this.prisma.tenant.create({
+      data: {
+        name: data.name,
+        slug: data.slug,
+        vertical: data.vertical as import('../generated/prisma/enums').TenantVertical,
+        plan: Plan.SOLO,
+      },
+    });
+    await this.plansService.activatePlanAgents(tenant.id, Plan.SOLO);
+    return tenant;
   }
 
   async getSettings(tenantId: string) {
@@ -72,6 +101,7 @@ export class TenantsService {
       businessHours: meta.businessHours ?? 'Seg–Sex 08:00–18:00',
       approvalThreshold: meta.approvalThreshold ?? 'medium',
       enabledChannels: meta.enabledChannels ?? { whatsapp: false, email: false, calendar: false },
+      whatsappConfig: meta.whatsappConfig ?? { enabled: false, phoneNumberId: '', wabaId: '', apiToken: '', verifyToken: '' },
     };
   }
 
@@ -85,6 +115,7 @@ export class TenantsService {
       ...(patch.businessHours !== undefined && { businessHours: patch.businessHours }),
       ...(patch.approvalThreshold !== undefined && { approvalThreshold: patch.approvalThreshold }),
       ...(patch.enabledChannels !== undefined && { enabledChannels: patch.enabledChannels }),
+      ...(patch.whatsappConfig !== undefined && { whatsappConfig: patch.whatsappConfig }),
     };
     const updated = await this.prisma.tenant.update({
       where: { id: tenantId },
@@ -106,6 +137,7 @@ export class TenantsService {
       businessHours: meta.businessHours ?? 'Seg–Sex 08:00–18:00',
       approvalThreshold: meta.approvalThreshold ?? 'medium',
       enabledChannels: meta.enabledChannels ?? { whatsapp: false, email: false, calendar: false },
+      whatsappConfig: meta.whatsappConfig ?? { enabled: false, phoneNumberId: '', wabaId: '', apiToken: '', verifyToken: '' },
     };
   }
 

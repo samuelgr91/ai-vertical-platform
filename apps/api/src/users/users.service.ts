@@ -2,11 +2,15 @@ import { ConflictException, Injectable, NotFoundException } from '@nestjs/common
 import * as bcrypt from 'bcrypt';
 import * as crypto from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
+import { MailService } from '../mail/mail.service';
 import { InviteUserDto } from './dto/invite-user.dto';
 
 @Injectable()
 export class UsersService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly mailService: MailService,
+  ) {}
 
   async list(tenantId: string) {
     const users = await this.prisma.user.findMany({
@@ -23,7 +27,12 @@ export class UsersService {
     });
     if (existing) throw new ConflictException('E-mail já cadastrado neste tenant');
 
-    const tempPassword = crypto.randomBytes(6).toString('hex'); // 12-char hex
+    const tenant = await this.prisma.tenant.findUnique({
+      where: { id: tenantId },
+      select: { name: true },
+    });
+
+    const tempPassword = crypto.randomBytes(6).toString('hex');
     const passwordHash = await bcrypt.hash(tempPassword, 10);
 
     const role = await this.upsertRole(tenantId, dto.role);
@@ -39,6 +48,11 @@ export class UsersService {
       },
       include: { roles: { include: { role: true } } },
     });
+
+    // Fire-and-forget — email failure never blocks the invite
+    this.mailService
+      .sendInvite(dto.email, dto.name, tenant?.name ?? 'AI Vertical Platform', tempPassword)
+      .catch(() => void 0);
 
     return { user: this.toResponse(user), tempPassword };
   }

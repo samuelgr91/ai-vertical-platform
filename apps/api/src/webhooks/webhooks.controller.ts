@@ -1,0 +1,41 @@
+import { Body, Controller, Get, HttpCode, Param, Post, Query, Res } from '@nestjs/common';
+import { ApiTags } from '@nestjs/swagger';
+import type { Response } from 'express';
+import { Public } from '../auth/decorators/public.decorator';
+import { WebhooksService } from './webhooks.service';
+
+@ApiTags('Webhooks')
+@Controller('webhooks')
+export class WebhooksController {
+  constructor(private readonly webhooksService: WebhooksService) {}
+
+  @Public()
+  @Get('whatsapp/:tenantSlug')
+  async challenge(
+    @Param('tenantSlug') tenantSlug: string,
+    @Query('hub.mode') mode: string,
+    @Query('hub.challenge') hubChallenge: string,
+    @Query('hub.verify_token') verifyToken: string,
+    @Res() res: Response,
+  ) {
+    const result = await this.webhooksService.verifyWhatsAppChallenge(
+      tenantSlug,
+      mode,
+      hubChallenge,
+      verifyToken,
+    );
+    if (result !== null) return res.status(200).send(result);
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+
+  @Public()
+  @Post('whatsapp/:tenantSlug')
+  @HttpCode(200)
+  async receive(
+    @Param('tenantSlug') tenantSlug: string,
+    @Body() body: Record<string, unknown>,
+  ) {
+    await this.webhooksService.handleWhatsAppMessage(tenantSlug, body);
+    return { ok: true };
+  }
+}

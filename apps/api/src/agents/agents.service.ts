@@ -1,4 +1,5 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import type { Response } from 'express';
 import { PrismaService } from '../prisma/prisma.service';
 import { AiServiceService } from '../ai-service/ai-service.service';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -100,6 +101,29 @@ export class AgentsService {
     return this.toResponse(agent);
   }
 
+  async listRuns(tenantId: string, agentId?: string) {
+    const runs = await this.prisma.agentRun.findMany({
+      where: {
+        agent: { tenantId },
+        ...(agentId ? { agentId } : {}),
+      },
+      include: { agent: { select: { id: true, name: true } } },
+      orderBy: { createdAt: 'desc' },
+      take: 50,
+    });
+    return runs.map((r) => ({
+      id: r.id,
+      agentId: r.agentId,
+      agentName: r.agent.name,
+      status: r.status,
+      input: ((r.input as Record<string, string>) ?? {}).query ?? '',
+      output: ((r.output as Record<string, string>) ?? {}).answer ?? null,
+      tokensUsed: r.tokensUsed ?? null,
+      latencyMs: r.latencyMs ?? null,
+      createdAt: r.createdAt.toISOString(),
+    }));
+  }
+
   async triggerRun(
     tenantId: string,
     agentId: string,
@@ -124,6 +148,7 @@ export class AgentsService {
     const allowedTools = (agentRecord.allowedTools as string[]) ?? [];
     const approvalRules = agentRecord.approvalRules as Record<string, unknown> | null;
 
+    const t0 = Date.now();
     let aiResult;
     try {
       aiResult = await this.aiService.runAgent(
@@ -139,7 +164,7 @@ export class AgentsService {
     } catch (err: unknown) {
       await this.prisma.agentRun.update({
         where: { id: agentRun.id },
-        data: { status: 'failed', output: { error: String(err) } },
+        data: { status: 'failed', output: { error: String(err) }, latencyMs: Date.now() - t0 },
       });
       throw err;
     }
@@ -165,6 +190,7 @@ export class AgentsService {
         status: aiResult.requires_approval ? 'awaiting_approval' : 'completed',
         model: aiResult.model,
         tokensUsed: aiResult.tokens_used,
+        latencyMs: Date.now() - t0,
       },
     });
 
@@ -208,6 +234,56 @@ export class AgentsService {
       requiresApproval: aiResult.requires_approval,
       tokensUsed: aiResult.tokens_used,
     };
+  }
+
+  async streamRun(
+    tenantId: string,
+    agentId: string,
+    input: string,
+    conversationId: string | undefined,
+    res: Response,
+  ) {
+    const agentRecord = await this.prisma.agent.findFirst({ where: { id: agentId, tenantId } });
+    if (!agentRecord) throw new NotFoundException('Agente não encontrado');
+    if (agentRecord.status !== 'active') throw new NotFoundException('Agente não está ativo');
+
+    const agentRunId = uuid.randomUUID();
+    await this.prisma.agentRun.create({
+      data: { id: agentRunId, agentId, conversationId, input: { query: input }, status: 'running' },
+    });
+
+    const allowedTools = (agentRecord.allowedTools as string[]) ?? [];
+    const approvalRules = agentRecord.approvalRules as Record<string, unknown> | null;
+
+    const payload = {
+      agent_run_id: agentRunId,
+      agent_id: agentRecord.id,
+      tenant_id: tenantId,
+      conversation_id: conversationId ?? null,
+      input,
+      instructions: agentRecord.instructions ?? null,
+      allowed_tools: allowedTools,
+      approval_rules: approvalRules ?? null,
+      model: 'gpt-4o-mini',
+    };
+
+    try {
+      const aiStream = await this.aiService.streamAgentRun(payload);
+      aiStream.data.pipe(res);
+
+      aiStream.data.on('end', async () => {
+        await this.prisma.agentRun.update({
+          where: { id: agentRunId },
+          data: { status: 'completed' },
+        });
+      });
+    } catch (err: unknown) {
+      await this.prisma.agentRun.update({
+        where: { id: agentRunId },
+        data: { status: 'failed', output: { error: String(err) } },
+      });
+      res.end();
+    }
   }
 
   private toResponse(agent: AgentWithRuns) {

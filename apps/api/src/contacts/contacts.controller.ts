@@ -6,6 +6,7 @@ import {
   Param,
   Patch,
   Post,
+  Query,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
@@ -21,8 +22,8 @@ export class ContactsController {
   constructor(private readonly contactsService: ContactsService) {}
 
   @Get()
-  findAll(@CurrentUser() user: JwtPayload) {
-    return this.contactsService.findAll(user.tenantId);
+  findAll(@CurrentUser() user: JwtPayload, @Query('search') search?: string) {
+    return this.contactsService.findAll(user.tenantId, search);
   }
 
   @Get(':id')

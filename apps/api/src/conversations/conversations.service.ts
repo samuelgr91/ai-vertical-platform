@@ -20,10 +20,30 @@ export class ConversationsService {
 
   async listThreads(tenantId: string) {
     const convs = await this.prisma.conversation.findMany({
-      where: { tenantId, status: 'open' },
-      include: { _count: { select: { messages: true } }, messages: { orderBy: { createdAt: 'desc' }, take: 1 } },
+      where: { tenantId },
+      include: {
+        _count: { select: { messages: true } },
+        messages: { orderBy: { createdAt: 'desc' }, take: 1 },
+        contact: { select: { id: true, name: true, email: true } },
+      },
       orderBy: { updatedAt: 'desc' },
     });
+
+    // Check pending approvals for each conversation
+    const pendingApprovalConvIds = new Set(
+      (
+        await this.prisma.approval.findMany({
+          where: {
+            tenantId,
+            status: 'PENDING',
+            agentRun: { conversationId: { in: convs.map((c) => c.id) } },
+          },
+          select: { agentRun: { select: { conversationId: true } } },
+        })
+      )
+        .map((a) => a.agentRun?.conversationId)
+        .filter(Boolean) as string[],
+    );
 
     return convs.map((c) => {
       const meta = (c.metadata ?? {}) as Record<string, unknown>;
@@ -31,11 +51,22 @@ export class ConversationsService {
       return {
         id: c.id,
         title: (meta.title as string) ?? `Conversa ${c.createdAt.toLocaleDateString('pt-BR')}`,
+        channel: c.channel as string,
+        status: c.status,
+        contact: c.contact ?? null,
         updatedAt: c.updatedAt.toISOString(),
         messageCount: c._count.messages,
-        lastMessage: lastMsg ? (lastMsg.content.slice(0, 80)) : null,
+        lastMessage: lastMsg ? lastMsg.content.slice(0, 80) : null,
+        hasPendingApproval: pendingApprovalConvIds.has(c.id),
       };
     });
+  }
+
+  async updateStatus(tenantId: string, id: string, status: string) {
+    const conv = await this.prisma.conversation.findFirst({ where: { id, tenantId } });
+    if (!conv) throw new NotFoundException('Conversa não encontrada');
+    const updated = await this.prisma.conversation.update({ where: { id }, data: { status } });
+    return { id: updated.id, status: updated.status };
   }
 
   async createThread(tenantId: string, dto: CreateConversationDto) {

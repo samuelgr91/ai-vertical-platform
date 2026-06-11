@@ -114,6 +114,18 @@ export class AiServiceService {
     return data;
   }
 
+  getBaseUrl(): string {
+    return this.baseUrl;
+  }
+
+  async streamAgentRun(payload: Record<string, unknown>) {
+    return this.http.axiosRef.post(
+      `${this.baseUrl}/agents/run/stream`,
+      payload,
+      { responseType: 'stream', timeout: 120_000 },
+    );
+  }
+
   async runAgent(
     agentRunId: string,
     agentId: string,

@@ -100,14 +100,14 @@ async def store_chunks(
 ) -> None:
     async with pool.acquire() as conn:
         # Remove previous chunks for this document (re-index case)
-        await conn.execute('DELETE FROM document_chunks WHERE document_id = $1', document_id)
+        await conn.execute('DELETE FROM document_chunks WHERE "documentId" = $1', document_id)
 
         for idx, (chunk, embedding) in enumerate(zip(chunks, embeddings)):
             from pgvector.asyncpg import Vector
             await conn.execute(
                 """
                 INSERT INTO document_chunks
-                  (id, tenant_id, document_id, chunk_index, content, embedding, created_at, updated_at)
+                  (id, "tenantId", "documentId", "chunkIndex", content, embedding, "createdAt", "updatedAt")
                 VALUES
                   (gen_random_uuid(), $1, $2, $3, $4, $5, now(), now())
                 """,
@@ -122,7 +122,7 @@ async def store_chunks(
 async def update_document_status(pool: asyncpg.Pool, document_id: str, status: str) -> None:
     async with pool.acquire() as conn:
         await conn.execute(
-            "UPDATE documents SET status = $1, updated_at = now() WHERE id = $2",
+            'UPDATE documents SET status = $1::"DocumentStatus", "updatedAt" = now() WHERE id = $2',
             status,
             document_id,
         )
@@ -150,14 +150,14 @@ async def search_similar(
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             """
-            SELECT dc.document_id,
+            SELECT dc."documentId",
                    d.title,
-                   dc.chunk_index,
+                   dc."chunkIndex",
                    dc.content,
                    1 - (dc.embedding <=> $1::vector) AS score
             FROM   document_chunks dc
-            JOIN   documents d ON d.id = dc.document_id
-            WHERE  dc.tenant_id = $2
+            JOIN   documents d ON d.id = dc."documentId"
+            WHERE  dc."tenantId" = $2
               AND  dc.embedding IS NOT NULL
             ORDER  BY dc.embedding <=> $1::vector
             LIMIT  $3
@@ -168,14 +168,121 @@ async def search_similar(
         )
     return [
         ChunkResult(
-            document_id=str(r["document_id"]),
+            document_id=str(r["documentId"]),
             title=r["title"],
-            chunk_index=r["chunk_index"],
+            chunk_index=r["chunkIndex"],
             content=r["content"],
             score=float(r["score"]),
         )
         for r in rows
     ]
+
+
+async def search_similar_hybrid(
+    pool: asyncpg.Pool,
+    query_embedding: list[float],
+    tenant_id: str,
+    top_k: int = 6,
+) -> list[ChunkResult]:
+    """
+    Searches both shared_document_chunks (public medical base) AND
+    document_chunks (tenant-specific). Returns top_k merged by score.
+    Each result has an extra 'source' marker in title: [BASE] or [CLÍNICA].
+    """
+    from pgvector.asyncpg import Vector
+
+    half_k = max(top_k // 2, 2)
+
+    try:
+        async with pool.acquire() as conn:
+            # Tenant-specific chunks
+            tenant_rows = await conn.fetch(
+                """
+                SELECT dc."documentId",
+                       '[CLÍNICA] ' || d.title AS title,
+                       dc."chunkIndex",
+                       dc.content,
+                       1 - (dc.embedding <=> $1::vector) AS score
+                FROM   document_chunks dc
+                JOIN   documents d ON d.id = dc."documentId"
+                WHERE  dc."tenantId" = $2
+                  AND  dc.embedding IS NOT NULL
+                ORDER  BY dc.embedding <=> $1::vector
+                LIMIT  $3
+                """,
+                Vector(query_embedding),
+                tenant_id,
+                half_k,
+            )
+
+            # Shared medical base chunks — fall back gracefully if table missing
+            try:
+                shared_rows = await conn.fetch(
+                    """
+                    SELECT sdc."documentId",
+                           '[BASE] ' || sd.name AS title,
+                           sdc."chunkIndex",
+                           sdc.content,
+                           1 - (sdc.embedding <=> $1::vector) AS score
+                    FROM   shared_document_chunks sdc
+                    JOIN   shared_documents sd ON sd.id = sdc."documentId"
+                    WHERE  sdc.embedding IS NOT NULL
+                    ORDER  BY sdc.embedding <=> $1::vector
+                    LIMIT  $2
+                    """,
+                    Vector(query_embedding),
+                    half_k,
+                )
+            except Exception:
+                shared_rows = []
+
+        all_rows = list(tenant_rows) + list(shared_rows)
+        all_rows.sort(key=lambda r: r["score"], reverse=True)
+
+        return [
+            ChunkResult(
+                document_id=str(r["documentId"]),
+                title=r["title"],
+                chunk_index=r["chunkIndex"],
+                content=r["content"],
+                score=float(r["score"]),
+            )
+            for r in all_rows[:top_k]
+        ]
+    except Exception:
+        # Last-resort fallback: return tenant-only results via existing function
+        return await search_similar(pool, query_embedding, tenant_id, top_k=top_k)
+
+
+async def store_shared_chunks(
+    pool: asyncpg.Pool,
+    document_id: str,
+    chunks: list[str],
+    embeddings: list[list[float]],
+) -> int:
+    """Stores chunks for a SharedDocument. Returns count stored."""
+    from pgvector.asyncpg import Vector
+    async with pool.acquire() as conn:
+        await conn.execute('DELETE FROM shared_document_chunks WHERE "documentId" = $1', document_id)
+        for idx, (chunk, embedding) in enumerate(zip(chunks, embeddings)):
+            await conn.execute(
+                """
+                INSERT INTO shared_document_chunks
+                  (id, "documentId", "chunkIndex", content, embedding, "createdAt")
+                VALUES
+                  (gen_random_uuid(), $1, $2, $3, $4, now())
+                """,
+                document_id,
+                idx,
+                chunk,
+                Vector(embedding),
+            )
+        await conn.execute(
+            'UPDATE shared_documents SET "chunkCount" = $1, status = \'PROCESSED\'::"DocumentStatus", "updatedAt" = now() WHERE id = $2',
+            len(chunks),
+            document_id,
+        )
+    return len(chunks)
 
 
 # ─── Answer generation ────────────────────────────────────────────────────────

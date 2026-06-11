@@ -7,9 +7,12 @@ import { UpdateContactDto } from './dto/update-contact.dto';
 export class ContactsService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async findAll(tenantId: string) {
+  async findAll(tenantId: string, search?: string) {
     const contacts = await this.prisma.contact.findMany({
-      where: { tenantId },
+      where: {
+        tenantId,
+        ...(search && { name: { contains: search, mode: 'insensitive' } }),
+      },
       orderBy: { createdAt: 'desc' },
     });
     return contacts.map(this.toResponse);

@@ -1,4 +1,5 @@
-import { Body, Controller, Get, Param, Patch, Post, Request } from '@nestjs/common';
+import { Body, Controller, Get, Param, Patch, Post, Query, Request, Res } from '@nestjs/common';
+import type { Response } from 'express';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { AgentsService } from './agents.service';
 import { CreateAgentDto } from './dto/create-agent.dto';
@@ -28,6 +29,11 @@ export class AgentsController {
     return this.agentsService.create(req.user.tenantId, dto);
   }
 
+  @Get('runs')
+  listRuns(@Request() req: AuthRequest, @Query('agentId') agentId?: string) {
+    return this.agentsService.listRuns(req.user.tenantId, agentId);
+  }
+
   @Get(':id')
   findOne(@Param('id') id: string, @Request() req: AuthRequest) {
     return this.agentsService.findOne(req.user.tenantId, id);
@@ -54,5 +60,19 @@ export class AgentsController {
       dto.input,
       dto.conversationId,
     );
+  }
+
+  @Post(':id/run/stream')
+  async streamRun(
+    @Param('id') id: string,
+    @Body() dto: RunAgentDto,
+    @Request() req: AuthRequest,
+    @Res() res: Response,
+  ) {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    await this.agentsService.streamRun(req.user.tenantId, id, dto.input, dto.conversationId, res);
   }
 }

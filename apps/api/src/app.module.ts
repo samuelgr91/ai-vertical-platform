@@ -21,6 +21,11 @@ import { NotificationsModule } from './notifications/notifications.module';
 import { SearchModule } from './search/search.module';
 import { TenantsModule } from './tenants/tenants.module';
 import { UsersModule } from './users/users.module';
+import { ReportsModule } from './reports/reports.module';
+import { MailModule } from './mail/mail.module';
+import { WebhooksModule } from './webhooks/webhooks.module';
+import { PlansModule } from './plans/plans.module';
+import { SharedDocumentsModule } from './shared-documents/shared-documents.module';
 
 @Module({
   imports: [
@@ -47,6 +52,11 @@ import { UsersModule } from './users/users.module';
     NotificationsModule,
     UsersModule,
     SearchModule,
+    ReportsModule,
+    MailModule,
+    WebhooksModule,
+    PlansModule,
+    SharedDocumentsModule,
   ],
   providers: [
     {

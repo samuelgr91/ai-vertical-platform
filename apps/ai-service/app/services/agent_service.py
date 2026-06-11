@@ -1,19 +1,19 @@
 """
-Agent Service — Phase 11.
-
-Executes a LangGraph ReAct agent with a dynamic tool registry.
-Tools available: rag_search, get_documents.
+Agent Service — executes a LangGraph ReAct agent with a dynamic tool registry.
+Tools: rag_search, get_documents, get_contacts, schedule_appointment, create_case_note.
 """
 
 from dataclasses import dataclass, field
 from typing import Any
 
 import asyncpg
-from langchain_core.messages import AIMessage
+import httpx
+from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool as lc_tool
 from langchain_openai import ChatOpenAI
 from langgraph.prebuilt import create_react_agent
 
+from app.config import get_settings
 from .rag_service import embed_texts, search_similar
 
 
@@ -34,12 +34,38 @@ class AgentRunResult:
     requires_approval: bool = False
 
 
+async def fetch_conversation_history(
+    pool: asyncpg.Pool,
+    conversation_id: str,
+    limit: int = 20,
+) -> list:
+    """Fetch last N messages from a conversation as LangChain messages."""
+    rows = await pool.fetch(
+        """
+        SELECT sendertype, content FROM messages
+        WHERE conversationid = $1
+        ORDER BY createdat ASC
+        LIMIT $2
+        """,
+        conversation_id,
+        limit,
+    )
+    history = []
+    for row in rows:
+        if row["sendertype"] in ("USER", "CONTACT"):
+            history.append(HumanMessage(content=row["content"]))
+        else:
+            history.append(AIMessage(content=row["content"]))
+    return history
+
+
 def _build_tools(
     allowed_tools: list[str],
     tenant_id: str,
     pool: asyncpg.Pool,
     api_key: str,
 ) -> tuple[list, list[ToolCallRecord]]:
+    settings = get_settings()
     call_log: list[ToolCallRecord] = []
     tools = []
 
@@ -90,6 +116,115 @@ def _build_tools(
 
         tools.append(get_documents)
 
+    if "get_contacts" in allowed_tools:
+
+        @lc_tool
+        async def get_contacts(query: str) -> str:
+            """Search for patients or contacts by name. Use to find a contact ID before scheduling."""
+            try:
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    r = await client.get(
+                        f"{settings.CORE_API_URL}/contacts",
+                        params={"search": query},
+                        headers={
+                            "x-internal-token": settings.INTERNAL_SERVICE_TOKEN,
+                            "x-tenant-id": tenant_id,
+                        },
+                    )
+                contacts = r.json() if r.status_code == 200 else []
+                if not contacts:
+                    result = "Nenhum contato encontrado."
+                else:
+                    result = "\n".join(
+                        f"- {c['name']} (id: {c['id']}, phone: {c.get('phone') or 'N/A'})"
+                        for c in contacts[:10]
+                    )
+                call_log.append(ToolCallRecord("get_contacts", {"query": query}, result))
+                return result
+            except Exception as exc:
+                err = f"Erro ao buscar contatos: {exc}"
+                call_log.append(ToolCallRecord("get_contacts", {"query": query}, err, "error"))
+                return err
+
+        tools.append(get_contacts)
+
+    if "schedule_appointment" in allowed_tools:
+
+        @lc_tool
+        async def schedule_appointment(
+            contact_id: str,
+            professional_id: str,
+            datetime: str,
+            notes: str = "",
+        ) -> str:
+            """Schedule a medical appointment. datetime must be ISO 8601 (e.g. 2026-06-10T14:00:00)."""
+            try:
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    r = await client.post(
+                        f"{settings.CORE_API_URL}/events",
+                        json={
+                            "title": "Consulta",
+                            "type": "consulta",
+                            "startsAt": datetime,
+                            "contactId": contact_id,
+                            "professionalId": professional_id,
+                            "notes": notes,
+                        },
+                        headers={
+                            "x-internal-token": settings.INTERNAL_SERVICE_TOKEN,
+                            "x-tenant-id": tenant_id,
+                        },
+                    )
+                ev = r.json() if r.status_code in (200, 201) else {}
+                if "id" not in ev:
+                    return f"Erro ao agendar: {r.text}"
+                result = f"Consulta agendada com sucesso. ID: {ev['id']}, data: {ev.get('startsAt', datetime)}"
+                call_log.append(ToolCallRecord("schedule_appointment", {"contact_id": contact_id, "datetime": datetime}, result))
+                return result
+            except Exception as exc:
+                err = f"Erro ao agendar consulta: {exc}"
+                call_log.append(ToolCallRecord("schedule_appointment", {"contact_id": contact_id, "datetime": datetime}, err, "error"))
+                return err
+
+        tools.append(schedule_appointment)
+
+    if "create_case_note" in allowed_tools:
+
+        @lc_tool
+        async def create_case_note(
+            contact_id: str,
+            content: str,
+            type: str = "OTHER",
+        ) -> str:
+            """Add a note or record to a patient's file. type: ANAMNESIS | EVOLUTION | PRESCRIPTION | OTHER."""
+            try:
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    r = await client.post(
+                        f"{settings.CORE_API_URL}/cases",
+                        json={
+                            "title": f"[{type}] Registro automático",
+                            "contactId": contact_id,
+                            "status": "open",
+                            "notes": content,
+                        },
+                        headers={
+                            "x-internal-token": settings.INTERNAL_SERVICE_TOKEN,
+                            "x-tenant-id": tenant_id,
+                        },
+                    )
+                c = r.json() if r.status_code in (200, 201) else {}
+                if "id" not in c:
+                    return f"Erro ao criar registro: {r.text}"
+                result = f"Registro criado com sucesso. ID: {c['id']}"
+                call_log.append(ToolCallRecord("create_case_note", {"contact_id": contact_id, "type": type}, result))
+                return result
+            except Exception as exc:
+                err = f"Erro ao criar registro no prontuário: {exc}"
+                call_log.append(ToolCallRecord("create_case_note", {"contact_id": contact_id, "type": type}, err, "error"))
+                return err
+
+        tools.append(create_case_note)
+
     return tools, call_log
 
 
@@ -98,6 +233,7 @@ async def run_agent(
     allowed_tools: list[str],
     approval_rules: dict[str, Any] | None,
     tenant_id: str,
+    conversation_id: str | None,
     user_input: str,
     pool: asyncpg.Pool,
     api_key: str,
@@ -114,16 +250,19 @@ async def run_agent(
 
     agent = create_react_agent(llm, tools, prompt=system_prompt)
 
-    result = await agent.ainvoke({"messages": [("human", user_input)]})
+    # Inject conversation history as context
+    history: list = []
+    if conversation_id:
+        history = await fetch_conversation_history(pool, conversation_id)
 
-    # Extract final AI text output
+    result = await agent.ainvoke({"messages": [*history, ("human", user_input)]})
+
     output = ""
     for msg in reversed(result["messages"]):
         if isinstance(msg, AIMessage) and msg.content:
             output = str(msg.content)
             break
 
-    # Sum token usage across all messages
     tokens_used = 0
     for msg in result["messages"]:
         if hasattr(msg, "usage_metadata") and msg.usage_metadata:
