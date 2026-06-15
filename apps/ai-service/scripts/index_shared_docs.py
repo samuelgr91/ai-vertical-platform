@@ -162,7 +162,7 @@ def decode_datasus_csv(content: bytes) -> list[dict]:
     return [row for row in reader]
 
 
-async def upsert_shared_doc(pool: asyncpg.Pool, name: str, category: str) -> str:
+async def upsert_shared_doc(pool: asyncpg.Pool, name: str, category: str, file_url: str = "") -> str:
     """Create or return existing SharedDocument id."""
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
@@ -171,20 +171,58 @@ async def upsert_shared_doc(pool: asyncpg.Pool, name: str, category: str) -> str
         if row:
             doc_id = str(row["id"])
             await conn.execute(
-                'UPDATE shared_documents SET status = \'PROCESSING\'::"DocumentStatus", "updatedAt" = now() WHERE id = $1',
-                doc_id,
+                'UPDATE shared_documents SET status = \'PROCESSING\'::"DocumentStatus", "fileUrl" = $2, "updatedAt" = now() WHERE id = $1',
+                doc_id, file_url or None,
             )
             return doc_id
 
         doc_id = str(uuid.uuid4())
         await conn.execute(
             """
-            INSERT INTO shared_documents (id, name, category, vertical, status, "chunkCount", "createdAt", "updatedAt")
-            VALUES ($1::uuid, $2, $3, 'HEALTHCARE'::"TenantVertical", 'PROCESSING'::"DocumentStatus", 0, now(), now())
+            INSERT INTO shared_documents (id, name, category, vertical, "fileUrl", status, "chunkCount", "createdAt", "updatedAt")
+            VALUES ($1::uuid, $2, $3, 'HEALTHCARE'::"TenantVertical", $4, 'PROCESSING'::"DocumentStatus", 0, now(), now())
             """,
-            doc_id, name, category,
+            doc_id, name, category, file_url or None,
         )
         return doc_id
+
+
+def chunk_pdf_with_pages(content: bytes, chunk_tokens: int = 700, overlap: int = 100) -> tuple[list[str], list[int]]:
+    """Extract PDF text per-page, chunk it, and return (chunks, page_numbers)."""
+    import tiktoken
+    from pypdf import PdfReader
+
+    reader = PdfReader(io.BytesIO(content))
+    enc = tiktoken.get_encoding("cl100k_base")
+
+    # Build token list with page tracking
+    all_tokens: list[int] = []
+    token_pages: list[int] = []
+
+    for page_num, page in enumerate(reader.pages, start=1):
+        page_text = page.extract_text() or ""
+        tokens = enc.encode(page_text)
+        all_tokens.extend(tokens)
+        token_pages.extend([page_num] * len(tokens))
+
+    if not all_tokens:
+        return [], []
+
+    chunks: list[str] = []
+    pages: list[int] = []
+    start = 0
+    while start < len(all_tokens):
+        end = min(start + chunk_tokens, len(all_tokens))
+        chunk_tokens_slice = all_tokens[start:end]
+        chunk_text_decoded = enc.decode(chunk_tokens_slice).strip()
+        if chunk_text_decoded:
+            chunks.append(chunk_text_decoded)
+            pages.append(token_pages[start])
+        if end >= len(all_tokens):
+            break
+        start = end - overlap
+
+    return chunks, pages
 
 
 async def index_chunks(
@@ -193,6 +231,7 @@ async def index_chunks(
     chunks: list[str],
     api_key: str,
     doc_name: str,
+    page_numbers: list[int] | None = None,
 ) -> int:
     """Embed and store chunks for a shared document."""
     if not chunks:
@@ -203,7 +242,7 @@ async def index_chunks(
     embeddings = await embed_texts(chunks, api_key)
 
     from app.services.rag_service import store_shared_chunks
-    count = await store_shared_chunks(pool, doc_id, chunks, embeddings)
+    count = await store_shared_chunks(pool, doc_id, chunks, embeddings, page_numbers=page_numbers)
     print(f"  ✓  {count} chunks armazenados")
     return count
 
@@ -395,17 +434,14 @@ async def index_rename(pool: asyncpg.Pool, api_key: str) -> None:
         print("  ✗  Resposta não é um PDF válido. Pulando.")
         return
 
-    from app.services.rag_service import extract_text, chunk_text as ct
-    text = extract_text(content, "application/pdf", "rename_2024.pdf")
-    if len(text.strip()) < 100:
+    chunks, page_numbers = chunk_pdf_with_pages(content, chunk_tokens=600, overlap=80)
+    if not chunks:
         print("  ✗  PDF sem texto extraível (pode ser escaneado). Pulando.")
         return
 
-    chunks = ct(text, chunk_tokens=600, overlap=80)
     print(f"  Extraídas {len(chunks)} seções do PDF")
-
-    doc_id = await upsert_shared_doc(pool, "RENAME 2024 — Relação Nacional de Medicamentos Essenciais", "RENAME")
-    await index_chunks(pool, doc_id, chunks, api_key, "RENAME 2024")
+    doc_id = await upsert_shared_doc(pool, "RENAME 2024 — Relação Nacional de Medicamentos Essenciais", "RENAME", file_url=RENAME_PDF_URL)
+    await index_chunks(pool, doc_id, chunks, api_key, "RENAME 2024", page_numbers=page_numbers)
     print("  ✅ RENAME 2024 indexada")
 
 
@@ -413,8 +449,6 @@ async def index_rename(pool: asyncpg.Pool, api_key: str) -> None:
 
 async def index_pcdt(pool: asyncpg.Pool, api_key: str) -> None:
     print(f"\n📑 PCDTs — {len(PCDT_PDFS)} protocolos clínicos do CONITEC/MS")
-
-    from app.services.rag_service import extract_text, chunk_text as ct
 
     success = 0
     for doc_name, url in PCDT_PDFS:
@@ -428,14 +462,13 @@ async def index_pcdt(pool: asyncpg.Pool, api_key: str) -> None:
             print(f"     ✗  resposta não é PDF, pulando")
             continue
 
-        text = extract_text(content, "application/pdf", f"{doc_name}.pdf")
-        if len(text.strip()) < 200:
+        chunks, page_numbers = chunk_pdf_with_pages(content, chunk_tokens=700, overlap=100)
+        if not chunks:
             print(f"     ✗  PDF sem texto, pulando")
             continue
 
-        chunks = ct(text, chunk_tokens=700, overlap=100)
-        doc_id = await upsert_shared_doc(pool, doc_name, "PCDT")
-        n = await index_chunks(pool, doc_id, chunks, api_key, doc_name)
+        doc_id = await upsert_shared_doc(pool, doc_name, "PCDT", file_url=url)
+        n = await index_chunks(pool, doc_id, chunks, api_key, doc_name, page_numbers=page_numbers)
         if n > 0:
             success += 1
 
@@ -446,8 +479,6 @@ async def index_pcdt(pool: asyncpg.Pool, api_key: str) -> None:
 
 async def index_cab(pool: asyncpg.Pool, api_key: str) -> None:
     print(f"\n📚 CABs e Manuais MS — {len(CAB_PDFS)} documentos")
-
-    from app.services.rag_service import extract_text, chunk_text as ct
 
     success = 0
     for doc_name, url in CAB_PDFS:
@@ -461,14 +492,13 @@ async def index_cab(pool: asyncpg.Pool, api_key: str) -> None:
             print(f"     ✗  resposta não é PDF, pulando")
             continue
 
-        text = extract_text(content, "application/pdf", f"{doc_name}.pdf")
-        if len(text.strip()) < 200:
+        chunks, page_numbers = chunk_pdf_with_pages(content, chunk_tokens=700, overlap=100)
+        if not chunks:
             print(f"     ✗  PDF sem texto, pulando")
             continue
 
-        chunks = ct(text, chunk_tokens=700, overlap=100)
-        doc_id = await upsert_shared_doc(pool, doc_name, "CAB")
-        n = await index_chunks(pool, doc_id, chunks, api_key, doc_name)
+        doc_id = await upsert_shared_doc(pool, doc_name, "CAB", file_url=url)
+        n = await index_chunks(pool, doc_id, chunks, api_key, doc_name, page_numbers=page_numbers)
         if n > 0:
             success += 1
 

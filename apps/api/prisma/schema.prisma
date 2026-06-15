@@ -85,20 +85,21 @@ model Tenant {
   planExpiresAt DateTime?
   metadata      Json?
 
-  users         User[]
-  roles         Role[]
-  permissions   Permission[]
-  contacts      Contact[]
-  professionals Professional[]
-  cases         CaseRecord[]
-  events        Event[]
-  documents     Document[]
-  conversations Conversation[]
-  agents        Agent[]
-  approvals     Approval[]
-  auditLogs     AuditLog[]
-  notifications Notification[]
-  tenantAgents  TenantAgent[]
+  users           User[]
+  roles           Role[]
+  permissions     Permission[]
+  contacts        Contact[]
+  professionals   Professional[]
+  cases           CaseRecord[]
+  events          Event[]
+  documents       Document[]
+  conversations   Conversation[]
+  agents          Agent[]
+  approvals       Approval[]
+  auditLogs       AuditLog[]
+  notifications   Notification[]
+  tenantAgents    TenantAgent[]
+  waitlistEntries Waitlist[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -197,11 +198,12 @@ model Contact {
   documentNumber String?
   metadata       Json?
 
-  tenant        Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  cases         CaseRecord[]
-  events        Event[]
-  documents     Document[]
-  conversations Conversation[]
+  tenant          Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  cases           CaseRecord[]
+  events          Event[]
+  documents       Document[]
+  conversations   Conversation[]
+  waitlistEntries Waitlist[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -220,8 +222,9 @@ model Professional {
   phone    String?
   metadata Json?
 
-  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  events Event[]
+  tenant          Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  events          Event[]
+  waitlistEntries Waitlist[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -439,6 +442,7 @@ model SharedDocumentChunk {
   id         String @id @default(uuid()) @db.Uuid
   documentId String @db.Uuid
   chunkIndex Int    @default(0)
+  pageNumber Int?
   content    String
   /// pgvector embedding — managed via raw SQL
   embedding  Unsupported("vector(1536)")?
@@ -545,4 +549,26 @@ model Notification {
   @@index([tenantId])
   @@index([tenantId, read])
   @@map("notifications")
+}
+
+model Waitlist {
+  id             String    @id @default(uuid()) @db.Uuid
+  tenantId       String    @db.Uuid
+  contactId      String    @db.Uuid
+  professionalId String?   @db.Uuid
+  type           String?
+  notes          String?
+  status         String    @default("waiting")
+  notifiedAt     DateTime?
+
+  tenant       Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  contact      Contact       @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  professional Professional? @relation(fields: [professionalId], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([tenantId])
+  @@index([tenantId, status])
+  @@map("waitlist")
 }

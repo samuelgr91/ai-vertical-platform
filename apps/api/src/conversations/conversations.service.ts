@@ -96,6 +96,7 @@ export class ConversationsService {
     const msgs = await this.prisma.message.findMany({
       where: { conversationId },
       orderBy: { createdAt: 'asc' },
+      select: { id: true, senderType: true, content: true, createdAt: true, metadata: true },
     });
 
     return msgs.map((m) => this.toMessageResponse(m));
@@ -105,28 +106,34 @@ export class ConversationsService {
     const conv = await this.prisma.conversation.findFirst({ where: { id: conversationId, tenantId } });
     if (!conv) throw new NotFoundException('Conversa não encontrada');
 
+    // Build history BEFORE saving current message so it is not passed twice to the agent
+    const history: { role: string; content: string }[] = conv.contactId ? await this._buildHistory(conversationId) : [];
+
     // Persist user message
     await this.prisma.message.create({
       data: { conversationId, userId, senderType: MessageSenderType.USER, content },
     });
 
-    // Call RAG → get AI reply
     let replyContent = '';
     let sources: RagSource[] = [];
-    let model = 'unknown';
 
     try {
-      const ragResult = await this.aiService.queryRag(content, tenantId);
-      replyContent = ragResult.answer;
-      sources = ragResult.sources;
-      model = ragResult.model;
+      if (conv.contactId) {
+        const reply = await this.aiService.callReceptionist(content, conv.contactId, tenantId, conversationId, history);
+        replyContent = reply ?? 'Não foi possível processar sua pergunta no momento. Tente novamente em instantes.';
+      } else {
+        // Fallback: RAG for conversations without a linked contact
+        const ragResult = await this.aiService.queryRag(content, tenantId);
+        replyContent = ragResult.answer;
+        sources = ragResult.sources;
+      }
     } catch (err: unknown) {
-      this.logger.warn('RAG query failed, falling back to generic reply', err);
+      this.logger.warn('AI query failed', err);
       replyContent = 'Não foi possível processar sua pergunta no momento. Tente novamente em instantes.';
     }
 
     const meta: MessageMeta = {
-      agent: 'Assistente IA',
+      agent: conv.contactId ? 'Recepcionista Virtual' : 'Assistente IA',
       sources: sources.map((s) => ({ documentId: s.document_id, title: s.title, score: s.score })),
     };
 
@@ -146,6 +153,19 @@ export class ConversationsService {
     });
 
     return this.toMessageResponse(agentMsg);
+  }
+
+  private async _buildHistory(conversationId: string, limit = 20): Promise<{ role: string; content: string }[]> {
+    const msgs = await this.prisma.message.findMany({
+      where: { conversationId },
+      orderBy: { createdAt: 'asc' },
+      take: limit,
+      select: { senderType: true, content: true },
+    });
+    return msgs.map((m) => ({
+      role: m.senderType === MessageSenderType.USER ? 'user' : 'assistant',
+      content: m.content,
+    }));
   }
 
   private toMessageResponse(m: {

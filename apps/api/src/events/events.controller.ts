@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, Query } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, Get, Param, Patch, Post, Query } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { JwtPayload } from '../auth/strategies/jwt.strategy';
@@ -16,8 +16,36 @@ export class EventsController {
     @CurrentUser() user: JwtPayload,
     @Query('from') from?: string,
     @Query('to') to?: string,
+    @Query('contactId') contactId?: string,
   ) {
-    return this.eventsService.findAll(user.tenantId, from, to);
+    return this.eventsService.findAll(user.tenantId, from, to, contactId);
+  }
+
+  @Get('available-slots')
+  getAvailableSlots(
+    @CurrentUser() user: JwtPayload,
+    @Query('date') date: string,
+    @Query('professionalId') professionalId?: string,
+    @Query('durationMins') durationMins?: string,
+  ) {
+    const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    if (professionalId && !UUID_RE.test(professionalId)) {
+      throw new BadRequestException(`professionalId must be a UUID, got: '${professionalId}'`);
+    }
+    return this.eventsService.getAvailableSlots(
+      user.tenantId,
+      date,
+      professionalId,
+      durationMins ? parseInt(durationMins, 10) : 30,
+    );
+  }
+
+  @Post('waitlist')
+  addToWaitlist(
+    @CurrentUser() user: JwtPayload,
+    @Body() body: { contactId: string; professionalId?: string; type?: string; notes?: string },
+  ) {
+    return this.eventsService.addToWaitlist(user.tenantId, body);
   }
 
   @Get(':id')
@@ -34,7 +62,7 @@ export class EventsController {
   update(
     @CurrentUser() user: JwtPayload,
     @Param('id') id: string,
-    @Body() patch: { status?: string; title?: string; endsAt?: string },
+    @Body() patch: { status?: string; title?: string; startsAt?: string; endsAt?: string },
   ) {
     return this.eventsService.update(user.tenantId, id, patch);
   }

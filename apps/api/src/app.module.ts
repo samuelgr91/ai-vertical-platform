@@ -26,6 +26,8 @@ import { MailModule } from './mail/mail.module';
 import { WebhooksModule } from './webhooks/webhooks.module';
 import { PlansModule } from './plans/plans.module';
 import { SharedDocumentsModule } from './shared-documents/shared-documents.module';
+import { CalendarModule } from './calendar/calendar.module';
+import { ProfessionalsModule } from './professionals/professionals.module';
 
 @Module({
   imports: [
@@ -57,6 +59,8 @@ import { SharedDocumentsModule } from './shared-documents/shared-documents.modul
     WebhooksModule,
     PlansModule,
     SharedDocumentsModule,
+    CalendarModule,
+    ProfessionalsModule,
   ],
   providers: [
     {

@@ -17,6 +17,8 @@ interface TenantMeta {
   approvalThreshold?: 'low' | 'medium' | 'high';
   enabledChannels?: { whatsapp: boolean; email: boolean; calendar: boolean };
   whatsappConfig?: WhatsAppConfig;
+  calendarProvider?: 'internal' | 'google';
+  googleCalendar?: { calendarId?: string; calendarName?: string; accessToken?: string; refreshToken?: string; connectedAt?: string };
 }
 
 export type { WhatsAppConfig, TenantMeta };

@@ -1,0 +1,210 @@
+import { Injectable, Logger } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { google, calendar_v3 } from 'googleapis';
+
+export interface OAuthState {
+  tenantId: string;
+  professionalId?: string;
+}
+
+const TZ = 'America/Sao_Paulo';
+const BUSINESS_START_H = 8;
+const BUSINESS_END_H = 18;
+
+@Injectable()
+export class GoogleCalendarService {
+  private readonly logger = new Logger(GoogleCalendarService.name);
+
+  constructor(private readonly config: ConfigService) {}
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private createOAuth2Client(): any {
+    return new google.auth.OAuth2(
+      this.config.get<string>('GOOGLE_CLIENT_ID'),
+      this.config.get<string>('GOOGLE_CLIENT_SECRET'),
+      this.config.get<string>('GOOGLE_REDIRECT_URI'),
+    );
+  }
+
+  getAuthUrl(state: OAuthState): string {
+    const client = this.createOAuth2Client();
+    return client.generateAuthUrl({
+      access_type: 'offline',
+      prompt: 'consent',
+      scope: [
+        'https://www.googleapis.com/auth/calendar',
+        'https://www.googleapis.com/auth/calendar.events',
+        'https://www.googleapis.com/auth/userinfo.email',
+      ],
+      state: Buffer.from(JSON.stringify(state)).toString('base64'),
+    });
+  }
+
+  parseState(raw: string): OAuthState {
+    try {
+      return JSON.parse(Buffer.from(raw, 'base64').toString('utf8')) as OAuthState;
+    } catch {
+      // legacy: raw was just tenantId
+      return { tenantId: raw };
+    }
+  }
+
+  async getConnectedEmail(accessToken: string, refreshToken: string): Promise<string> {
+    try {
+      const client = this.createOAuth2Client();
+      client.setCredentials({ access_token: accessToken, refresh_token: refreshToken });
+      const oauth2 = google.oauth2({ version: 'v2', auth: client });
+      const res = await oauth2.userinfo.get();
+      return res.data.email ?? '';
+    } catch {
+      return '';
+    }
+  }
+
+  async exchangeCode(code: string): Promise<{ accessToken: string; refreshToken: string; expiry: number }> {
+    const client = this.createOAuth2Client();
+    const { tokens } = await client.getToken(code) as { tokens: { access_token?: string; refresh_token?: string; expiry_date?: number } };
+    return {
+      accessToken: tokens.access_token ?? '',
+      refreshToken: tokens.refresh_token ?? '',
+      expiry: tokens.expiry_date ?? 0,
+    };
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private buildClient(accessToken: string, refreshToken: string): { client: any; cal: calendar_v3.Calendar } {
+    const client = this.createOAuth2Client();
+    client.setCredentials({ access_token: accessToken, refresh_token: refreshToken });
+    const cal = google.calendar({ version: 'v3', auth: client });
+    return { client, cal };
+  }
+
+  async listCalendars(accessToken: string, refreshToken: string): Promise<{ id: string; name: string; primary: boolean }[]> {
+    const { cal } = this.buildClient(accessToken, refreshToken);
+    const res = await cal.calendarList.list();
+    return (res.data.items ?? []).map((c) => ({
+      id: c.id ?? '',
+      name: c.summary ?? '',
+      primary: c.primary ?? false,
+    }));
+  }
+
+  async getAvailableSlots(
+    accessToken: string,
+    refreshToken: string,
+    calendarId: string,
+    date: string,
+    durationMins = 30,
+  ): Promise<string[]> {
+    const { cal } = this.buildClient(accessToken, refreshToken);
+
+    const dayStartBRT = new Date(`${date}T${String(BUSINESS_START_H).padStart(2, '0')}:00:00-03:00`);
+    const dayEndBRT = new Date(`${date}T${String(BUSINESS_END_H).padStart(2, '0')}:00:00-03:00`);
+
+    const freeBusyRes = await cal.freebusy.query({
+      requestBody: {
+        timeMin: dayStartBRT.toISOString(),
+        timeMax: dayEndBRT.toISOString(),
+        timeZone: TZ,
+        items: [{ id: calendarId }],
+      },
+    });
+
+    const busy = (freeBusyRes.data.calendars?.[calendarId]?.busy ?? []).map((b) => ({
+      start: new Date(b.start ?? '').getTime(),
+      end: new Date(b.end ?? '').getTime(),
+    }));
+
+    const slots: string[] = [];
+    let cur = new Date(dayStartBRT);
+    const slotMs = durationMins * 60_000;
+
+    while (cur.getTime() + slotMs <= dayEndBRT.getTime()) {
+      const slotEnd = cur.getTime() + slotMs;
+      const isOverlap = busy.some((b) => cur.getTime() < b.end && slotEnd > b.start);
+      if (!isOverlap) slots.push(cur.toISOString());
+      cur = new Date(cur.getTime() + slotMs);
+    }
+
+    return slots;
+  }
+
+  async createEvent(
+    accessToken: string,
+    refreshToken: string,
+    calendarId: string,
+    event: { title: string; startsAt: string; durationMins?: number; contactName?: string; description?: string },
+  ): Promise<{ googleEventId: string; htmlLink: string }> {
+    const { cal } = this.buildClient(accessToken, refreshToken);
+
+    const start = new Date(event.startsAt);
+    const end = new Date(start.getTime() + (event.durationMins ?? 30) * 60_000);
+
+    const res = await cal.events.insert({
+      calendarId,
+      requestBody: {
+        summary: event.title,
+        description: event.description ?? (event.contactName ? `Paciente: ${event.contactName}` : undefined),
+        start: { dateTime: start.toISOString(), timeZone: TZ },
+        end: { dateTime: end.toISOString(), timeZone: TZ },
+      },
+    });
+
+    return {
+      googleEventId: res.data.id ?? '',
+      htmlLink: res.data.htmlLink ?? '',
+    };
+  }
+
+  async updateEvent(
+    accessToken: string,
+    refreshToken: string,
+    calendarId: string,
+    googleEventId: string,
+    patch: { title?: string; startsAt?: string; durationMins?: number },
+  ): Promise<void> {
+    const { cal } = this.buildClient(accessToken, refreshToken);
+    const existing = await cal.events.get({ calendarId, eventId: googleEventId });
+    const body: calendar_v3.Schema$Event = { ...existing.data };
+
+    if (patch.title) body.summary = patch.title;
+    if (patch.startsAt) {
+      const start = new Date(patch.startsAt);
+      const end = new Date(start.getTime() + (patch.durationMins ?? 30) * 60_000);
+      body.start = { dateTime: start.toISOString(), timeZone: TZ };
+      body.end = { dateTime: end.toISOString(), timeZone: TZ };
+    }
+
+    await cal.events.update({ calendarId, eventId: googleEventId, requestBody: body });
+  }
+
+  async deleteEvent(
+    accessToken: string,
+    refreshToken: string,
+    calendarId: string,
+    googleEventId: string,
+  ): Promise<void> {
+    const { cal } = this.buildClient(accessToken, refreshToken);
+    await cal.events.delete({ calendarId, eventId: googleEventId });
+  }
+
+  async refreshIfNeeded(
+    accessToken: string,
+    refreshToken: string,
+    expiry: number,
+  ): Promise<{ accessToken: string; expiry: number } | null> {
+    if (expiry > 0 && Date.now() < expiry - 60_000) return null;
+    try {
+      const client = this.createOAuth2Client();
+      client.setCredentials({ refresh_token: refreshToken });
+      const result = await client.refreshAccessToken() as { credentials: { access_token?: string; expiry_date?: number } };
+      return {
+        accessToken: result.credentials.access_token ?? accessToken,
+        expiry: result.credentials.expiry_date ?? 0,
+      };
+    } catch (err) {
+      this.logger.warn(`Token refresh failed: ${String(err)}`);
+      return null;
+    }
+  }
+}

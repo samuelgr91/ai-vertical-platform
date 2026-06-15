@@ -137,6 +137,9 @@ class ChunkResult:
     chunk_index: int
     content: str
     score: float
+    source_url: str = ""
+    page_number: int | None = None
+    category: str = ""
 
 
 async def search_similar(
@@ -232,7 +235,10 @@ async def search_similar_hybrid(
                     SELECT sdc."documentId",
                            '[BASE] ' || sd.name AS title,
                            sdc."chunkIndex",
+                           sdc."pageNumber",
                            sdc.content,
+                           COALESCE(sd."fileUrl", '') AS source_url,
+                           sd.category,
                            1 - (sdc.embedding <=> $1::vector) AS score
                     FROM   shared_document_chunks sdc
                     JOIN   shared_documents sd ON sd.id = sdc."documentId"
@@ -256,6 +262,9 @@ async def search_similar_hybrid(
                 chunk_index=r["chunkIndex"],
                 content=r["content"],
                 score=float(r["score"]),
+                source_url=r.get("source_url", "") or "",
+                page_number=r.get("pageNumber") or r.get("page_number"),
+                category=r.get("category", "") or "",
             )
             for r in all_rows[:top_k]
         ]
@@ -269,21 +278,24 @@ async def store_shared_chunks(
     document_id: str,
     chunks: list[str],
     embeddings: list[list[float]],
+    page_numbers: list[int] | None = None,
 ) -> int:
     """Stores chunks for a SharedDocument. Returns count stored."""
     from pgvector.asyncpg import Vector
     async with pool.acquire() as conn:
         await conn.execute('DELETE FROM shared_document_chunks WHERE "documentId" = $1', document_id)
         for idx, (chunk, embedding) in enumerate(zip(chunks, embeddings)):
+            page_num = page_numbers[idx] if page_numbers and idx < len(page_numbers) else None
             await conn.execute(
                 """
                 INSERT INTO shared_document_chunks
-                  (id, "documentId", "chunkIndex", content, embedding, "createdAt")
+                  (id, "documentId", "chunkIndex", "pageNumber", content, embedding, "createdAt")
                 VALUES
-                  (gen_random_uuid(), $1, $2, $3, $4, now())
+                  (gen_random_uuid(), $1, $2, $3, $4, $5, now())
                 """,
                 document_id,
                 idx,
+                page_num,
                 chunk,
                 Vector(embedding),
             )

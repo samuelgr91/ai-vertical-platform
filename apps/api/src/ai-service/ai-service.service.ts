@@ -118,6 +118,26 @@ export class AiServiceService {
     return this.baseUrl;
   }
 
+  async callReceptionist(
+    message: string,
+    contactId: string,
+    tenantId: string,
+    conversationId: string,
+    history: { role: string; content: string }[] = [],
+  ): Promise<string | null> {
+    try {
+      const { data } = await this.http.axiosRef.post(
+        `${this.baseUrl}/recepcionista/run`,
+        { message, contact_id: contactId, tenant_id: tenantId, conversation_id: conversationId, history },
+        { timeout: 60_000 },
+      );
+      return (data as { reply?: string }).reply ?? null;
+    } catch (err: unknown) {
+      this.logger.warn(`Receptionist call failed: ${String(err)}`);
+      return null;
+    }
+  }
+
   async streamAgentRun(payload: Record<string, unknown>) {
     return this.http.axiosRef.post(
       `${this.baseUrl}/agents/run/stream`,

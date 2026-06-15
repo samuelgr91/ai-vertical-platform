@@ -52,6 +52,88 @@ const SEED_AGENTS = [
   },
 ];
 
+// ─── Professionals ────────────────────────────────────────────────────────────
+const PROFESSIONALS_DATA = [
+  {
+    name: 'Dr. Carlos Mendes',
+    email: 'carlos.mendes@clinicasaolucas.com',
+    phone: '(11) 3000-1001',
+    meta: {
+      crm: 'CRM 45821/SP',
+      specialty: 'Clínica Geral',
+      workingDays: 'Seg, Ter, Qua, Qui, Sex',
+      workingHours: '08:00–12:00 e 14:00–18:00',
+      consultationDurationMins: 30,
+      bio: 'Médico clínico geral com 15 anos de experiência. Atende adultos e idosos.',
+    },
+  },
+  {
+    name: 'Dra. Fernanda Oliveira',
+    email: 'fernanda.oliveira@clinicasaolucas.com',
+    phone: '(11) 3000-1002',
+    meta: {
+      crm: 'CRM 67234/SP',
+      specialty: 'Cardiologia',
+      workingDays: 'Seg, Qua, Sex',
+      workingHours: '09:00–17:00',
+      consultationDurationMins: 45,
+      bio: 'Cardiologista com especialização em ecocardiografia e prevenção cardiovascular.',
+    },
+  },
+  {
+    name: 'Dr. Rafael Souza',
+    email: 'rafael.souza@clinicasaolucas.com',
+    phone: '(11) 3000-1003',
+    meta: {
+      crm: 'CRM 89045/SP',
+      specialty: 'Ortopedia',
+      workingDays: 'Ter, Qui, Sex',
+      workingHours: '08:00–16:00',
+      consultationDurationMins: 30,
+      bio: 'Ortopedista especializado em joelho e coluna. Cirurgião com 10 anos de experiência.',
+    },
+  },
+  {
+    name: 'Dra. Camila Ramos',
+    email: 'camila.ramos@clinicasaolucas.com',
+    phone: '(11) 3000-1004',
+    meta: {
+      crm: 'CRM 54321/SP',
+      specialty: 'Dermatologia',
+      workingDays: 'Seg, Ter, Qui',
+      workingHours: '10:00–18:00',
+      consultationDurationMins: 30,
+      bio: 'Dermatologista com foco em dermatoscopia, acne, envelhecimento cutâneo e dermatite.',
+    },
+  },
+  {
+    name: 'Dra. Patrícia Nunes',
+    email: 'patricia.nunes@clinicasaolucas.com',
+    phone: '(11) 3000-1005',
+    meta: {
+      crm: 'CRM 72819/SP',
+      specialty: 'Ginecologia',
+      workingDays: 'Seg, Qua, Sex',
+      workingHours: '08:00–14:00',
+      consultationDurationMins: 40,
+      bio: 'Ginecologista e obstetra. Pré-natal de baixo e alto risco, saúde da mulher.',
+    },
+  },
+  {
+    name: 'Dr. André Costa',
+    email: 'andre.costa@clinicasaolucas.com',
+    phone: '(11) 3000-1006',
+    meta: {
+      crm: 'CRM 61047/SP',
+      specialty: 'Psiquiatria',
+      workingDays: 'Ter, Qui',
+      workingHours: '14:00–20:00',
+      consultationDurationMins: 60,
+      bio: 'Psiquiatra com experiência em depressão, ansiedade, TDAH e transtorno bipolar.',
+    },
+  },
+];
+
 const CONTACTS_DATA = [
   { name: 'Ana Paula Ferreira', email: 'ana.ferreira@gmail.com', phone: '(11) 98765-4321', documentNumber: '123.456.789-01', obs: 'Hipertensa, usa losartana 50mg. Alergia a dipirona.' },
   { name: 'João Batista Costa', email: 'joao.costa@hotmail.com', phone: '(11) 97654-3210', documentNumber: '234.567.890-12', obs: 'Diabético tipo 2. Usa metformina 850mg.' },
@@ -68,6 +150,11 @@ const CONTACTS_DATA = [
   { name: 'Sandra Regina Martins', email: 'sandra.martins@gmail.com', phone: '(11) 96543-3456', documentNumber: '333.444.555-66', obs: 'Menopausa. Em terapia hormonal.' },
   { name: 'Eduardo Luiz Cardoso', email: 'eduardo.cardoso@hotmail.com', phone: '(11) 95432-4567', documentNumber: '444.555.666-77', obs: 'DPOC leve. Ex-fumante.' },
   { name: 'Beatriz Helena Correia', email: 'beatriz.correia@gmail.com', phone: '(11) 94321-5678', documentNumber: '555.666.777-88', obs: 'Depressão leve. Em acompanhamento psiquiátrico.' },
+  { name: 'Rodrigo Fernandes Lima', email: 'rodrigo.lima@gmail.com', phone: '(11) 98741-3300', documentNumber: '666.777.888-99', obs: 'Ansiedade generalizada. Iniciando acompanhamento psiquiátrico.' },
+  { name: 'Isabela Moreira Santos', email: 'isabela.santos@outlook.com', phone: '(11) 99302-1147', documentNumber: '777.888.999-00', obs: 'Acne grave. Usando adapaleno e clindamicina tópica.' },
+  { name: 'Felipe Augusto Braga', email: 'felipe.braga@gmail.com', phone: '(11) 97115-8823', documentNumber: '888.999.000-11', obs: 'Dor no ombro direito há 2 meses. Possível tendinite.' },
+  { name: 'Carla Beatriz Duarte', email: 'carla.duarte@gmail.com', phone: '(11) 96203-5541', documentNumber: '999.000.111-22', obs: 'Gestante, 12 semanas. Primeiro pré-natal.' },
+  { name: 'Thiago Nascimento Vieira', email: 'thiago.vieira@hotmail.com', phone: '(11) 94592-7734', documentNumber: '101.202.303-44', obs: 'Hipertensão estágio 1. Sem medicação ainda.' },
 ];
 
 const now = new Date();
@@ -82,8 +169,31 @@ async function main() {
   // ─── Tenant ────────────────────────────────────────────────────────────────
   const tenant = await prisma.tenant.upsert({
     where: { slug: 'demo-healthcare' },
-    update: { name: 'Clínica São Lucas' },
-    create: { name: 'Clínica São Lucas', slug: 'demo-healthcare', vertical: TenantVertical.HEALTHCARE },
+    update: {
+      name: 'Clínica São Lucas',
+      metadata: {
+        toneOfVoice: 'Cordial, acolhedor e profissional. Tratar pacientes pelo primeiro nome.',
+        businessHours: 'Seg–Sex 08:00–20:00, Sáb 08:00–13:00',
+        approvalThreshold: 'medium',
+        enabledChannels: { whatsapp: true, email: true, calendar: true },
+        whatsappConfig: { enabled: false, phoneNumberId: '', wabaId: '', apiToken: '', verifyToken: '' },
+        calendarProvider: 'internal',
+      },
+    },
+    create: {
+      name: 'Clínica São Lucas',
+      slug: 'demo-healthcare',
+      vertical: TenantVertical.HEALTHCARE,
+      plan: Plan.CLINIC,
+      metadata: {
+        toneOfVoice: 'Cordial, acolhedor e profissional. Tratar pacientes pelo primeiro nome.',
+        businessHours: 'Seg–Sex 08:00–20:00, Sáb 08:00–13:00',
+        approvalThreshold: 'medium',
+        enabledChannels: { whatsapp: true, email: true, calendar: true },
+        whatsappConfig: { enabled: false, phoneNumberId: '', wabaId: '', apiToken: '', verifyToken: '' },
+        calendarProvider: 'internal',
+      },
+    },
   });
 
   // ─── User Admin ─────────────────────────────────────────────────────────────
@@ -98,7 +208,6 @@ async function main() {
   for (const a of SEED_AGENTS) {
     const existing = await prisma.agent.findFirst({ where: { tenantId: tenant.id, name: a.name } });
     if (existing) {
-      // Update allowedTools to include new tools
       await prisma.agent.update({
         where: { id: existing.id },
         data: { allowedTools: a.allowedTools, instructions: a.instructions },
@@ -119,23 +228,20 @@ async function main() {
   }
 
   // ─── Professionals ──────────────────────────────────────────────────────────
-  for (const [pName, pEmail, pPhone, pMeta] of [
-    ['Dr. Carlos Mendes', 'carlos.mendes@clinica.com', '(11) 3000-1001', { crm: 'CRM 45821/SP', specialty: 'Clínico Geral' }],
-    ['Dra. Fernanda Oliveira', 'fernanda.oliveira@clinica.com', '(11) 3000-1002', { crm: 'CRM 67234/SP', specialty: 'Cardiologista' }],
-    ['Dr. Rafael Souza', 'rafael.souza@clinica.com', '(11) 3000-1003', { crm: 'CRM 89045/SP', specialty: 'Ortopedista' }],
-  ] as const) {
-    const exists = await prisma.professional.findFirst({ where: { tenantId: tenant.id, name: pName } });
+  for (const p of PROFESSIONALS_DATA) {
+    const exists = await prisma.professional.findFirst({ where: { tenantId: tenant.id, name: p.name } });
     if (!exists) {
-      await prisma.professional.create({ data: { tenantId: tenant.id, name: pName, email: pEmail, phone: pPhone, metadata: pMeta } });
+      await prisma.professional.create({
+        data: { tenantId: tenant.id, name: p.name, email: p.email, phone: p.phone, metadata: p.meta },
+      });
+    } else {
+      await prisma.professional.update({ where: { id: exists.id }, data: { metadata: p.meta } });
     }
   }
 
-  // Re-fetch professionals if upsert used dummy IDs
-  const [profMendes, profOliveira, profSouza] = await Promise.all([
-    prisma.professional.findFirst({ where: { tenantId: tenant.id, name: 'Dr. Carlos Mendes' } }),
-    prisma.professional.findFirst({ where: { tenantId: tenant.id, name: 'Dra. Fernanda Oliveira' } }),
-    prisma.professional.findFirst({ where: { tenantId: tenant.id, name: 'Dr. Rafael Souza' } }),
-  ]);
+  const profsByName = await prisma.professional.findMany({ where: { tenantId: tenant.id } });
+  const profMap: Record<string, string> = {};
+  for (const p of profsByName) profMap[p.name] = p.id;
 
   // ─── Contacts ───────────────────────────────────────────────────────────────
   const contactMap: Record<string, string> = {};
@@ -149,31 +255,57 @@ async function main() {
 
   // ─── Events ─────────────────────────────────────────────────────────────────
   const existingEventsCount = await prisma.event.count({ where: { tenantId: tenant.id } });
-  if (existingEventsCount === 0 && profMendes && profOliveira && profSouza) {
+  if (existingEventsCount === 0) {
+    const profMendes  = profMap['Dr. Carlos Mendes'];
+    const profOliveira = profMap['Dra. Fernanda Oliveira'];
+    const profSouza   = profMap['Dr. Rafael Souza'];
+    const profRamos   = profMap['Dra. Camila Ramos'];
+    const profNunes   = profMap['Dra. Patrícia Nunes'];
+    const profCosta   = profMap['Dr. André Costa'];
+
     await prisma.event.createMany({
       data: [
-        // Próxima semana — scheduled
-        { tenantId: tenant.id, title: 'Consulta Clínica Geral', type: 'consulta', startsAt: d(1, 9, 0), endsAt: d(1, 9, 30), contactId: contactMap['Ana Paula Ferreira'], professionalId: profMendes.id, status: 'scheduled' },
-        { tenantId: tenant.id, title: 'Consulta Cardiológica', type: 'consulta', startsAt: d(1, 14, 0), endsAt: d(1, 14, 45), contactId: contactMap['Carlos Eduardo Souza'], professionalId: profOliveira.id, status: 'scheduled' },
-        { tenantId: tenant.id, title: 'Consulta Ortopedia', type: 'consulta', startsAt: d(2, 10, 0), endsAt: d(2, 10, 30), contactId: contactMap['Marcos Vinicius Teixeira'], professionalId: profSouza.id, status: 'scheduled' },
-        { tenantId: tenant.id, title: 'Retorno Clínica Geral', type: 'retorno', startsAt: d(3, 9, 30), endsAt: d(3, 10, 0), contactId: contactMap['Roberto Alves Nunes'], professionalId: profMendes.id, status: 'scheduled' },
-        { tenantId: tenant.id, title: 'Pré-natal', type: 'consulta', startsAt: d(4, 11, 0), endsAt: d(4, 11, 30), contactId: contactMap['Patrícia Gomes Mendes'], professionalId: profMendes.id, status: 'scheduled' },
-        // Confirmadas
-        { tenantId: tenant.id, title: 'Consulta Cardiológica', type: 'consulta', startsAt: d(2, 14, 30), endsAt: d(2, 15, 15), contactId: contactMap['Ricardo Henrique Castro'], professionalId: profOliveira.id, status: 'confirmed' },
-        { tenantId: tenant.id, title: 'Consulta Ortopedia', type: 'consulta', startsAt: d(5, 9, 0), endsAt: d(5, 9, 30), contactId: contactMap['Eduardo Luiz Cardoso'], professionalId: profSouza.id, status: 'confirmed' },
-        { tenantId: tenant.id, title: 'Retorno Cardiológico', type: 'retorno', startsAt: d(6, 15, 0), endsAt: d(6, 15, 45), contactId: contactMap['Juliana Aparecida Lopes'], professionalId: profOliveira.id, status: 'confirmed' },
-        // Pendentes
-        { tenantId: tenant.id, title: 'Consulta Clínica Geral', type: 'consulta', startsAt: d(7, 10, 30), endsAt: d(7, 11, 0), contactId: contactMap['Sandra Regina Martins'], professionalId: profMendes.id, status: 'pending' },
-        { tenantId: tenant.id, title: 'Consulta Ortopedia', type: 'consulta', startsAt: d(7, 16, 0), endsAt: d(7, 16, 30), contactId: contactMap['Fernanda Lima Rocha'], professionalId: profSouza.id, status: 'pending' },
-        // No-show (passado)
-        { tenantId: tenant.id, title: 'Consulta Clínica Geral', type: 'consulta', startsAt: d(-7, 10, 0), endsAt: d(-7, 10, 30), contactId: contactMap['Antônio José Barbosa'], professionalId: profMendes.id, status: 'no_show' },
-        { tenantId: tenant.id, title: 'Retorno Ortopedia', type: 'retorno', startsAt: d(-3, 14, 0), endsAt: d(-3, 14, 30), contactId: contactMap['Beatriz Helena Correia'], professionalId: profSouza.id, status: 'no_show' },
+        // ── Clínica Geral (Dr. Mendes) ──
+        { tenantId: tenant.id, title: 'Consulta Clínica Geral', type: 'consulta', startsAt: d(1, 8, 0), endsAt: d(1, 8, 30), contactId: contactMap['Ana Paula Ferreira'], professionalId: profMendes, status: 'scheduled' },
+        { tenantId: tenant.id, title: 'Retorno Clínica Geral', type: 'retorno', startsAt: d(1, 9, 0), endsAt: d(1, 9, 30), contactId: contactMap['Roberto Alves Nunes'], professionalId: profMendes, status: 'scheduled' },
+        { tenantId: tenant.id, title: 'Consulta Clínica Geral', type: 'consulta', startsAt: d(3, 8, 30), endsAt: d(3, 9, 0), contactId: contactMap['Thiago Nascimento Vieira'], professionalId: profMendes, status: 'confirmed' },
+        { tenantId: tenant.id, title: 'Consulta Pré-natal', type: 'consulta', startsAt: d(4, 10, 0), endsAt: d(4, 10, 30), contactId: contactMap['Patrícia Gomes Mendes'], professionalId: profMendes, status: 'confirmed' },
+        { tenantId: tenant.id, title: 'Consulta Clínica Geral', type: 'consulta', startsAt: d(7, 14, 0), endsAt: d(7, 14, 30), contactId: contactMap['Antônio José Barbosa'], professionalId: profMendes, status: 'pending' },
+        { tenantId: tenant.id, title: 'Consulta Clínica Geral', type: 'consulta', startsAt: d(-5, 9, 0), endsAt: d(-5, 9, 30), contactId: contactMap['João Batista Costa'], professionalId: profMendes, status: 'completed' },
+        { tenantId: tenant.id, title: 'Consulta Clínica Geral', type: 'consulta', startsAt: d(-10, 10, 0), endsAt: d(-10, 10, 30), contactId: contactMap['Eduardo Luiz Cardoso'], professionalId: profMendes, status: 'no_show' },
+
+        // ── Cardiologia (Dra. Fernanda) ──
+        { tenantId: tenant.id, title: 'Consulta Cardiológica', type: 'consulta', startsAt: d(1, 14, 0), endsAt: d(1, 14, 45), contactId: contactMap['Carlos Eduardo Souza'], professionalId: profOliveira, status: 'confirmed' },
+        { tenantId: tenant.id, title: 'Retorno Cardiológico', type: 'retorno', startsAt: d(3, 9, 30), endsAt: d(3, 10, 15), contactId: contactMap['Ricardo Henrique Castro'], professionalId: profOliveira, status: 'scheduled' },
+        { tenantId: tenant.id, title: 'Consulta Cardiológica', type: 'consulta', startsAt: d(5, 14, 0), endsAt: d(5, 14, 45), contactId: contactMap['Luciana Cristina Pinto'], professionalId: profOliveira, status: 'scheduled' },
+        { tenantId: tenant.id, title: 'Consulta Cardiológica', type: 'consulta', startsAt: d(-3, 14, 0), endsAt: d(-3, 14, 45), contactId: contactMap['Ana Paula Ferreira'], professionalId: profOliveira, status: 'completed' },
+
+        // ── Ortopedia (Dr. Rafael) ──
+        { tenantId: tenant.id, title: 'Consulta Ortopédica', type: 'consulta', startsAt: d(2, 10, 0), endsAt: d(2, 10, 30), contactId: contactMap['Marcos Vinicius Teixeira'], professionalId: profSouza, status: 'confirmed' },
+        { tenantId: tenant.id, title: 'Consulta Ortopédica — Ombro', type: 'consulta', startsAt: d(4, 8, 30), endsAt: d(4, 9, 0), contactId: contactMap['Felipe Augusto Braga'], professionalId: profSouza, status: 'scheduled' },
+        { tenantId: tenant.id, title: 'Retorno Ortopédico — Coluna', type: 'retorno', startsAt: d(6, 10, 0), endsAt: d(6, 10, 30), contactId: contactMap['Maria das Graças Silva'], professionalId: profSouza, status: 'scheduled' },
+        { tenantId: tenant.id, title: 'Consulta Ortopédica', type: 'consulta', startsAt: d(-7, 10, 0), endsAt: d(-7, 10, 30), contactId: contactMap['Fernanda Lima Rocha'], professionalId: profSouza, status: 'no_show' },
+
+        // ── Dermatologia (Dra. Camila) ──
+        { tenantId: tenant.id, title: 'Consulta Dermatológica', type: 'consulta', startsAt: d(1, 10, 30), endsAt: d(1, 11, 0), contactId: contactMap['Isabela Moreira Santos'], professionalId: profRamos, status: 'confirmed' },
+        { tenantId: tenant.id, title: 'Retorno Dermatológico', type: 'retorno', startsAt: d(3, 11, 0), endsAt: d(3, 11, 30), contactId: contactMap['Juliana Aparecida Lopes'], professionalId: profRamos, status: 'scheduled' },
+        { tenantId: tenant.id, title: 'Consulta Dermatológica', type: 'consulta', startsAt: d(8, 13, 0), endsAt: d(8, 13, 30), contactId: contactMap['Eduardo Luiz Cardoso'], professionalId: profRamos, status: 'pending' },
+
+        // ── Ginecologia (Dra. Patrícia) ──
+        { tenantId: tenant.id, title: 'Consulta Ginecológica', type: 'consulta', startsAt: d(2, 8, 0), endsAt: d(2, 8, 40), contactId: contactMap['Sandra Regina Martins'], professionalId: profNunes, status: 'confirmed' },
+        { tenantId: tenant.id, title: 'Pré-natal 1º trimestre', type: 'consulta', startsAt: d(2, 9, 0), endsAt: d(2, 9, 40), contactId: contactMap['Carla Beatriz Duarte'], professionalId: profNunes, status: 'scheduled' },
+        { tenantId: tenant.id, title: 'Consulta Ginecológica', type: 'consulta', startsAt: d(5, 8, 0), endsAt: d(5, 8, 40), contactId: contactMap['Beatriz Helena Correia'], professionalId: profNunes, status: 'scheduled' },
+
+        // ── Psiquiatria (Dr. André) ──
+        { tenantId: tenant.id, title: 'Consulta Psiquiátrica', type: 'consulta', startsAt: d(2, 14, 0), endsAt: d(2, 15, 0), contactId: contactMap['Beatriz Helena Correia'], professionalId: profCosta, status: 'confirmed' },
+        { tenantId: tenant.id, title: 'Consulta Psiquiátrica', type: 'consulta', startsAt: d(4, 15, 0), endsAt: d(4, 16, 0), contactId: contactMap['Rodrigo Fernandes Lima'], professionalId: profCosta, status: 'scheduled' },
+        { tenantId: tenant.id, title: 'Retorno Psiquiátrico', type: 'retorno', startsAt: d(9, 14, 0), endsAt: d(9, 15, 0), contactId: contactMap['Beatriz Helena Correia'], professionalId: profCosta, status: 'pending' },
       ],
       skipDuplicates: true,
     });
   }
 
-  // ─── Documents ──────────────────────────────────────────────────────────────
+  // ─── Tenant-specific Documents ──────────────────────────────────────────────
   const docCardio = await prisma.document.upsert({
     where: { id: '10000000-0000-0000-0000-000000000001' },
     update: {},
@@ -202,7 +334,7 @@ async function main() {
     },
   });
 
-  // ─── Document Chunks (raw SQL para suporte a vector) ─────────────────────────
+  // ─── Document Chunks (zero-vector, serão substituídos pelo indexador) ─────
   const zeroVector = '[' + Array(1536).fill(0).join(',') + ']';
   const chunksCardio = [
     { id: '20000000-0000-0000-0000-000000000001', idx: 0, content: 'A anamnese cardiovascular deve incluir investigação de dor torácica, dispneia aos esforços, ortopneia e dispneia paroxística noturna. Investigar fatores de risco: hipertensão arterial, diabetes, dislipidemia, tabagismo, obesidade e histórico familiar de cardiopatia.' },
@@ -215,22 +347,12 @@ async function main() {
     { id: '20000000-0000-0000-0000-000000000006', idx: 2, content: 'Retornar imediatamente à clínica em caso de: piora da dor, aumento significativo do inchaço, formigamento ou perda de força nos membros, febre acima de 38°C ou dificuldade para movimentar a região afetada.' },
   ];
 
-  for (const chunk of chunksCardio) {
+  for (const chunk of [...chunksCardio, ...chunksOrtho]) {
+    const documentId = chunksCardio.includes(chunk) ? docCardio.id : docOrtho.id;
     await prisma.$executeRaw`
       INSERT INTO document_chunks (id, "tenantId", "documentId", "chunkIndex", content, embedding, "createdAt", "updatedAt")
       VALUES (
-        ${chunk.id}::uuid, ${tenant.id}::uuid, ${docCardio.id}::uuid,
-        ${chunk.idx}, ${chunk.content},
-        ${zeroVector}::vector,
-        NOW(), NOW()
-      ) ON CONFLICT (id) DO NOTHING
-    `;
-  }
-  for (const chunk of chunksOrtho) {
-    await prisma.$executeRaw`
-      INSERT INTO document_chunks (id, "tenantId", "documentId", "chunkIndex", content, embedding, "createdAt", "updatedAt")
-      VALUES (
-        ${chunk.id}::uuid, ${tenant.id}::uuid, ${docOrtho.id}::uuid,
+        ${chunk.id}::uuid, ${tenant.id}::uuid, ${documentId}::uuid,
         ${chunk.idx}, ${chunk.content},
         ${zeroVector}::vector,
         NOW(), NOW()
@@ -241,57 +363,49 @@ async function main() {
   // ─── Conversas + Mensagens ──────────────────────────────────────────────────
   const existingConvsCount = await prisma.conversation.count({ where: { tenantId: tenant.id } });
   if (existingConvsCount === 0) {
-    // Conv 1: Ana Paula — completed
+    // Conv 1: Ana Paula — agendamento completado
     const conv1 = await prisma.conversation.create({
       data: {
         tenantId: tenant.id, contactId: contactMap['Ana Paula Ferreira'],
         channel: 'WEB', status: 'completed',
-        metadata: { title: 'Dúvidas sobre consulta cardiológica' },
+        metadata: { title: 'Agendamento consulta cardiológica' },
       },
     });
     await prisma.message.createMany({
       data: [
-        { conversationId: conv1.id, senderType: MessageSenderType.CONTACT, content: 'Olá, queria saber como devo me preparar para a consulta cardiológica amanhã.' },
-        { conversationId: conv1.id, senderType: MessageSenderType.AGENT, content: 'Olá, Ana Paula! Para sua consulta cardiológica de amanhã, recomendo estar em jejum de 4 horas antes, trazer exames anteriores (ECG, ecocardiograma, exames de sangue recentes) e a lista de medicamentos em uso. Evite cafeína no dia da consulta. Chegue 15 minutos antes para aferição da pressão arterial em repouso.', metadata: { agent: 'Recepção', sources: [{ documentId: docCardio.id, title: 'Protocolo de Anamnese Cardiovascular' }] } },
-        { conversationId: conv1.id, senderType: MessageSenderType.CONTACT, content: 'Perfeito, muito obrigada!' },
+        { conversationId: conv1.id, senderType: MessageSenderType.CONTACT, content: 'Oi, preciso marcar uma consulta com a cardiologista.' },
+        { conversationId: conv1.id, senderType: MessageSenderType.AGENT, content: 'Olá, Ana Paula! Claro, temos a Dra. Fernanda Oliveira disponível. Ela atende às segundas, quartas e sextas das 09h às 17h. Qual seria o melhor horário para você?' },
+        { conversationId: conv1.id, senderType: MessageSenderType.CONTACT, content: 'Quarta de manhã seria ótimo.' },
+        { conversationId: conv1.id, senderType: MessageSenderType.AGENT, content: 'Perfeito! Tenho disponibilidade na próxima quarta às 09h00. Vou confirmar o agendamento para você com a Dra. Fernanda Oliveira. Consulta com duração de 45 minutos. Alguma dúvida?' },
+        { conversationId: conv1.id, senderType: MessageSenderType.CONTACT, content: 'Não, muito obrigada!' },
       ],
     });
 
-    // Conv 2: João Batista — awaiting_approval
+    // Conv 2: João Batista — aguardando aprovação
     const conv2 = await prisma.conversation.create({
       data: {
         tenantId: tenant.id, contactId: contactMap['João Batista Costa'],
-        channel: 'WEB', status: 'awaiting_approval',
+        channel: 'WHATSAPP', status: 'awaiting_approval',
         metadata: { title: 'Relato de dor no joelho' },
       },
     });
     await prisma.message.createMany({
       data: [
         { conversationId: conv2.id, senderType: MessageSenderType.CONTACT, content: 'Estou com dor forte no joelho direito há 3 dias, piora ao subir escadas. Tenho histórico de lesão nesse joelho.' },
-        { conversationId: conv2.id, senderType: MessageSenderType.AGENT, content: 'Entendi, João. Coletei suas informações para o pré-atendimento ortopédico. Estou preparando um rascunho de anamnese com base nos seus sintomas e histórico para revisão médica antes de encaminhar.', metadata: { agent: 'Pré-consulta' } },
+        { conversationId: conv2.id, senderType: MessageSenderType.AGENT, content: 'Entendi, João. Registrei suas informações para o pré-atendimento ortopédico. Preparei um resumo para revisão médica. Você tem disponibilidade esta semana para consulta com o Dr. Rafael Souza?' },
       ],
     });
 
-    // AgentRun para conv2 (awaiting_approval)
     const agentRunPre = await prisma.agentRun.create({
       data: {
         agentId: agentMap['Pré-consulta'], conversationId: conv2.id,
         input: { query: 'Estou com dor forte no joelho direito há 3 dias, piora ao subir escadas.' },
-        output: { answer: 'Anamnese coletada: Paciente João Batista Costa, 45 anos, diabético tipo 2. Queixa principal: gonalgia direita há 3 dias, EVA 7/10, piora ao subir escadas e em agachamento. Histórico de lesão prévia no joelho direito (2019). Sugiro: raio-X do joelho direito em 3 incidências, avaliação de meniscos e ligamentos.' },
+        output: { answer: 'Anamnese: João Batista Costa, diabético tipo 2. Gonalgia direita há 3 dias, EVA 7/10, piora ao subir escadas. Histórico de lesão no joelho direito (2019). Sugiro: raio-X joelho 3 incidências.' },
         status: 'awaiting_approval', model: 'gpt-4o-mini',
         tokensUsed: 1840, latencyMs: 4250,
       },
     });
-    await prisma.toolCall.create({
-      data: {
-        agentRunId: agentRunPre.id, toolName: 'rag_search',
-        input: { query: 'protocolo avaliação ortopédica joelho dor' },
-        output: { result: 'Orientações Pós-Consulta Ortopédica: chunk 0 — avaliação inicial...' },
-        status: 'success',
-      },
-    });
 
-    // Approval linked to conv2
     await prisma.approval.create({
       data: {
         tenantId: tenant.id, agentRunId: agentRunPre.id,
@@ -301,12 +415,12 @@ async function main() {
           conversationTitle: 'Relato de dor no joelho',
           agentName: 'Pré-consulta',
           contactName: 'João Batista Costa',
-          preview: 'Anamnese coletada: Paciente João Batista Costa, 45 anos, diabético tipo 2. Queixa principal: gonalgia direita há 3 dias, EVA 7/10, piora ao subir escadas...',
+          preview: 'Gonalgia direita há 3 dias, EVA 7/10, piora ao subir escadas...',
         },
       },
     });
 
-    // Conv 3: Maria das Graças — open, sem resposta
+    // Conv 3: Maria das Graças — remarcação aberta
     const conv3 = await prisma.conversation.create({
       data: {
         tenantId: tenant.id, contactId: contactMap['Maria das Graças Silva'],
@@ -321,25 +435,36 @@ async function main() {
       },
     });
 
-    // AgentRun completed para conv1
-    const agentRunRec = await prisma.agentRun.create({
+    // Conv 4: Rodrigo — psiquiatria via WhatsApp
+    const conv4 = await prisma.conversation.create({
+      data: {
+        tenantId: tenant.id, contactId: contactMap['Rodrigo Fernandes Lima'],
+        channel: 'WHATSAPP', status: 'completed',
+        metadata: { title: 'Consulta psiquiatria' },
+      },
+    });
+    await prisma.message.createMany({
+      data: [
+        { conversationId: conv4.id, senderType: MessageSenderType.CONTACT, content: 'Olá, vocês têm psiquiatra? Preciso de uma consulta.' },
+        { conversationId: conv4.id, senderType: MessageSenderType.AGENT, content: 'Olá, Rodrigo! Sim, temos o Dr. André Costa, psiquiatra com experiência em ansiedade, depressão e TDAH. Ele atende às terças e quintas das 14h às 20h. Consultas duram 60 minutos. Gostaria de agendar?' },
+        { conversationId: conv4.id, senderType: MessageSenderType.CONTACT, content: 'Sim! Quinta-feira às 15h seria possível?' },
+        { conversationId: conv4.id, senderType: MessageSenderType.AGENT, content: 'Perfeito, Rodrigo! Agendei para quinta-feira às 15h00 com o Dr. André Costa. Você receberá uma confirmação em breve. Alguma dúvida?' },
+      ],
+    });
+
+    // AgentRun completado para conv1
+    await prisma.agentRun.create({
       data: {
         agentId: agentMap['Recepção'], conversationId: conv1.id,
-        input: { query: 'Como devo me preparar para a consulta cardiológica amanhã?' },
-        output: { answer: 'Para sua consulta cardiológica de amanhã, recomendo estar em jejum de 4 horas antes, trazer exames anteriores e a lista de medicamentos.' },
+        input: { query: 'Preciso marcar uma consulta com a cardiologista.' },
+        output: { answer: 'Agendamento realizado com Dra. Fernanda Oliveira para quarta-feira às 09h00.' },
         status: 'completed', model: 'gpt-4o-mini',
         tokensUsed: 1320, latencyMs: 3180,
       },
     });
-    await prisma.toolCall.createMany({
-      data: [
-        { agentRunId: agentRunRec.id, toolName: 'rag_search', input: { query: 'preparo consulta cardiológica' }, output: { result: 'Protocolo de Anamnese Cardiovascular: chunk 0...' }, status: 'success' },
-        { agentRunId: agentRunRec.id, toolName: 'rag_search', input: { query: 'jejum exames cardiológicos' }, output: { result: 'Protocolo de Anamnese Cardiovascular: chunk 1...' }, status: 'success' },
-      ],
-    });
   }
 
-  // ─── AgentTemplates (catálogo de produto) ────────────────────────────────────
+  // ─── AgentTemplates ──────────────────────────────────────────────────────────
   const COPILOTO_PROMPT = `Você é o Copiloto de Consulta, um assistente de apoio à documentação clínica médica.
 
 IMPORTANTE: Você é um assistente de apoio à documentação clínica. Você nunca realiza diagnósticos nem prescreve tratamentos. Todos os seus outputs são rascunhos para revisão e validação do médico responsável.
@@ -372,11 +497,11 @@ O campo aviso deve sempre conter: "Este documento é um rascunho gerado por IA. 
 
   // ─── SharedDocuments (base RAG médica pública) ────────────────────────────────
   const sharedDocs = [
-    { name: 'Protocolos de Receituário CFM', category: 'RECEITUARIO', content: 'O receituário médico é o documento pelo qual o médico prescreve medicamentos ao paciente. O Conselho Federal de Medicina (CFM) estabelece normas para receituários simples, especiais (para psicotrópicos e antibióticos de uso restrito), de alto custo e manipulados. O receituário simples é utilizado para medicamentos comuns. O receituário especial em duas vias (cor azul) é obrigatório para substâncias sujeitas a controle especial (psicotrópicos, benzodiazepínicos). A Portaria SVS/MS 344/98 regulamenta os medicamentos sujeitos a controle especial. Todo receituário deve conter: identificação do médico (nome, CRM, endereço), identificação do paciente, data, nome do medicamento, concentração, forma farmacêutica, posologia, quantidade e assinatura.' },
-    { name: 'Tabela CID-10 — Capítulos Principais', category: 'CID10', content: 'A Classificação Internacional de Doenças (CID-10) organiza as doenças em capítulos. Capítulo I (A00-B99): Doenças infecciosas e parasitárias. Capítulo II (C00-D48): Neoplasias. Capítulo III (D50-D89): Doenças do sangue. Capítulo IV (E00-E90): Doenças endócrinas, nutricionais e metabólicas — inclui diabetes mellitus (E10-E14), hipotireoidismo (E03), hipercolesterolemia (E78). Capítulo V (F00-F99): Transtornos mentais — inclui depressão (F32-F33), ansiedade (F41), transtorno bipolar (F31). Capítulo VI (G00-G99): Doenças do sistema nervoso. Capítulo VII (H00-H59): Doenças do olho. Capítulo IX (I00-I99): Doenças do aparelho circulatório — inclui hipertensão arterial (I10), insuficiência cardíaca (I50), infarto (I21). Capítulo X (J00-J99): Doenças do aparelho respiratório — inclui asma (J45), DPOC (J44), pneumonia (J18). Capítulo XI (K00-K93): Doenças do aparelho digestivo. Capítulo XIII (M00-M99): Doenças do sistema osteomuscular — inclui lombalgia (M54.5), artrose (M15-M19). Capítulo XIV (N00-N99): Doenças do aparelho geniturinário. Capítulo XV (O00-O99): Gravidez, parto e puerpério.' },
-    { name: 'PCDT — Protocolos Clínicos e Diretrizes Terapêuticas', category: 'PCDT', content: 'Os Protocolos Clínicos e Diretrizes Terapêuticas (PCDT) são documentos que estabelecem critérios para o diagnóstico de doenças e tratamentos preconizados pelo Ministério da Saúde do Brasil. Principais PCDT em uso: Hipertensão Arterial Sistêmica — primeira linha: IECA ou BRA + diurético tiazídico + bloqueador de canal de cálcio. Meta pressórica < 140/90 mmHg. Diabetes Mellitus tipo 2 — primeira linha: metformina + mudanças no estilo de vida. Hipotireoidismo — levotiroxina sódica, dose ajustada pelo TSH. Asma — classificação em intermitente, persistente leve, moderada e grave. Tratamento com broncodilatador de curta ação (salbutamol) e corticoide inalatório. Depressão — ISRS como primeira linha (sertralina, fluoxetina, escitalopram). Mínimo 6 meses de tratamento após remissão. Hipercolesterolemia — estatinas (sinvastatina, atorvastatina) como primeira escolha, com meta de LDL conforme risco cardiovascular.' },
-    { name: 'RENAME 2024 — Relação Nacional de Medicamentos', category: 'RENAME', content: 'A RENAME (Relação Nacional de Medicamentos Essenciais) 2024 lista os medicamentos disponíveis pelo SUS. Antibióticos essenciais: amoxicilina 250mg/5ml e 500mg cápsulas, amoxicilina + clavulanato, azitromicina 500mg, ciprofloxacino 500mg, metronidazol 250mg e 400mg. Anti-hipertensivos: enalapril 5mg e 10mg, losartana potássica 50mg, anlodipino 5mg e 10mg, hidroclorotiazida 25mg. Antidiabéticos: metformina 500mg e 850mg, glibenclamida 5mg, insulina NPH e Regular. Analgésicos/Anti-inflamatórios: ibuprofeno 300mg e 600mg, paracetamol 500mg, dipirona 500mg, ácido acetilsalicílico 100mg e 500mg. Antiasmáticos: salbutamol 100mcg inalador, budesonida 200mcg, formoterol+budesonida. Antidepressivos/Ansiolíticos: sertralina 50mg e 100mg, fluoxetina 20mg, amitriptilina 25mg, diazepam 5mg e 10mg (controle especial). Estatinas: sinvastatina 20mg e 40mg, atorvastatina 10mg, 20mg e 40mg.' },
-    { name: 'Formatos de SOAP por Especialidade', category: 'SOAP_TEMPLATES', content: 'O formato SOAP é o padrão de documentação médica. S — Subjetivo: queixa principal do paciente, história da doença atual, revisão de sistemas, histórico médico, medicamentos em uso, alergias, histórico familiar e social. O — Objetivo: sinais vitais (PA, FC, FR, temperatura, SpO2, peso, altura, IMC), exame físico detalhado por sistemas, resultados de exames laboratoriais e de imagem recentes. A — Avaliação/Assessment: hipóteses diagnósticas principais e diferenciais, evolução de condições crônicas, raciocínio clínico. P — Plano: medicamentos prescritos com dose e posologia, exames solicitados, encaminhamentos, orientações ao paciente, retorno. Cardiologia SOAP: Subjetivo inclui dor torácica (caráter, irradiação, fatores de piora/melhora), dispneia, palpitações, síncope. Objetivo inclui ausculta cardíaca, pulsos periféricos, edema. Ortopedia SOAP: Subjetivo inclui dor musculoesquelética (EVA), limitação funcional. Objetivo inclui amplitude de movimento, testes especiais ortopédicos. Psiquiatria SOAP: Subjetivo inclui humor, sono, apetite, ideação suicida. Objetivo inclui exame do estado mental.' },
+    { name: 'Protocolos de Receituário CFM', category: 'RECEITUARIO', content: 'O receituário médico é o documento pelo qual o médico prescreve medicamentos ao paciente...' },
+    { name: 'Tabela CID-10 — Capítulos Principais', category: 'CID10', content: 'A Classificação Internacional de Doenças (CID-10) organiza as doenças em capítulos...' },
+    { name: 'PCDT — Protocolos Clínicos e Diretrizes Terapêuticas', category: 'PCDT', content: 'Os Protocolos Clínicos e Diretrizes Terapêuticas (PCDT) estabelecem critérios diagnósticos...' },
+    { name: 'RENAME 2024 — Relação Nacional de Medicamentos', category: 'RENAME', content: 'A RENAME (Relação Nacional de Medicamentos Essenciais) 2024 lista medicamentos disponíveis pelo SUS...' },
+    { name: 'Formatos de SOAP por Especialidade', category: 'SOAP_TEMPLATES', content: 'O formato SOAP é o padrão de documentação médica: Subjetivo, Objetivo, Avaliação, Plano...' },
   ];
 
   for (const doc of sharedDocs) {
@@ -404,15 +529,15 @@ O campo aviso deve sempre conter: "Este documento é um rascunho gerado por IA. 
 
   console.log(`
 ✅ Seed concluído:
-   Tenant: ${tenant.name} (${tenant.slug}) — plano: SOLO
+   Tenant: ${tenant.name} (${tenant.slug}) — plano: CLINIC
    Admin: admin@demo.com / admin123
-   Profissionais: ${cntProfessionals}
+   Profissionais: ${cntProfessionals} (Clínica Geral, Cardiologia, Ortopedia, Dermatologia, Ginecologia, Psiquiatria)
    Pacientes: ${cntContacts}
    Consultas: ${cntEvents} (${nextWeekEvents} próxima semana, ${noShowCount} no-show)
-   Documentos indexados: ${cntDocs} (6 chunks)
+   Documentos: ${cntDocs} (6 chunks — rode index_clinic_info.py para embeddings reais)
    Conversas: ${cntConvs} (${cntApprovals} aprovação pendente)
    Catálogo de agentes: ${cntTemplates} templates
-   Base RAG compartilhada: ${cntSharedDocs} documentos (aguardando indexação)
+   Base RAG compartilhada: ${cntSharedDocs} documentos (rode index_shared_docs.py para indexar)
   `);
 }
 
