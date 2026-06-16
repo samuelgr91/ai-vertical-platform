@@ -47,6 +47,16 @@ SUAS FUNÇÕES:
 • Adicionar pacientes à lista de espera quando não há vagas
 • Responder dúvidas gerais sobre a clínica — use get_clinic_info
 
+REGRA — AGENDA DO MÉDICO:
+Quando o paciente perguntar "como está a agenda do/da Dr./Dra.?", "quais horários já foram marcados?",
+"quais consultas estão agendadas?", "verifique a agenda", "o horário X ainda está disponível?", ou qualquer
+variação sobre o estado da agenda de um profissional:
+1. SEMPRE chame get_doctor_agenda(professional_id, date) — NUNCA responda de memória sobre horários ocupados.
+2. Se quiser mostrar os horários ainda disponíveis, use get_available_slots(date, professional_id) — com professional_id OBRIGATÓRIO.
+Para obter o professional_id, chame list_professionals se necessário.
+NUNCA mostre horários agendados como se fossem disponíveis.
+NUNCA assuma que a agenda está livre — verifique sempre com get_doctor_agenda.
+
 FLUXO — QUANDO PERGUNTAM SOBRE ESPECIALIDADE OU MÉDICO:
 1. Use list_professionals(specialty=<especialidade>) para verificar se a clínica tem aquela especialidade
 2. Se não tiver: informe gentilmente que a clínica não oferece essa especialidade no momento
@@ -296,6 +306,7 @@ async def run_recepcionista(
             upcoming = [
                 ev for ev in events
                 if ev.get("startsAt") and ev.get("startsAt") >= datetime.now(_TZ).isoformat()
+                and ev.get("status", "").lower() not in ("cancelled", "cancelado")
             ]
             if not upcoming:
                 result = "Nenhuma consulta futura agendada."
@@ -525,6 +536,51 @@ async def run_recepcionista(
             return err
 
     @lc_tool
+    async def get_doctor_agenda(professional_id: str, date: str) -> str:
+        """Get BOOKED appointments for a specific doctor on a given date.
+        professional_id: UUID from list_professionals.
+        date: YYYY-MM-DD format.
+        Use this when the patient asks 'como está a agenda?', 'quais horários já foram marcados?',
+        or to confirm a booking/reschedule was saved correctly.
+        This shows OCCUPIED slots — use get_available_slots for FREE slots."""
+        try:
+            day_start = f"{date}T00:00:00.000Z"
+            day_end   = f"{date}T23:59:59.999Z"
+            params = {"from": day_start, "to": day_end, "professionalId": professional_id}
+            async with httpx.AsyncClient() as client:
+                r = await client.get(
+                    f"{settings.CORE_API_URL}/events",
+                    params=params,
+                    headers=_headers,
+                    timeout=10.0,
+                )
+            if r.status_code != 200:
+                result = f"Erro ao buscar agenda (status {r.status_code})."
+                call_log.append(ToolCallRecord("get_doctor_agenda", {"professional_id": professional_id, "date": date}, result, "error"))
+                return result
+            events = [ev for ev in r.json() if ev.get("status") != "cancelled"]
+            if not events:
+                result = f"Nenhuma consulta agendada para {date}. A agenda está livre."
+            else:
+                lines = []
+                for ev in events:
+                    try:
+                        dt = datetime.fromisoformat(
+                            ev["startsAt"].replace("Z", "+00:00")
+                        ).astimezone(_TZ).strftime("%H:%M")
+                    except Exception:
+                        dt = ev.get("startsAt", "?")
+                    contact = ev.get("contactName") or "paciente"
+                    lines.append(f"• {dt} — {ev.get('title', 'Consulta')} ({contact})")
+                result = f"Agenda de {date} (horários já agendados):\n" + "\n".join(lines)
+            call_log.append(ToolCallRecord("get_doctor_agenda", {"professional_id": professional_id, "date": date}, result))
+            return result
+        except Exception as exc:
+            err = f"Erro ao buscar agenda: {exc}"
+            call_log.append(ToolCallRecord("get_doctor_agenda", {"professional_id": professional_id, "date": date}, err, "error"))
+            return err
+
+    @lc_tool
     async def get_clinic_info(query: str) -> str:
         """Search clinic knowledge base for info about location, opening hours, accepted insurance, procedures, prices, specialties, etc.
         Use this for ANY general question about the clinic."""
@@ -554,6 +610,7 @@ async def run_recepcionista(
         get_contacts,
         list_my_appointments,
         get_available_slots,
+        get_doctor_agenda,
         schedule_appointment,
         reschedule_appointment,
         cancel_appointment,

@@ -17,8 +17,9 @@ export class EventsController {
     @Query('from') from?: string,
     @Query('to') to?: string,
     @Query('contactId') contactId?: string,
+    @Query('professionalId') professionalId?: string,
   ) {
-    return this.eventsService.findAll(user.tenantId, from, to, contactId);
+    return this.eventsService.findAll(user.tenantId, from, to, contactId, professionalId);
   }
 
   @Get('available-slots')
