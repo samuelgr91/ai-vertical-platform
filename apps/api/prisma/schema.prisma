@@ -101,6 +101,7 @@ model Tenant {
   notifications   Notification[]
   tenantAgents    TenantAgent[]
   waitlistEntries Waitlist[]
+  studentProfiles StudentProfile[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -205,6 +206,7 @@ model Contact {
   documents       Document[]
   conversations   Conversation[]
   waitlistEntries Waitlist[]
+  studentProfile  StudentProfile?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -213,6 +215,29 @@ model Contact {
   @@index([tenantId, email])
   @@index([tenantId, phone])
   @@map("contacts")
+}
+
+model StudentProfile {
+  id             String    @id @default(uuid()) @db.Uuid
+  tenantId       String    @db.Uuid
+  contactId      String    @unique @db.Uuid
+  cefrLevel      String    @default("A1")
+  nativeLanguage String    @default("pt-BR")
+  learningGoals  String[]
+  weaknesses     String[]
+  sessionsCount  Int       @default(0)
+  totalMinutes   Int       @default(0)
+  lastSessionAt  DateTime?
+  notes          String?
+
+  tenant  Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  contact Contact @relation(fields: [contactId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([tenantId])
+  @@map("student_profiles")
 }
 
 model Professional {

@@ -28,6 +28,7 @@ import { PlansModule } from './plans/plans.module';
 import { SharedDocumentsModule } from './shared-documents/shared-documents.module';
 import { CalendarModule } from './calendar/calendar.module';
 import { ProfessionalsModule } from './professionals/professionals.module';
+import { StudentProfilesModule } from './student-profiles/student-profiles.module';
 
 @Module({
   imports: [
@@ -61,6 +62,7 @@ import { ProfessionalsModule } from './professionals/professionals.module';
     SharedDocumentsModule,
     CalendarModule,
     ProfessionalsModule,
+    StudentProfilesModule,
   ],
   providers: [
     {
