@@ -109,9 +109,10 @@ export class WebhooksService {
 
       this.logger.log(`WhatsApp message from ${from} (tenant: ${tenantSlug}) saved`);
 
-      // Route to receptionist agent if WhatsApp is configured
+      // Route to vertical agent if WhatsApp is configured
       if (waConfig?.enabled && waConfig.phoneNumberId && waConfig.apiToken) {
-        const reply = await this._callReceptionistAgent(
+        const reply = await this._routeToVerticalAgent(
+          tenant.vertical,
           tenant.id,
           contact.id,
           messageText,
@@ -127,7 +128,7 @@ export class WebhooksService {
             },
           });
           await this._sendWhatsAppText(waConfig.phoneNumberId, waConfig.apiToken, from, reply);
-          this.logger.log(`Receptionist reply sent to ${from}`);
+          this.logger.log(`Vertical agent reply sent to ${from}`);
         }
       }
     } catch (err: unknown) {
@@ -146,6 +147,30 @@ export class WebhooksService {
       role: m.senderType === MessageSenderType.CONTACT ? 'user' : 'assistant',
       content: m.content,
     }));
+  }
+
+  private async _routeToVerticalAgent(
+    vertical: string,
+    tenantId: string,
+    contactId: string,
+    message: string,
+    conversationId: string,
+    history: unknown[],
+  ): Promise<string | null> {
+    switch (vertical) {
+      case 'HEALTHCARE':
+        return this._callReceptionistAgent(tenantId, contactId, message, conversationId, history as { role: string; content: string }[]);
+      case 'EDUCATION':
+        return this._callEducationAgent(tenantId, contactId, message, conversationId, history);
+      default:
+        this.logger.log(`[VerticalRouter] No agent configured for vertical "${vertical}" (tenant ${tenantId})`);
+        return null;
+    }
+  }
+
+  private async _callEducationAgent(tenantId: string, contactId: string, message: string, conversationId: string, history: unknown[]): Promise<string> {
+    this.logger.log(`[VerticalRouter] EDUCATION vertical not yet implemented for tenant ${tenantId}`);
+    return 'Vertical não implementada ainda.';
   }
 
   private async _callReceptionistAgent(

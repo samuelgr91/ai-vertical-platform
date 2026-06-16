@@ -32,6 +32,7 @@ enum AgentSlug {
   AGENTE_COMPLIANCE
   AGENTE_PRESCRICAO
   PESQUISA_CLINICA
+  TUTOR_INGLES
 }
 
 enum TenantStatus {
