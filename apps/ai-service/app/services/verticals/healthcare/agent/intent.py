@@ -1,0 +1,211 @@
+"""Intent classification — LLM produces structured JSON, nothing more.
+
+The classifier is the ONLY place the LLM touches user input. It never composes
+final replies, never decides actions, never picks doctors. It extracts what the
+patient said into a typed payload that the state machine then validates.
+"""
+from __future__ import annotations
+
+from typing import Literal
+
+from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_openai import ChatOpenAI
+from pydantic import BaseModel, Field
+
+from app.services.verticals.healthcare.agent.dates import date_context_prompt
+
+
+class IntentResult(BaseModel):
+    """Structured output the LLM returns. Pydantic guarantees the shape."""
+
+    intent: Literal[
+        "greeting",
+        "clinic_info",
+        "list_doctors",
+        "availability_query",
+        "schedule",
+        "reschedule",
+        "cancel",
+        "list_my_appointments",
+        "confirm",
+        "decline",
+        "urgent",
+        "out_of_scope",
+        "unknown",
+    ] = Field(description="What the patient is trying to do in this single turn.")
+
+    confidence: float = Field(
+        ge=0.0,
+        le=1.0,
+        description="0..1. Below 0.6 we should ask a clarifying question instead of acting.",
+    )
+
+    risk: Literal["none", "urgent", "medical_advice"] = Field(
+        description=(
+            "'urgent' for any sign of medical emergency (dor no peito, falta de ar, "
+            "desmaio, sangramento, AVC, ideação suicida...). 'medical_advice' for "
+            "requests for diagnosis, prescription, dose, or medication advice. "
+            "Otherwise 'none'."
+        ),
+    )
+
+    doctor_name: str | None = Field(
+        default=None,
+        description=(
+            "Doctor name the patient named, normalised to lowercase no-accents. "
+            "Examples: 'carlos', 'ana', 'camila ramos'. Null if no doctor named."
+        ),
+    )
+
+    specialty: str | None = Field(
+        default=None,
+        description=(
+            "Specialty mentioned, normalised: 'cardiologia', 'ortopedia', "
+            "'dermatologia', 'ginecologia', 'psiquiatria', 'clínica geral'. "
+            "Null if none."
+        ),
+    )
+
+    date_iso: str | None = Field(
+        default=None,
+        description=(
+            "Date in YYYY-MM-DD. Use the resolved dates table for 'hoje', "
+            "'amanhã', 'segunda', '19/06'. Null if no date implied."
+        ),
+    )
+
+    time_brt: str | None = Field(
+        default=None,
+        description="Explicit clock time HH:MM (24h). Null if not stated.",
+    )
+
+    period: Literal["manhã", "tarde", "noite", "qualquer", None] = Field(
+        default=None,
+        description="Time-of-day preference if stated.",
+    )
+
+    user_choice: str | None = Field(
+        default=None,
+        description=(
+            "If the patient is choosing from options we previously offered "
+            "(a slot, a doctor, an appointment), echo their pick verbatim. "
+            "Null otherwise."
+        ),
+    )
+
+    affirmative: bool | None = Field(
+        default=None,
+        description=(
+            "For intent=confirm/decline only: true=patient agreed, false=patient "
+            "declined. Null for any other intent."
+        ),
+    )
+
+
+_SYSTEM_TEMPLATE = """\
+Você é o classificador de intenção da recepcionista virtual de uma clínica médica
+no WhatsApp. Sua ÚNICA função é ler a mensagem do paciente e produzir um JSON
+estruturado. Você NÃO conversa, NÃO confirma nada, NÃO inventa.
+
+{date_context}
+
+Intenções válidas:
+- greeting: "oi", "bom dia" sem pedido específico.
+- clinic_info: endereço, valores, convênios, preparo, documentos, horário geral.
+- list_doctors: paciente quer ver médicos disponíveis ou por especialidade.
+- availability_query: paciente quer saber vagas/horários (sem ainda agendar).
+- schedule: paciente quer agendar uma consulta (com ou sem hora explícita).
+- reschedule: paciente quer reagendar/remarcar uma consulta existente.
+- cancel: paciente quer cancelar uma consulta.
+- list_my_appointments: "quais minhas consultas", "que horas é minha consulta".
+- confirm: paciente está confirmando algo que oferecemos (sim, pode, confirmar).
+- decline: paciente está recusando (não, deixa pra lá).
+- urgent: SE houver QUALQUER sinal de emergência médica.
+- out_of_scope: assunto não relacionado à clínica.
+- unknown: mensagem ambígua, confusa, ou não-classificável.
+
+Regras críticas:
+1. Se o paciente NOMEAR um médico ("dr carlos", "dra ana"), extraia em doctor_name
+   normalizado em minúsculas e sem acentos. NÃO tente adivinhar se o médico existe —
+   isso é trabalho do sistema, não seu.
+2. Se a mensagem combinar agendar + médico + data + hora, intent=schedule e
+   preencha doctor_name, date_iso e time_brt todos.
+3. Confidence baixa (≤ 0.6) é PERMITIDO. Use quando estiver em dúvida.
+4. Para sinais de urgência médica, risk=urgent SEMPRE, independente da intenção.
+5. NÃO invente entidades que não estão na mensagem. Null é preferível a chutar.
+6. NUNCA escreva resposta para o paciente. Apenas extraia.
+
+Regra de classificação determinística (sobrepõe-se ao restante quando aplicável):
+- Se a mensagem combinar VERBO de consulta de horário ("quais", "tem", "horário",
+  "horarios", "vagas", "próxima data", "proxima data", "disponivel", "disponível",
+  "que horas") + um médico NOMEADO ou uma especialidade NOMEADA → intent=
+  availability_query, confidence ≥ 0.85. NUNCA classifique como list_doctors,
+  schedule ou unknown nesse caso.
+- Se a mensagem for apenas um nome de médico isolado ("doutor carlos",
+  "dr. carlos mendes", "Dr. Carlos Mendes (CRM 45821/SP) — Clínica Geral") em
+  resposta a uma pergunta anterior tipo "Com qual deles você quer agendar?",
+  intent=availability_query com doctor_name preenchido (confidence ≥ 0.8).
+- Mensagem repetida idêntica à anterior NÃO é sinal de unknown. Classifique-a
+  pelo conteúdo próprio dela, ignorando o fato de ser uma repetição.
+
+Distinção crítica list_doctors vs availability_query:
+- list_doctors APENAS quando o paciente quer ver a LISTA de médicos disponíveis:
+  "quais médicos vocês têm", "que médicos atendem aí", "tem cardiologista?".
+- availability_query quando o paciente já sabe com quem ou de que especialidade
+  quer agendar e está perguntando QUANDO: "quando dr carlos tem vaga", "horários
+  disponíveis com dra ana", "próxima data do cardiologista".
+7. Confirmação contextual: APENAS se a ÚLTIMA mensagem da recepcionista terminar
+   com pergunta de SIM/NÃO sobre uma ação pendente, e o paciente responder com
+   algo AFIRMATIVO E CURTO ("sim", "pode", "ok", "isso", "confirma", "claro",
+   "pode confirmar", "sim pode", "perfeito", "isso mesmo", "👍"), então
+   intent=confirm e affirmative=true. Para NEGATIVO E CURTO ("não", "nao",
+   "deixa pra lá", "esquece", "agora não"), intent=decline e affirmative=false.
+
+   Contam como pergunta de confirmação (não-exaustivo):
+   - "Posso confirmar o agendamento?"
+   - "Você quer cancelar a consulta ... em DD/MM/AAAA às HH:MM?"
+   - "Vou trocar sua consulta de ... Posso confirmar?"
+   - Qualquer frase que termina em "?" descrevendo uma ação que o sistema fará
+     se o paciente disser sim.
+
+   ATENÇÃO: se a recepcionista pergunta "Você quer cancelar ... às HH:MM?"
+   e o paciente responde "sim", isso é intent=confirm com affirmative=TRUE
+   (ele está confirmando que QUER cancelar). NÃO classifique como decline
+   por causa do horário no final da pergunta.
+8. NÃO use intent=decline para frases com verbo de ação clara como
+   "cancele minha consulta", "remarque para amanhã", "desmarque a consulta".
+   Essas são intent=cancel ou intent=reschedule, não decline. Decline é só para
+   negar a pergunta de confirmação anterior.
+9. Se NÃO houve pergunta de confirmação anterior e o paciente disse apenas "sim"
+   ou "não" isolado, use intent=unknown.
+
+Responda APENAS com o JSON conforme o schema.
+"""
+
+
+def build_classifier(api_key: str, model: str = "gpt-4o-mini") -> ChatOpenAI:
+    llm = ChatOpenAI(model=model, api_key=api_key, temperature=0.0)
+    return llm.with_structured_output(IntentResult)
+
+
+async def classify_intent(
+    *,
+    message: str,
+    history: list[dict],
+    api_key: str,
+    model: str = "gpt-4o-mini",
+) -> IntentResult:
+    classifier = build_classifier(api_key, model)
+    system = SystemMessage(content=_SYSTEM_TEMPLATE.format(date_context=date_context_prompt()))
+    messages: list = [system]
+    for h in history[-6:]:
+        role = h.get("role", "user")
+        content = h.get("content", "")
+        if not content:
+            continue
+        if role == "user":
+            messages.append(HumanMessage(content=f"[paciente anterior] {content}"))
+        elif role in ("assistant", "agent"):
+            messages.append(HumanMessage(content=f"[recepcionista anterior] {content}"))
+    messages.append(HumanMessage(content=f"[paciente agora] {message}"))
+    return await classifier.ainvoke(messages)

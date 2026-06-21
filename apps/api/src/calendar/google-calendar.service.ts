@@ -118,12 +118,16 @@ export class GoogleCalendarService {
     const slots: string[] = [];
     let cur = new Date(dayStartBRT);
     const slotMs = durationMins * 60_000;
+    const nowWithLead = Date.now() + 5 * 60_000;
 
     while (cur.getTime() + slotMs <= dayEndBRT.getTime()) {
-      const slotEnd = cur.getTime() + slotMs;
-      const isOverlap = busy.some((b) => cur.getTime() < b.end && slotEnd > b.start);
-      if (!isOverlap) slots.push(cur.toISOString());
-      cur = new Date(cur.getTime() + slotMs);
+      const slotStart = cur.getTime();
+      const slotEnd = slotStart + slotMs;
+      if (slotStart >= nowWithLead) {
+        const isOverlap = busy.some((b) => slotStart < b.end && slotEnd > b.start);
+        if (!isOverlap) slots.push(cur.toISOString());
+      }
+      cur = new Date(slotEnd);
     }
 
     return slots;

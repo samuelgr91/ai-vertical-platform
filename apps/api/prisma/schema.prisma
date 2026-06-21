@@ -102,6 +102,7 @@ model Tenant {
   tenantAgents    TenantAgent[]
   waitlistEntries Waitlist[]
   studentProfiles StudentProfile[]
+  studioProjects  StudioProject[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -207,6 +208,7 @@ model Contact {
   conversations   Conversation[]
   waitlistEntries Waitlist[]
   studentProfile  StudentProfile?
+  studioProjects  StudioProject[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -241,12 +243,17 @@ model StudentProfile {
 }
 
 model Professional {
-  id       String  @id @default(uuid()) @db.Uuid
-  tenantId String  @db.Uuid
-  name     String
-  email    String?
-  phone    String?
-  metadata Json?
+  id               String  @id @default(uuid()) @db.Uuid
+  tenantId         String  @db.Uuid
+  name             String
+  email            String?
+  phone            String?
+  metadata         Json?
+  // Per-day working hours in BRT: keys "0"-"6" (Sun-Sat) → list of {"start":"HH:MM","end":"HH:MM"}.
+  // Empty list (or missing key) = closed that day. Multiple intervals allowed (e.g. morning + afternoon).
+  workingHours     Json?
+  // Consultation slot size (also the grid alignment for offered slots).
+  slotDurationMins Int     @default(30)
 
   tenant          Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   events          Event[]
@@ -281,16 +288,19 @@ model CaseRecord {
 }
 
 model Event {
-  id             String   @id @default(uuid()) @db.Uuid
-  tenantId       String   @db.Uuid
-  contactId      String?  @db.Uuid
-  caseId         String?  @db.Uuid
-  professionalId String?  @db.Uuid
+  id             String    @id @default(uuid()) @db.Uuid
+  tenantId       String    @db.Uuid
+  contactId      String?   @db.Uuid
+  caseId         String?   @db.Uuid
+  professionalId String?   @db.Uuid
   title          String
   type           String?
   startsAt       DateTime
   endsAt         DateTime?
-  status         String   @default("scheduled")
+  // Lifecycle: scheduled | reserved | cancelled. Reserved blocks the slot until
+  // reservedUntil; after that, treated as cancelled by reads.
+  status         String    @default("scheduled")
+  reservedUntil  DateTime?
   metadata       Json?
 
   tenant       Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
@@ -358,6 +368,12 @@ model Conversation {
   status    String              @default("open")
   metadata  Json?
 
+  // Set by the agent when it cannot safely answer alone (urgency, RAG miss,
+  // out-of-scope, low confidence, exhausted schedule alternatives). Audited
+  // only — no operator queue, no notifications.
+  needsHandoff  Boolean @default(false)
+  handoffReason String?
+
   tenant   Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   contact  Contact?  @relation(fields: [contactId], references: [id], onDelete: SetNull)
   messages Message[]
@@ -367,6 +383,7 @@ model Conversation {
 
   @@index([tenantId])
   @@index([tenantId, contactId])
+  @@index([tenantId, needsHandoff])
   @@map("conversations")
 }
 
@@ -376,6 +393,8 @@ model Message {
   userId          String?           @db.Uuid
   senderType      MessageSenderType
   content         String
+  // Provider-side message id (Meta/Z-API). Unique → webhook redelivery is a no-op.
+  externalId      String?           @unique
   metadata        Json?
 
   conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
@@ -597,4 +616,30 @@ model Waitlist {
   @@index([tenantId])
   @@index([tenantId, status])
   @@map("waitlist")
+}
+
+model StudioProject {
+  id            String  @id @default(uuid()) @db.Uuid
+  tenantId      String  @db.Uuid
+  contactId     String? @db.Uuid
+  title         String
+  sourceType    String  @default("file") // "file" | "youtube"
+  sourceRef     String? // original filename or YouTube URL
+  videoUrl      String? // ai-service URL (may be ephemeral for uploads)
+  durationSec   Float?
+  trimStartSec  Float?
+  trimEndSec    Float?
+  segments      Json    // array of { index, start, end, text, bot_reply }
+  styleConfig   Json?   // { previewMode, overlayPos, overlayTint, overlayText, overlayOpacity, subtitlePos, subtitleTint, subtitleText, subtitleOpacity, showSubtitles }
+  metadata      Json?
+
+  tenant  Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  contact Contact? @relation(fields: [contactId], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([tenantId])
+  @@index([tenantId, contactId])
+  @@map("studio_projects")
 }

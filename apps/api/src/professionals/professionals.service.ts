@@ -1,44 +1,59 @@
 import { Injectable, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { EventsService } from '../events/events.service';
-import { CalendarService } from '../calendar/calendar.service';
-import { GoogleCalendarService } from '../calendar/google-calendar.service';
+import { DEFAULT_WORKING_HOURS, isValidWorkingHours, WorkingHours } from '../events/schedule.helpers';
 
 interface ProfMeta { specialty?: string; crm?: string; bio?: string; }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+interface UpsertDto {
+  name?: string;
+  email?: string;
+  phone?: string;
+  specialty?: string;
+  crm?: string;
+  bio?: string;
+  workingHours?: unknown;
+  slotDurationMins?: number;
+}
 
 @Injectable()
 export class ProfessionalsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly eventsService: EventsService,
-    private readonly calendarService: CalendarService,
-    private readonly googleCalendarService: GoogleCalendarService,
   ) {}
+
+  private toResponse(p: {
+    id: string; name: string; email: string | null; phone: string | null;
+    metadata: unknown; workingHours: unknown; slotDurationMins: number;
+  }) {
+    const meta = (p.metadata ?? {}) as ProfMeta;
+    const wh = isValidWorkingHours(p.workingHours) ? (p.workingHours as WorkingHours) : DEFAULT_WORKING_HOURS;
+    return {
+      id: p.id,
+      name: p.name,
+      email: p.email ?? null,
+      phone: p.phone ?? null,
+      specialty: meta.specialty ?? null,
+      crm: meta.crm ?? null,
+      bio: meta.bio ?? null,
+      workingHours: wh,
+      slotDurationMins: p.slotDurationMins ?? 30,
+    };
+  }
 
   async findAll(tenantId: string, specialtyQuery?: string) {
     const profs = await this.prisma.professional.findMany({
       where: { tenantId },
       orderBy: { name: 'asc' },
     });
-    const mapped = profs.map((p) => {
-      const meta = (p.metadata ?? {}) as ProfMeta;
-      return {
-        id: p.id,
-        name: p.name,
-        email: p.email ?? null,
-        phone: p.phone ?? null,
-        specialty: meta.specialty ?? null,
-        crm: meta.crm ?? null,
-        bio: meta.bio ?? null,
-      };
-    });
+    const mapped = profs.map((p) => this.toResponse(p));
     if (!specialtyQuery) return mapped;
     const q = specialtyQuery.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
     return mapped.filter((p) => {
       const s = (p.specialty ?? '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-      // Match in either direction: "cardiologistas" contains "cardiologia", and vice versa
       return s.includes(q) || q.includes(s);
     });
   }
@@ -46,11 +61,12 @@ export class ProfessionalsService {
   async findOne(tenantId: string, id: string) {
     const p = await this.prisma.professional.findFirst({ where: { id, tenantId } });
     if (!p) return null;
-    const meta = (p.metadata ?? {}) as ProfMeta;
-    return { id: p.id, name: p.name, email: p.email ?? null, phone: p.phone ?? null, specialty: meta.specialty ?? null, crm: meta.crm ?? null, bio: meta.bio ?? null };
+    return this.toResponse(p);
   }
 
-  async create(tenantId: string, dto: { name: string; email?: string; phone?: string; specialty?: string; crm?: string; bio?: string }) {
+  async create(tenantId: string, dto: UpsertDto & { name: string }) {
+    const workingHours = this.validateWorkingHours(dto.workingHours);
+    const slotDurationMins = this.validateSlotDuration(dto.slotDurationMins) ?? 30;
     const p = await this.prisma.professional.create({
       data: {
         tenantId,
@@ -58,33 +74,54 @@ export class ProfessionalsService {
         email: dto.email,
         phone: dto.phone,
         metadata: { specialty: dto.specialty, crm: dto.crm, bio: dto.bio },
+        workingHours: JSON.parse(JSON.stringify(workingHours ?? DEFAULT_WORKING_HOURS)) as object,
+        slotDurationMins,
       },
     });
-    const meta = (p.metadata ?? {}) as ProfMeta;
-    return { id: p.id, name: p.name, email: p.email ?? null, phone: p.phone ?? null, specialty: meta.specialty ?? null, crm: meta.crm ?? null, bio: meta.bio ?? null };
+    return this.toResponse(p);
   }
 
-  async update(tenantId: string, id: string, dto: { name?: string; email?: string; phone?: string; specialty?: string; crm?: string; bio?: string }) {
+  async update(tenantId: string, id: string, dto: UpsertDto) {
     const existing = await this.prisma.professional.findFirst({ where: { id, tenantId } });
     if (!existing) return null;
     const currentMeta = (existing.metadata ?? {}) as ProfMeta;
+    const workingHours = this.validateWorkingHours(dto.workingHours);
+    const slotDurationMins = this.validateSlotDuration(dto.slotDurationMins);
     const p = await this.prisma.professional.update({
       where: { id },
       data: {
         ...(dto.name && { name: dto.name }),
         ...(dto.email !== undefined && { email: dto.email }),
         ...(dto.phone !== undefined && { phone: dto.phone }),
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
+        ...(workingHours !== undefined && { workingHours: JSON.parse(JSON.stringify(workingHours)) as object }),
+        ...(slotDurationMins !== undefined && { slotDurationMins }),
         metadata: JSON.parse(JSON.stringify({
           ...currentMeta,
           ...(dto.specialty !== undefined && { specialty: dto.specialty }),
           ...(dto.crm !== undefined && { crm: dto.crm }),
           ...(dto.bio !== undefined && { bio: dto.bio }),
-        })),
+        })) as object,
       },
     });
-    const meta = (p.metadata ?? {}) as ProfMeta;
-    return { id: p.id, name: p.name, email: p.email ?? null, phone: p.phone ?? null, specialty: meta.specialty ?? null, crm: meta.crm ?? null, bio: meta.bio ?? null };
+    return this.toResponse(p);
+  }
+
+  private validateWorkingHours(raw: unknown): WorkingHours | undefined {
+    if (raw === undefined) return undefined;
+    if (!isValidWorkingHours(raw)) {
+      throw new BadRequestException(
+        'workingHours inválido. Use { "0":[], "1":[{"start":"HH:MM","end":"HH:MM"}], ... } (0=domingo, 6=sábado).',
+      );
+    }
+    return raw as WorkingHours;
+  }
+
+  private validateSlotDuration(raw: unknown): number | undefined {
+    if (raw === undefined) return undefined;
+    if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 5 || raw > 240) {
+      throw new BadRequestException('slotDurationMins deve ser inteiro entre 5 e 240.');
+    }
+    return raw;
   }
 
   async remove(tenantId: string, id: string) {
@@ -98,40 +135,32 @@ export class ProfessionalsService {
 
   async findNextAvailable(tenantId: string, professionalId: string, daysAhead = 14, durationMins = 30, startDate?: string): Promise<{ date: string; slots: string[] } | null> {
     if (!UUID_RE.test(professionalId)) throw new BadRequestException(`professionalId must be a UUID, got: '${professionalId}'`);
-    const start = startDate ? new Date(`${startDate}T00:00:00.000Z`) : new Date();
-    // When startDate is given, offset by -1 so loop starts exactly on startDate (loop adds i=1..daysAhead)
-    if (startDate) start.setDate(start.getDate() - 1);
+    // Normalize the loop anchor to a YYYY-MM-DD in BRT so we never skip "today" due to UTC offset.
+    // The day always starts at i=0 (today) and walks forward — past slots are filtered downstream
+    // by getAvailableSlots, so today returning [] simply rolls to tomorrow.
+    const anchor = startDate ?? this.todayBrt();
 
-    // Check once if professional has own Google Calendar — avoid N DB queries in the loop
-    const profHasGoogle = await this.calendarService.professionalHasGoogleCalendar(professionalId);
-    const tenantProvider = await this.calendarService.getProvider(tenantId);
-    const useGoogle = profHasGoogle || tenantProvider === 'google';
-
-    if (useGoogle) {
-      // Fetch tokens once and reuse for all date checks
-      try {
-        const { accessToken, refreshToken, calendarId } = await this.calendarService.getGoogleTokensFor(tenantId, professionalId);
-        for (let i = 1; i <= daysAhead; i++) {
-          const d = new Date(start);
-          d.setDate(start.getDate() + i);
-          const dateStr = d.toISOString().slice(0, 10);
-          const slots = await this.googleCalendarService.getAvailableSlots(accessToken, refreshToken, calendarId, dateStr, durationMins);
-          if (slots.length > 0) return { date: dateStr, slots };
-        }
-        return null;
-      } catch {
-        // Fall through to internal if Google fails
-      }
-    }
-
-    // Internal calendar fallback
-    for (let i = 1; i <= daysAhead; i++) {
-      const d = new Date(start);
-      d.setDate(start.getDate() + i);
-      const dateStr = d.toISOString().slice(0, 10);
+    // Always check the EventsService path first — it consults BOTH the DB and (when present) GCal,
+    // so it is the single source of truth for "is this slot bookable right now".
+    for (let i = 0; i < daysAhead; i++) {
+      const dateStr = this.addDaysBrt(anchor, i);
       const slots = await this.eventsService.getAvailableSlots(tenantId, dateStr, professionalId, durationMins);
       if (slots.length > 0) return { date: dateStr, slots };
     }
     return null;
+  }
+
+  private todayBrt(): string {
+    // 'pt-BR' with timeZone returns 'DD/MM/YYYY'; flip to ISO.
+    const [d, m, y] = new Date().toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' }).split('/');
+    return `${y}-${m}-${d}`;
+  }
+
+  private addDaysBrt(dateStr: string, days: number): string {
+    // Treat input as a BRT calendar date; add N days. Anchoring at noon avoids DST/UTC edge cases.
+    const base = new Date(`${dateStr}T12:00:00-03:00`);
+    base.setUTCDate(base.getUTCDate() + days);
+    const [d, m, y] = base.toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' }).split('/');
+    return `${y}-${m}-${d}`;
   }
 }

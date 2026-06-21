@@ -1,6 +1,6 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
-import { Plan } from '../generated/prisma/enums';
+import { Plan, TenantVertical } from '../generated/prisma/enums';
 import { PlansService } from '../plans/plans.service';
 
 interface WhatsAppConfig {
@@ -9,6 +9,8 @@ interface WhatsAppConfig {
   wabaId?: string;
   apiToken?: string;
   verifyToken?: string;
+  remindersEnabled?: boolean; // session-only reminders (within 24h window)
+  allowedPhones?: string[];   // whitelist — empty/absent means all numbers allowed
 }
 
 interface TenantMeta {
@@ -107,7 +109,7 @@ export class TenantsService {
     };
   }
 
-  async updateSettings(tenantId: string, patch: Partial<TenantMeta> & { name?: string; slug?: string }) {
+  async updateSettings(tenantId: string, patch: Partial<TenantMeta> & { name?: string; slug?: string; vertical?: string }) {
     const tenant = await this.prisma.tenant.findUnique({ where: { id: tenantId } });
     if (!tenant) throw new NotFoundException('Tenant não encontrado');
     const currentMeta = (tenant.metadata ?? {}) as TenantMeta;
@@ -117,13 +119,17 @@ export class TenantsService {
       ...(patch.businessHours !== undefined && { businessHours: patch.businessHours }),
       ...(patch.approvalThreshold !== undefined && { approvalThreshold: patch.approvalThreshold }),
       ...(patch.enabledChannels !== undefined && { enabledChannels: patch.enabledChannels }),
-      ...(patch.whatsappConfig !== undefined && { whatsappConfig: patch.whatsappConfig }),
+      // Deep-merge so a partial patch (e.g. allowedPhones only) never wipes credentials
+      ...(patch.whatsappConfig !== undefined && {
+        whatsappConfig: { ...(currentMeta.whatsappConfig ?? {}), ...patch.whatsappConfig },
+      }),
     };
     const updated = await this.prisma.tenant.update({
       where: { id: tenantId },
       data: {
         ...(patch.name !== undefined && { name: patch.name }),
         ...(patch.slug !== undefined && { slug: patch.slug }),
+        ...(patch.vertical !== undefined && { vertical: patch.vertical.toUpperCase() as TenantVertical }),
         // JSON.parse(JSON.stringify(...)) yields `any`, satisfying Prisma's InputJsonValue
         // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
         metadata: JSON.parse(JSON.stringify(newMeta)),

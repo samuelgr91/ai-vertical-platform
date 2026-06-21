@@ -1,16 +1,15 @@
-"""Recepcionista Virtual router."""
-
+"""Receptionist router — wires HTTP to the LangGraph state machine."""
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from app.config import get_settings
-from app.services.recepcionista_service import run_recepcionista
+from app.services.verticals.healthcare.agent import run_receptionist
 
 router = APIRouter(tags=["Recepcionista"])
 
 
 class HistoryMessage(BaseModel):
-    role: str  # "user" | "assistant"
+    role: str
     content: str
 
 
@@ -25,13 +24,11 @@ class RecepcionistaRequest(BaseModel):
 
 @router.post("/run")
 async def recepcionista_run(req: RecepcionistaRequest):
-    """Execute the virtual receptionist agent and return a reply."""
     settings = get_settings()
     if not settings.OPENAI_API_KEY:
         raise HTTPException(status_code=503, detail="OpenAI API key not configured")
-
     try:
-        result = await run_recepcionista(
+        result = await run_receptionist(
             message=req.message,
             contact_id=req.contact_id,
             tenant_id=req.tenant_id,
@@ -46,9 +43,11 @@ async def recepcionista_run(req: RecepcionistaRequest):
     return {
         "reply": result.reply,
         "tool_calls": [
-            {"tool_name": tc.tool_name, "input": tc.input, "output": tc.output, "status": tc.status}
+            {"tool_name": tc.name, "input": tc.input, "output": tc.output, "status": tc.status}
             for tc in result.tool_calls
         ],
         "model": result.model,
         "tokens_used": result.tokens_used,
+        "needs_handoff": result.needs_handoff,
+        "handoff_reason": result.handoff_reason,
     }

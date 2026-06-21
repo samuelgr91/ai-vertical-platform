@@ -58,6 +58,8 @@ export class ConversationsService {
         messageCount: c._count.messages,
         lastMessage: lastMsg ? lastMsg.content.slice(0, 80) : null,
         hasPendingApproval: pendingApprovalConvIds.has(c.id),
+        needsHandoff: c.needsHandoff,
+        handoffReason: c.handoffReason,
       };
     });
   }
@@ -109,18 +111,28 @@ export class ConversationsService {
     // Build history BEFORE saving current message so it is not passed twice to the agent
     const history: { role: string; content: string }[] = conv.contactId ? await this._buildHistory(conversationId) : [];
 
-    // Persist user message
+    // The internal-service auth path stamps userId='service' (a sentinel, not a
+    // UUID). Don't FK-link those messages to a real user — store as anonymous.
+    const userIdForMessage = userId === 'service' ? null : userId;
     await this.prisma.message.create({
-      data: { conversationId, userId, senderType: MessageSenderType.USER, content },
+      data: { conversationId, userId: userIdForMessage, senderType: MessageSenderType.USER, content },
     });
 
     let replyContent = '';
     let sources: RagSource[] = [];
+    let needsHandoff = false;
+    let handoffReason: string | null = null;
 
     try {
       if (conv.contactId) {
         const reply = await this.aiService.callReceptionist(content, conv.contactId, tenantId, conversationId, history);
-        replyContent = reply ?? 'Não foi possível processar sua pergunta no momento. Tente novamente em instantes.';
+        if (reply) {
+          replyContent = reply.reply;
+          needsHandoff = reply.needsHandoff;
+          handoffReason = reply.handoffReason;
+        } else {
+          replyContent = 'Não foi possível processar sua pergunta no momento. Tente novamente em instantes.';
+        }
       } else {
         // Fallback: RAG for conversations without a linked contact
         const ragResult = await this.aiService.queryRag(content, tenantId);
@@ -146,10 +158,17 @@ export class ConversationsService {
       },
     });
 
-    // Update conversation timestamp
+    // Update conversation timestamp and (if the agent flagged it) handoff. The
+    // flag is sticky for the conversation lifetime — a later successful turn
+    // does not clear it, because the prior failure still happened.
     await this.prisma.conversation.update({
       where: { id: conversationId },
-      data: { updatedAt: new Date() },
+      data: {
+        updatedAt: new Date(),
+        ...(needsHandoff
+          ? { needsHandoff: true, handoffReason }
+          : {}),
+      },
     });
 
     return this.toMessageResponse(agentMsg);

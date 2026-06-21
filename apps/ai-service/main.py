@@ -4,7 +4,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import get_settings
 from app.database import get_pool, close_pool
-from app.routers import health, rag, agents, copiloto, recepcionista, tutor
+from app.routers import health, rag, agents, copiloto, recepcionista, tutor, audio
 
 
 @asynccontextmanager
@@ -48,3 +48,4 @@ app.include_router(agents.router, prefix="/agents")
 app.include_router(copiloto.router, prefix="/copiloto")
 app.include_router(recepcionista.router, prefix="/recepcionista")
 app.include_router(tutor.router, prefix="/tutor")
+app.include_router(audio.router, prefix="/audio")

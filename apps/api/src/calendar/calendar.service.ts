@@ -3,6 +3,17 @@ import { PrismaService } from '../prisma/prisma.service';
 import { GoogleCalendarService } from './google-calendar.service';
 import { CalendarProvider, GoogleCalendarConfig } from './calendar.types';
 
+/** Thrown when a Google Calendar mirror operation fails so the caller can decide
+ *  whether to roll back the DB row (creates) or merely flag a sync error
+ *  (updates/cancels). Replaces the previous logger.warn + return null pattern
+ *  which let the bot confirm appointments that never reached Google Calendar. */
+export class GoogleCalendarSyncError extends Error {
+  constructor(public readonly op: 'create' | 'update' | 'delete', message: string) {
+    super(message);
+    this.name = 'GoogleCalendarSyncError';
+  }
+}
+
 interface ProfessionalMeta {
   googleCalendar?: GoogleCalendarConfig & { connectedEmail?: string };
   googleCalendarId?: string;
@@ -123,6 +134,25 @@ export class CalendarService {
     if (!prof) throw new NotFoundException('Profissional não encontrado');
     const meta = (prof.metadata ?? {}) as ProfessionalMeta;
     const existing = meta.googleCalendar ?? {};
+
+    // Auto-pick the user's primary calendar if none has been selected yet. Without this,
+    // tokens are saved but professionalHasGoogleCalendar() still returns false (silent disconnect)
+    // because it requires calendarId — see #243.
+    let calendarId = existing.calendarId;
+    let calendarName = existing.calendarName;
+    if (!calendarId) {
+      try {
+        const cals = await this.google.listCalendars(tokens.accessToken, tokens.refreshToken);
+        const primary = cals.find((c) => c.primary) ?? cals[0];
+        if (primary?.id) {
+          calendarId = primary.id;
+          calendarName = primary.name;
+        }
+      } catch (err) {
+        this.logger.warn(`Could not auto-pick primary calendar for prof ${professionalId}: ${String(err)}`);
+      }
+    }
+
     // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
     await this.prisma.professional.update({
       where: { id: professionalId },
@@ -136,7 +166,9 @@ export class CalendarService {
             tokenExpiry: tokens.expiry,
             connectedAt: new Date().toISOString(),
             connectedEmail: tokens.email ?? existing.connectedEmail ?? '',
+            ...(calendarId && { calendarId, calendarName }),
           },
+          ...(calendarId && { googleCalendarId: calendarId }),
         })),
       },
     });
@@ -259,17 +291,26 @@ export class CalendarService {
     return []; // internal handled by EventsService directly
   }
 
+  /** True when SOME Google Calendar is configured (tenant or per-doctor) and the
+   *  caller is expected to mirror writes. */
+  async shouldMirrorToGoogle(tenantId: string, professionalId?: string): Promise<boolean> {
+    if (professionalId && (await this.professionalHasGoogleCalendar(professionalId))) {
+      return true;
+    }
+    return (await this.getProvider(tenantId)) === 'google';
+  }
+
   async createGoogleEvent(
     tenantId: string,
     event: { title: string; startsAt: string; durationMins?: number; contactName?: string },
     professionalId?: string,
-  ): Promise<{ googleEventId: string; htmlLink: string } | null> {
+  ): Promise<{ googleEventId: string; htmlLink: string }> {
     try {
       const { accessToken, refreshToken, calendarId } = await this.getGoogleTokensFor(tenantId, professionalId);
       return await this.google.createEvent(accessToken, refreshToken, calendarId, event);
     } catch (err) {
-      this.logger.warn(`Google Calendar create failed: ${String(err)}`);
-      return null;
+      this.logger.error(`Google Calendar create failed: ${String(err)}`);
+      throw new GoogleCalendarSyncError('create', String(err));
     }
   }
 
@@ -283,7 +324,8 @@ export class CalendarService {
       const { accessToken, refreshToken, calendarId } = await this.getGoogleTokensFor(tenantId, professionalId);
       await this.google.updateEvent(accessToken, refreshToken, calendarId, googleEventId, patch);
     } catch (err) {
-      this.logger.warn(`Google Calendar update failed: ${String(err)}`);
+      this.logger.error(`Google Calendar update failed: ${String(err)}`);
+      throw new GoogleCalendarSyncError('update', String(err));
     }
   }
 
@@ -292,7 +334,8 @@ export class CalendarService {
       const { accessToken, refreshToken, calendarId } = await this.getGoogleTokensFor(tenantId, professionalId);
       await this.google.deleteEvent(accessToken, refreshToken, calendarId, googleEventId);
     } catch (err) {
-      this.logger.warn(`Google Calendar delete failed: ${String(err)}`);
+      this.logger.error(`Google Calendar delete failed: ${String(err)}`);
+      throw new GoogleCalendarSyncError('delete', String(err));
     }
   }
 

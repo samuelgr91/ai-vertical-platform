@@ -59,6 +59,21 @@ export class EventsController {
     return this.eventsService.create(user.tenantId, dto);
   }
 
+  @Post('reserve')
+  reserve(@CurrentUser() user: JwtPayload, @Body() dto: CreateEventDto) {
+    return this.eventsService.reserve(user.tenantId, dto);
+  }
+
+  @Post(':id/confirm')
+  confirmReservation(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
+    return this.eventsService.confirmReservation(user.tenantId, id);
+  }
+
+  @Post(':id/release')
+  releaseReservation(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
+    return this.eventsService.releaseReservation(user.tenantId, id);
+  }
+
   @Patch(':id')
   update(
     @CurrentUser() user: JwtPayload,

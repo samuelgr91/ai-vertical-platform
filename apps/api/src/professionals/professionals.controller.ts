@@ -20,12 +20,19 @@ export class ProfessionalsController {
   }
 
   @Post()
-  create(@CurrentUser() user: JwtPayload, @Body() dto: { name: string; email?: string; phone?: string; specialty?: string; crm?: string; bio?: string }) {
+  create(
+    @CurrentUser() user: JwtPayload,
+    @Body() dto: { name: string; email?: string; phone?: string; specialty?: string; crm?: string; bio?: string; workingHours?: unknown; slotDurationMins?: number },
+  ) {
     return this.service.create(user.tenantId, dto);
   }
 
   @Patch(':id')
-  update(@CurrentUser() user: JwtPayload, @Param('id') id: string, @Body() dto: { name?: string; email?: string; phone?: string; specialty?: string; crm?: string; bio?: string }) {
+  update(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') id: string,
+    @Body() dto: { name?: string; email?: string; phone?: string; specialty?: string; crm?: string; bio?: string; workingHours?: unknown; slotDurationMins?: number },
+  ) {
     return this.service.update(user.tenantId, id, dto);
   }
 

@@ -29,6 +29,12 @@ export interface RagQueryResponse {
   tokens_used: number;
 }
 
+export interface ReceptionistReply {
+  reply: string;
+  needsHandoff: boolean;
+  handoffReason: string | null;
+}
+
 export interface IndexDocumentResult {
   document_id: string;
   chunks: number;
@@ -124,14 +130,20 @@ export class AiServiceService {
     tenantId: string,
     conversationId: string,
     history: { role: string; content: string }[] = [],
-  ): Promise<string | null> {
+  ): Promise<ReceptionistReply | null> {
     try {
       const { data } = await this.http.axiosRef.post(
         `${this.baseUrl}/recepcionista/run`,
         { message, contact_id: contactId, tenant_id: tenantId, conversation_id: conversationId, history },
         { timeout: 60_000 },
       );
-      return (data as { reply?: string }).reply ?? null;
+      const payload = data as { reply?: string; needs_handoff?: boolean; handoff_reason?: string | null };
+      if (!payload.reply) return null;
+      return {
+        reply: payload.reply,
+        needsHandoff: payload.needs_handoff === true,
+        handoffReason: payload.handoff_reason ?? null,
+      };
     } catch (err: unknown) {
       this.logger.warn(`Receptionist call failed: ${String(err)}`);
       return null;

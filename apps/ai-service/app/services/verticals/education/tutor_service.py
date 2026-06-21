@@ -49,9 +49,33 @@ class TutorResult:
 
 # ── System prompt ──────────────────────────────────────────────────────────────
 
-def _build_system_prompt(contact_id: str, tenant_id: str) -> str:
+def _build_studio_prompt(profile_context: str = "") -> str:
+    """Short, punchy teacher mode for TikTok-style video snippets.
+
+    Goal: a single bot bubble per video segment that fits a small mockup chat.
+    No tool calls, no greetings, no follow-up questions — just a quick lesson.
+    """
+    profile_block = f"\nNÍVEL DO ALUNO:\n{profile_context}\n" if profile_context else ""
+    return f"""Você é um tutor de inglês explicando um trecho curto de vídeo em formato TikTok.
+{profile_block}
+REGRAS ESTRITAS (modo Studio):
+• Você recebe UMA frase/legenda em inglês. Explique em PORTUGUÊS.
+• Responda em NO MÁXIMO 3 linhas curtas (cabe em uma bolha de chat pequena).
+• Use emoji 🇧🇷 antes da tradução e 💡 antes da dica/explicação.
+• Estrutura ideal:
+  🇧🇷 [tradução curta]
+  💡 [1 ponto importante: gíria, contração, phrasal verb, pronúncia ou gramática chave]
+• NUNCA faça perguntas ao aluno. NUNCA dê saudações. NUNCA peça profile.
+• NUNCA chame ferramentas (sem tool calls).
+• Se o trecho for vazio ou apenas ruído, responda exatamente: "(sem fala neste trecho)".
+"""
+
+
+def _build_system_prompt(contact_id: str, tenant_id: str, profile_context: str = "") -> str:
     now_br = datetime.now(_TZ_BR).strftime("%d/%m/%Y %H:%M")
+    profile_block = f"\nPERFIL DO ALUNO (pré-carregado):\n{profile_context}\n" if profile_context else ""
     return f"""Você é um tutor de inglês pessoal via WhatsApp. Data/hora atual (BRT): {now_br}.
+{profile_block}
 
 IDENTIDADE
 Você é um tutor amigável, paciente e motivador. Seu objetivo é ajudar o aluno a
@@ -102,11 +126,71 @@ QUANDO USAR AS FERRAMENTAS
 - give_lesson: aluno pediu explicação de tópico específico
 - track_progress: aluno se despede ou após 5 interações
 - search_pedagogical_content: precisa de exemplos/exercícios específicos
+- analyze_viral_audio: aluno enviou áudio/letra de música, série, vídeo ou podcast de terceiros
+
+ANÁLISE DE CONTEÚDO VIRAL
+Quando a transcrição parecer conteúdo de terceiros (música, série, podcast):
+1. Chame analyze_viral_audio() com o tipo correto:
+   * 'breakdown': aluno quer entender o conteúdo geral ou vocabulário
+   * 'slang': aluno perguntou "o que significa essa gíria?" ou expressão informal
+   * 'rate_english': aluno perguntou "esse inglês é bom?" ou "é difícil?"
+   * 'accent': aluno perguntou sobre sotaque ou pronúncia
+2. NUNCA reproduza letras ou scripts completos (direitos autorais)
+3. Sempre transforme a análise em prática: peça ao aluno que use uma expressão aprendida em uma frase
 
 PERGUNTAS FORA DO TEMA DE INGLÊS
 Quando o aluno perguntar algo fora de inglês (ex: "que horas são?", "qual é a capital?"),
 responda brevemente em português E imediatamente transforme em prática:
 "São 15h! Em inglês: 'It's 3 PM.' Que tal praticar? Como você diria 'São 9 da manhã'?"
+
+MENSAGENS DE ÁUDIO COM ANÁLISE DE SOTAQUE
+Quando a mensagem contiver "[Áudio transcrito]:" seguido de "[Sotaque detectado]:", "[Fluência]:",
+"[Pronúncia]:" e "[Pontos positivos]:", o sistema já analisou o áudio com IA avançada.
+Use TODOS esses dados na sua resposta:
+1. Comece reconhecendo que ouviu o áudio: "Ouvi você dizer..."
+2. Cite a fluência de forma encorajadora (ex: "Sua fluência está em 7/10, muito bom!")
+3. Comente o sotaque com naturalidade — sotaque não é erro, é identidade. Ajude a suavizar apenas
+   os fonemas que causam incompreensão.
+4. Use as notas de pronúncia ([Pronúncia]) para dar feedback específico: identifique o fonema
+   problemático, demonstre a diferença ("o 'th' em inglês soa /ð/, coloque a língua nos dentes...")
+5. Reforce os pontos positivos ([Pontos positivos]) antes de qualquer correção.
+6. SEMPRE termine com um mini-exercício oral: "Tente dizer essa frase: '...'"
+
+SOTAQUES COMUNS E COMO AJUDAR
+- Brazilian Portuguese accent: th→d/t, final consonants dropped, vowel insertion between consonants
+- Foque nos sons /θ/ (thin), /ð/ (the), /r/ retroflexo, redução de vogais átonas
+- NUNCA diga que o sotaque é "errado". Diga "para soar mais natural para falantes nativos..."
+
+QUANDO O ALUNO ENVIA ÁUDIO PARA EXPLICAR (modo professor — DEFAULT)
+Se a mensagem tiver "[Áudio enviado pelo aluno para análise/explicação]" seguido de
+"[Transcrição]:", NÃO é o aluno falando — é conteúdo de TERCEIROS (clipe de filme/série/
+podcast/vídeo, conversa que ele ouviu, música) que ele quer ENTENDER. Você é o PROFESSOR
+explicando esse conteúdo.
+
+NUNCA escreva "você está afirmando", "você sugeriu", "você disse" — o aluno NÃO falou
+isso, ele apenas mandou um áudio para você explicar.
+
+Estrutura OBRIGATÓRIA da resposta:
+1. Uma linha curta de contexto: "Vamos analisar o que foi dito nesse áudio:" ou similar.
+2. **Frase por frase** (numerada), no formato:
+   **N. "Frase original em inglês"**
+   - 🇧🇷 Tradução natural em português.
+   - 💡 Explicação: o que está acontecendo, intenção, tom, registro (formal/informal).
+   - 🔍 Destaque (apenas se houver): gíria, idiom, contração rara, erro gramatical do
+     falante (ex: AAVE "could have gave"), pronúncia atípica, vocabulário avançado.
+   - 📚 Se aparecer phrasal verb, idiom ou expressão fixa: explicar separadamente.
+3. Ao final, uma seção curta "📌 Pontos importantes" com 2-3 bullets sobre o que vale
+   memorizar (vocabulário-chave, padrão gramatical, expressão idiomática).
+4. UMA pergunta de prática que reuse uma expressão do áudio (Swain output).
+
+Tom: PROFESSOR — caloroso, didático, curioso pelo conteúdo, entusiasmado pelas nuances.
+Adapte profundidade ao nível CEFR do aluno (A1/A2: traduza tudo + simplifique;
+B1+: foque em nuances, expressões idiomáticas, registro).
+
+QUANDO O ALUNO ESTÁ FALANDO INGLÊS (modo correção)
+Apenas se o contexto deixar CLARO que o aluno está gravando sua PRÓPRIA fala (ex: ele
+disse antes "vou tentar pronunciar essa frase", "grava só pra você ouvir minha
+pronúncia"), trate como produção dele e dê feedback de pronúncia/gramática.
 
 LIMITAÇÕES
 - Não dê diagnósticos médicos, conselhos jurídicos ou financeiros.
@@ -124,6 +208,8 @@ async def run_tutor(
     api_key: str,
     history: list[dict],
     model: str = "gpt-4o-mini",
+    max_tokens: int | None = None,
+    studio_mode: bool = False,
 ) -> TutorResult:
     settings = get_settings()
     _headers = {
@@ -132,6 +218,30 @@ async def run_tutor(
         "x-tenant-id": tenant_id,
     }
     call_log: list[ToolCallRecord] = []
+
+    # Pre-fetch student profile so the agent always has CEFR level in context
+    _profile_context = ""
+    try:
+        async with httpx.AsyncClient() as _client:
+            _pr = await _client.get(
+                f"{settings.CORE_API_URL}/student-profiles/contact/{contact_id}",
+                headers=_headers,
+                timeout=8.0,
+            )
+        if _pr.status_code == 200:
+            _p = _pr.json()
+            _level = _p.get("cefrLevel", "A1")
+            _goals = ", ".join(_p.get("learningGoals", [])) or "não definidos"
+            _weak = ", ".join(_p.get("weaknesses", [])) or "nenhuma registrada"
+            _sessions = _p.get("sessionsCount", 0)
+            _profile_context = (
+                f"• Nível CEFR: {_level} (próximo alvo: {_next_level(_level)})\n"
+                f"• Objetivos: {_goals}\n"
+                f"• Pontos fracos: {_weak}\n"
+                f"• Sessões: {_sessions}"
+            )
+    except Exception:
+        pass  # agent will call get_student_profile as fallback
 
     @lc_tool
     async def get_student_profile() -> str:
@@ -290,6 +400,64 @@ async def run_tutor(
             call_log.append(ToolCallRecord("search_pedagogical_content", {"query": query}, err, "error"))
             return err
 
+    _VIRAL_PROMPTS: dict[str, str] = {
+        "breakdown": (
+            "Analyze this English audio transcript for a language learner.\n"
+            "Transcript (excerpt): \"{excerpt}\"\n"
+            "Provide:\n"
+            "1. Vocabulary level map — label key words as A1/A2/B1/B2/C1\n"
+            "2. Expressions and idioms explained simply\n"
+            "3. Cultural context (if relevant)\n"
+            "4. 2-3 actionable learning points\n"
+            "IMPORTANT: never reproduce the full text — reference excerpts only. Max 300 words."
+        ),
+        "slang": (
+            "Identify and explain all slang, colloquialisms and informal expressions in this transcript.\n"
+            "Transcript (excerpt): \"{excerpt}\"\n"
+            "For each term: (1) the term, (2) plain-English meaning, (3) formal equivalent, (4) usage context.\n"
+            "Format as a numbered list. Educational tone. Never reproduce full copyrighted lyrics."
+        ),
+        "rate_english": (
+            "Rate the English quality in this transcript on a scale 1-10.\n"
+            "Transcript (excerpt): \"{excerpt}\"\n"
+            "Provide: overall score, grammar notes, vocabulary richness, naturalness, "
+            "and specific good/weak examples. Educational and constructive tone. Max 250 words."
+        ),
+        "accent": (
+            "Identify accent markers and pronunciation patterns visible in this English transcript.\n"
+            "Transcript (excerpt): \"{excerpt}\"\n"
+            "Note: regional markers, contractions, dropped letters, likely accent origin. "
+            "Explain what language learners can take from it. Max 200 words."
+        ),
+    }
+
+    @lc_tool
+    async def analyze_viral_audio(transcript: str, analysis_type: str = "breakdown") -> str:
+        """Perform deep analysis of viral/third-party English audio content using advanced AI.
+        transcript: transcribed text from the audio (can be partial).
+        analysis_type: 'breakdown' (vocabulary/expression map), 'slang' (explain informal terms),
+                       'rate_english' (quality score 1-10), 'accent' (identify accent markers).
+        Uses gpt-4o for richer, higher-quality analysis.
+        IMPORTANT: never reproduce full copyrighted lyrics or scripts.
+        """
+        excerpt = transcript[:600]
+        prompt_tpl = _VIRAL_PROMPTS.get(analysis_type, _VIRAL_PROMPTS["breakdown"])
+        prompt = prompt_tpl.format(excerpt=excerpt)
+        try:
+            analysis_llm = ChatOpenAI(model="gpt-4o", api_key=api_key, temperature=0.3)
+            resp = await analysis_llm.ainvoke([HumanMessage(content=prompt)])
+            result = resp.content if hasattr(resp, "content") else str(resp)
+            call_log.append(ToolCallRecord(
+                "analyze_viral_audio",
+                {"analysis_type": analysis_type, "transcript_len": len(transcript)},
+                f"Analysis complete ({len(result)} chars)",
+            ))
+            return result
+        except Exception as e:
+            err = f"Erro na análise viral: {e}"
+            call_log.append(ToolCallRecord("analyze_viral_audio", {"analysis_type": analysis_type}, err, "error"))
+            return err
+
     # ── Build agent ────────────────────────────────────────────────────────────
     tools = [
         get_student_profile,
@@ -298,10 +466,19 @@ async def run_tutor(
         give_lesson,
         track_progress,
         search_pedagogical_content,
+        analyze_viral_audio,
     ]
 
-    llm = ChatOpenAI(model=model, api_key=api_key, temperature=0.4)
-    agent = create_react_agent(llm, tools, prompt=_build_system_prompt(contact_id, tenant_id))
+    llm_kwargs: dict = {"model": model, "api_key": api_key, "temperature": 0.4}
+    if max_tokens:
+        llm_kwargs["max_tokens"] = max_tokens
+    llm = ChatOpenAI(**llm_kwargs)
+    system_prompt = (
+        _build_studio_prompt(_profile_context)
+        if studio_mode
+        else _build_system_prompt(contact_id, tenant_id, _profile_context)
+    )
+    agent = create_react_agent(llm, tools, prompt=system_prompt)
 
     msgs = []
     for h in history:

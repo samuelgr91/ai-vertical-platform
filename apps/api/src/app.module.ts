@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
+import { ScheduleModule } from '@nestjs/schedule';
 import { APP_GUARD } from '@nestjs/core';
 import { AiServiceModule } from './ai-service/ai-service.module';
 import { AuthModule } from './auth/auth.module';
@@ -29,6 +30,8 @@ import { SharedDocumentsModule } from './shared-documents/shared-documents.modul
 import { CalendarModule } from './calendar/calendar.module';
 import { ProfessionalsModule } from './professionals/professionals.module';
 import { StudentProfilesModule } from './student-profiles/student-profiles.module';
+import { StudioProjectsModule } from './studio-projects/studio-projects.module';
+import { EducationSchedulerModule } from './education/education-scheduler.module';
 
 @Module({
   imports: [
@@ -63,6 +66,9 @@ import { StudentProfilesModule } from './student-profiles/student-profiles.modul
     CalendarModule,
     ProfessionalsModule,
     StudentProfilesModule,
+    StudioProjectsModule,
+    ScheduleModule.forRoot(),
+    EducationSchedulerModule,
   ],
   providers: [
     {
