@@ -579,6 +579,11 @@ async def main() -> int:
             print("  → " + ("PASS" if not errs else "FAIL"))
             report.append((sc.name, errs))
 
+        # Leave the DB clean for the next caller — the cancel-decline scenario
+        # intentionally keeps a future event scheduled, and we don't want that
+        # leftover to block real users querying availability on shared dev DBs.
+        await cleanup(client)
+
     print("\n" + "=" * 72)
     print("SUMMARY")
     print("=" * 72)

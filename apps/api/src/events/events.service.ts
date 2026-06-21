@@ -28,7 +28,14 @@ export class EventsService {
     private readonly calendarService: CalendarService,
   ) {}
 
-  async findAll(tenantId: string, from?: string, to?: string, contactId?: string, professionalId?: string) {
+  async findAll(
+    tenantId: string,
+    from?: string,
+    to?: string,
+    contactId?: string,
+    professionalId?: string,
+    reconcile = false,
+  ) {
     const events = await this.prisma.event.findMany({
       where: {
         tenantId,
@@ -43,7 +50,123 @@ export class EventsService {
       },
       orderBy: { startsAt: 'asc' },
     });
-    return events.map(this.toResponse);
+
+    if (!reconcile) return events.map(this.toResponse);
+
+    const reconciled = await this.reconcileWithGoogleCalendar(tenantId, events);
+    return reconciled.map(this.toResponse);
+  }
+
+  /**
+   * For each event with a googleEventId, ask Google Calendar what it really looks
+   * like NOW. Three outcomes per event:
+   *   - GCal returns null (event was deleted/cancelled in GCal UI) → mark as cancelled
+   *     with metadata.autoCancelledReason='gcal-deleted-externally'.
+   *   - GCal returns a different startsAt → update DB to match GCal (doctor moved the
+   *     event in the UI). Same metadata stamp under 'reconciledStartsAt'.
+   *   - GCal matches → no-op.
+   *
+   * Per-event failures (transient GCal/network errors) are logged and the original DB
+   * row is kept — better to show a stale-but-real event than to lose data. The bot
+   * path passes reconcile=true so patients listing their consultas always see the
+   * current GCal truth; the web UI calendar view does NOT reconcile (it would round-trip
+   * every paint).
+   */
+  private async reconcileWithGoogleCalendar<
+    E extends {
+      id: string;
+      startsAt: Date;
+      status: string;
+      metadata: unknown;
+      professionalId: string | null;
+    },
+  >(tenantId: string, events: E[]): Promise<E[]> {
+    if (events.length === 0) return events;
+
+    const mirrorByProf = new Map<string | null, boolean>();
+    const isMirrored = async (profId: string | null): Promise<boolean> => {
+      if (mirrorByProf.has(profId)) return mirrorByProf.get(profId)!;
+      const ok = await this.calendarService.shouldMirrorToGoogle(tenantId, profId ?? undefined);
+      mirrorByProf.set(profId, ok);
+      return ok;
+    };
+
+    const results = await Promise.all(
+      events.map(async (ev) => {
+        if (ev.status === 'cancelled') return ev;
+        const meta = (ev.metadata ?? {}) as Record<string, unknown>;
+        const googleEventId = meta.googleEventId as string | undefined;
+        if (!googleEventId) return ev;
+        if (!(await isMirrored(ev.professionalId))) return ev;
+
+        let gcalState: { startsAt: string; status: string } | null;
+        try {
+          gcalState = await this.calendarService.getGoogleEvent(
+            tenantId,
+            googleEventId,
+            ev.professionalId ?? undefined,
+          );
+        } catch (err) {
+          this.logger.warn(`Reconcile skipped for event ${ev.id} (GCal lookup failed): ${String(err)}`);
+          return ev;
+        }
+
+        const stampedAt = new Date().toISOString();
+        if (gcalState === null) {
+          const updated = await this.prisma.event.update({
+            where: { id: ev.id },
+            data: {
+              status: 'cancelled',
+              metadata: { ...meta, autoCancelledReason: 'gcal-deleted-externally', autoCancelledAt: stampedAt },
+            },
+            include: {
+              contact: { select: { id: true, name: true, phone: true } },
+              professional: { select: { name: true } },
+            },
+          });
+          return updated as unknown as E;
+        }
+
+        const gcalStartMs = new Date(gcalState.startsAt).getTime();
+        if (gcalStartMs !== ev.startsAt.getTime()) {
+          // Doctor moved the event in GCal — bring DB in line. Skip if a non-cancelled
+          // event already exists at the new time (partial unique index would block);
+          // log and keep the old row so we don't crash the patient's request.
+          const conflict = await this.prisma.event.findFirst({
+            where: {
+              tenantId,
+              professionalId: ev.professionalId,
+              startsAt: new Date(gcalStartMs),
+              status: { notIn: ['cancelled'] },
+              NOT: { id: ev.id },
+            },
+            select: { id: true },
+          });
+          if (conflict) {
+            this.logger.warn(
+              `Reconcile skipped time-shift for ${ev.id}: target slot ${gcalState.startsAt} already taken by ${conflict.id}`,
+            );
+            return ev;
+          }
+          const updated = await this.prisma.event.update({
+            where: { id: ev.id },
+            data: {
+              startsAt: new Date(gcalStartMs),
+              metadata: { ...meta, reconciledStartsAt: stampedAt, previousStartsAt: ev.startsAt.toISOString() },
+            },
+            include: {
+              contact: { select: { id: true, name: true, phone: true } },
+              professional: { select: { name: true } },
+            },
+          });
+          return updated as unknown as E;
+        }
+
+        return ev;
+      }),
+    );
+
+    return results;
   }
 
   async findOne(tenantId: string, id: string) {

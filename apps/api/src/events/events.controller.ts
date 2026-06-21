@@ -18,8 +18,16 @@ export class EventsController {
     @Query('to') to?: string,
     @Query('contactId') contactId?: string,
     @Query('professionalId') professionalId?: string,
+    @Query('reconcile') reconcile?: string,
   ) {
-    return this.eventsService.findAll(user.tenantId, from, to, contactId, professionalId);
+    return this.eventsService.findAll(
+      user.tenantId,
+      from,
+      to,
+      contactId,
+      professionalId,
+      reconcile === 'true' || reconcile === '1',
+    );
   }
 
   @Get('available-slots')

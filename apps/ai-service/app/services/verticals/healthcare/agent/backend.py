@@ -91,7 +91,9 @@ class BackendClient:
         return r.data if r.ok and isinstance(r.data, list) else []
 
     async def my_appointments(self) -> list[dict]:
-        r = await self.get("/events", contactId=self._contact_id)
+        # reconcile=true: API will round-trip each event with googleEventId to GCal
+        # so doctors deleting/moving consultas in the GCal UI is reflected here.
+        r = await self.get("/events", contactId=self._contact_id, reconcile="true")
         return r.data if r.ok and isinstance(r.data, list) else []
 
     async def create_event(self, *, starts_iso_utc: str, professional_id: str, kind: str = "consulta") -> ApiResponse:

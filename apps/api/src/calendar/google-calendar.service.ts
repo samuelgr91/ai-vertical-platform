@@ -192,6 +192,33 @@ export class GoogleCalendarService {
     await cal.events.delete({ calendarId, eventId: googleEventId });
   }
 
+  /**
+   * Fetch a single event from GCal. Returns null when the event no longer exists
+   * (404 not found / 410 gone) OR when GCal reports it as cancelled — caller treats
+   * both as "doctor removed this externally". Used by EventsService reconciliation
+   * to detect orphaned DB rows on the my_appointments path.
+   */
+  async getEvent(
+    accessToken: string,
+    refreshToken: string,
+    calendarId: string,
+    googleEventId: string,
+  ): Promise<{ startsAt: string; status: string } | null> {
+    const { cal } = this.buildClient(accessToken, refreshToken);
+    try {
+      const res = await cal.events.get({ calendarId, eventId: googleEventId });
+      if (res.data.status === 'cancelled') return null;
+      const startDateTime = res.data.start?.dateTime;
+      if (!startDateTime) return null;
+      return { startsAt: new Date(startDateTime).toISOString(), status: res.data.status ?? 'confirmed' };
+    } catch (err: unknown) {
+      const e = err as { code?: number; response?: { status?: number } };
+      const status = e.code ?? e.response?.status;
+      if (status === 404 || status === 410) return null;
+      throw err;
+    }
+  }
+
   async refreshIfNeeded(
     accessToken: string,
     refreshToken: string,

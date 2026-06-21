@@ -339,6 +339,20 @@ export class CalendarService {
     }
   }
 
+  /**
+   * Returns the GCal-side state of an event (or null when GCal no longer has it —
+   * deleted in the UI or marked cancelled). Used by reconciliation; intentionally
+   * does NOT throw GoogleCalendarSyncError on 404 because that IS the answer here.
+   */
+  async getGoogleEvent(
+    tenantId: string,
+    googleEventId: string,
+    professionalId?: string,
+  ): Promise<{ startsAt: string; status: string } | null> {
+    const { accessToken, refreshToken, calendarId } = await this.getGoogleTokensFor(tenantId, professionalId);
+    return this.google.getEvent(accessToken, refreshToken, calendarId, googleEventId);
+  }
+
   async getAvailableSlotsFor(tenantId: string, date: string, durationMins = 30, professionalId?: string): Promise<string[]> {
     const provider = await this.getProvider(tenantId);
     const profHasGoogle = professionalId ? await this.professionalHasGoogleCalendar(professionalId) : false;
