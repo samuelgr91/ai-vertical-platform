@@ -11,6 +11,12 @@ from typing import Any, Literal, TypedDict
 Intent = Literal[
     "greeting",
     "clinic_info",
+    "pricing_query",
+    "clinic_hours",
+    "clinic_address",
+    "clinic_contact",
+    "clinic_insurances",
+    "clinic_payment",
     "list_doctors",
     "availability_query",
     "schedule",
@@ -57,6 +63,7 @@ class AgentState(TypedDict, total=False):
     target_event_id: str | None        # for cancel/reschedule disambiguation
     user_choice: str | None            # patient's pick when we offered options
     affirmative: bool | None           # for confirm/decline replies
+    resolved_query: str | None         # message rewritten with pronouns resolved
 
     # ── Resolved doctor (set by resolve_doctor node)
     resolved_doctor: dict | None       # {id, name, specialty, crm}
@@ -112,6 +119,7 @@ def initial_state(
         target_event_id=None,
         user_choice=None,
         affirmative=None,
+        resolved_query=None,
         resolved_doctor=None,
         doctor_resolution="not_required",
         doctor_candidates=[],

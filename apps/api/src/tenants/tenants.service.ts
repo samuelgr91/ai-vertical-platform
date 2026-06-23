@@ -13,6 +13,24 @@ interface WhatsAppConfig {
   allowedPhones?: string[];   // whitelist — empty/absent means all numbers allowed
 }
 
+interface ClinicInfo {
+  address?: {
+    street?: string;
+    neighborhood?: string;
+    city?: string;
+    state?: string;
+    zip?: string;
+    reference?: string;
+  };
+  phones?: { main?: string; whatsapp?: string };
+  emails?: { general?: string; billing?: string };
+  openingHours?: { weekdays?: string; saturday?: string; sunday?: string };
+  acceptedInsurances?: string[];
+  paymentMethods?: string[];
+  parking?: string;
+  accessibility?: string;
+}
+
 interface TenantMeta {
   toneOfVoice?: string;
   businessHours?: string;
@@ -21,9 +39,10 @@ interface TenantMeta {
   whatsappConfig?: WhatsAppConfig;
   calendarProvider?: 'internal' | 'google';
   googleCalendar?: { calendarId?: string; calendarName?: string; accessToken?: string; refreshToken?: string; connectedAt?: string };
+  clinicInfo?: ClinicInfo;
 }
 
-export type { WhatsAppConfig, TenantMeta };
+export type { WhatsAppConfig, TenantMeta, ClinicInfo };
 
 const VERTICAL_PACKS = [
   {
@@ -151,5 +170,13 @@ export class TenantsService {
 
   listVerticalPacks() {
     return VERTICAL_PACKS;
+  }
+
+  async getClinicInfo(tenantId: string): Promise<ClinicInfo & { tenantName: string }> {
+    const tenant = await this.prisma.tenant.findUnique({ where: { id: tenantId } });
+    if (!tenant) throw new NotFoundException('Tenant não encontrado');
+    const meta = (tenant.metadata ?? {}) as TenantMeta;
+    const info = meta.clinicInfo ?? {};
+    return { tenantName: tenant.name, ...info };
   }
 }

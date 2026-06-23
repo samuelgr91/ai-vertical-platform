@@ -79,6 +79,10 @@ class BackendClient:
         r = await self.get(f"/professionals/{professional_id}")
         return r.data if r.ok and isinstance(r.data, dict) else None
 
+    async def get_clinic_info(self) -> dict | None:
+        r = await self.get("/clinic-info")
+        return r.data if r.ok and isinstance(r.data, dict) else None
+
     async def next_available_for(self, professional_id: str, days_ahead: int = 14) -> dict | None:
         r = await self.get(f"/professionals/{professional_id}/next-available", daysAhead=days_ahead)
         return r.data if r.ok and isinstance(r.data, dict) else None

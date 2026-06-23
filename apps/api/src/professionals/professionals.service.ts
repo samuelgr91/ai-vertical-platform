@@ -3,7 +3,21 @@ import { PrismaService } from '../prisma/prisma.service';
 import { EventsService } from '../events/events.service';
 import { DEFAULT_WORKING_HOURS, isValidWorkingHours, WorkingHours } from '../events/schedule.helpers';
 
-interface ProfMeta { specialty?: string; crm?: string; bio?: string; }
+interface ProfMeta {
+  specialty?: string;
+  crm?: string;
+  bio?: string;
+  consultationPriceCents?: number;
+  returnPriceCents?: number;
+  consultationDurationMins?: number;
+  googleCalendar?: {
+    accessToken?: string;
+    refreshToken?: string;
+    calendarId?: string;
+    disconnectedAt?: string;
+    disconnectedReason?: string;
+  };
+}
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -31,6 +45,14 @@ export class ProfessionalsService {
   }) {
     const meta = (p.metadata ?? {}) as ProfMeta;
     const wh = isValidWorkingHours(p.workingHours) ? (p.workingHours as WorkingHours) : DEFAULT_WORKING_HOURS;
+    const gc = meta.googleCalendar ?? {};
+    // Public summary only — NEVER leak accessToken/refreshToken to the API response.
+    // The bot needs `connected` + `disconnectedAt` to decide whether to offer slots.
+    const calendarStatus = {
+      connected: !!(gc.accessToken && gc.refreshToken && gc.calendarId) && !gc.disconnectedAt,
+      disconnectedAt: gc.disconnectedAt ?? null,
+      disconnectedReason: gc.disconnectedReason ?? null,
+    };
     return {
       id: p.id,
       name: p.name,
@@ -39,8 +61,12 @@ export class ProfessionalsService {
       specialty: meta.specialty ?? null,
       crm: meta.crm ?? null,
       bio: meta.bio ?? null,
+      consultationPriceCents: meta.consultationPriceCents ?? null,
+      returnPriceCents: meta.returnPriceCents ?? null,
+      consultationDurationMins: meta.consultationDurationMins ?? null,
       workingHours: wh,
       slotDurationMins: p.slotDurationMins ?? 30,
+      calendarStatus,
     };
   }
 

@@ -48,6 +48,12 @@ def _route_by_intent(state: AgentState) -> str:
         "greeting": "greeting",
         "out_of_scope": "out_of_scope",
         "clinic_info": "clinic_info",
+        "pricing_query": "resolve_doctor_for_pricing",
+        "clinic_hours": "clinic_hours",
+        "clinic_address": "clinic_address",
+        "clinic_contact": "clinic_contact",
+        "clinic_insurances": "clinic_insurances",
+        "clinic_payment": "clinic_payment",
         "list_doctors": "list_doctors",
         "list_my_appointments": "fetch_my_appts_for_listing",
         "availability_query": "resolve_doctor_for_availability",
@@ -80,6 +86,13 @@ def build_graph():
     g.add_node("unknown", nodes.unknown_node)
 
     g.add_node("clinic_info", nodes.clinic_info_node)
+    g.add_node("clinic_hours", nodes.clinic_hours_node)
+    g.add_node("clinic_address", nodes.clinic_address_node)
+    g.add_node("clinic_contact", nodes.clinic_contact_node)
+    g.add_node("clinic_insurances", nodes.clinic_insurances_node)
+    g.add_node("clinic_payment", nodes.clinic_payment_node)
+    g.add_node("resolve_doctor_for_pricing", nodes.resolve_doctor_node)
+    g.add_node("pricing", nodes.pricing_node)
     g.add_node("list_doctors", nodes.list_doctors_node)
 
     g.add_node("resolve_doctor_for_availability", nodes.resolve_doctor_node)
@@ -114,6 +127,12 @@ def build_graph():
             "out_of_scope": "out_of_scope",
             "unknown": "unknown",
             "clinic_info": "clinic_info",
+            "clinic_hours": "clinic_hours",
+            "clinic_address": "clinic_address",
+            "clinic_contact": "clinic_contact",
+            "clinic_insurances": "clinic_insurances",
+            "clinic_payment": "clinic_payment",
+            "resolve_doctor_for_pricing": "resolve_doctor_for_pricing",
             "list_doctors": "list_doctors",
             "resolve_doctor_for_availability": "resolve_doctor_for_availability",
             "resolve_doctor_for_schedule": "resolve_doctor_for_schedule",
@@ -130,6 +149,13 @@ def build_graph():
     g.add_edge("out_of_scope", END)
     g.add_edge("unknown", END)
     g.add_edge("clinic_info", END)
+    g.add_edge("clinic_hours", END)
+    g.add_edge("clinic_address", END)
+    g.add_edge("clinic_contact", END)
+    g.add_edge("clinic_insurances", END)
+    g.add_edge("clinic_payment", END)
+    g.add_edge("resolve_doctor_for_pricing", "pricing")
+    g.add_edge("pricing", END)
     g.add_edge("list_doctors", END)
 
     # Availability flow

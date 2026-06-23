@@ -233,6 +233,25 @@ describe('EventsService.getAvailableSlots', () => {
       expect(calendar.getAvailableSlotsFor).not.toHaveBeenCalled();
     });
 
+    it('falls back to DB-only when professional GCal is stamped disconnected (no GCal round-trip)', async () => {
+      // CalendarService.professionalHasGoogleCalendar returns false when the
+      // disconnectedAt stamp is set (refresh failed permanently). EventsService
+      // must therefore skip GCal entirely — never offer slots derived from a
+      // calendar we can't safely query. DB-only result preserves whatever the
+      // operator has booked manually.
+      const calendar = makeCalendarMock({ provider: 'internal', profHasGcal: false });
+      const prisma = makePrismaMock();
+      prisma.event.findMany.mockResolvedValue([
+        { id: 'db-1', startsAt: new Date('2026-07-16T12:00:00.000Z'), status: 'scheduled', reservedUntil: null, metadata: {} },
+      ]);
+      const svc = await build(prisma, calendar);
+      const slots = await svc.getAvailableSlots(tenantId, '2026-07-16', proId);
+
+      expect(calendar.getAvailableSlotsFor).not.toHaveBeenCalled();
+      expect(slots).toHaveLength(SLOTS_PER_DAY_30M - 1);
+      expect(slots).not.toContain('2026-07-16T12:00:00.000Z');
+    });
+
     it('uses tenant-level GCal when provider=google even without professional connection', async () => {
       // 16:00 UTC = 13:00 BRT — first slot after lunch, definitely in the grid.
       const calendar = makeCalendarMock({

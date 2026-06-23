@@ -287,16 +287,16 @@ describe('refreshIfNeeded — token lifecycle (cat 05 sc117)', () => {
     jest.useRealTimers();
   });
 
-  it('returns null when token is still valid (expiry > now + 60s lead)', async () => {
+  it('returns {status: fresh} when token is still valid (expiry > now + 60s lead)', async () => {
     const svc = await build();
     const futureExpiry = Date.now() + 10 * 60_000; // 10 minutes away
     const result = await svc.refreshIfNeeded('current-access', 'refresh', futureExpiry);
 
-    expect(result).toBeNull();
+    expect(result).toEqual({ status: 'fresh' });
     expect(mockRefreshAccessToken).not.toHaveBeenCalled();
   });
 
-  it('refreshes when expiry is within the 60s lead window', async () => {
+  it('returns {status: refreshed, ...} when expiry is within the 60s lead window', async () => {
     const newExpiry = Date.now() + 30 * 60_000;
     mockRefreshAccessToken.mockResolvedValue({
       credentials: { access_token: 'refreshed-access', expiry_date: newExpiry },
@@ -306,7 +306,7 @@ describe('refreshIfNeeded — token lifecycle (cat 05 sc117)', () => {
     // Within lead window: expiry = now + 30s.
     const result = await svc.refreshIfNeeded('stale-access', 'refresh', Date.now() + 30_000);
 
-    expect(result).toEqual({ accessToken: 'refreshed-access', expiry: newExpiry });
+    expect(result).toEqual({ status: 'refreshed', accessToken: 'refreshed-access', expiry: newExpiry });
     expect(mockSetCredentials).toHaveBeenCalledWith({ refresh_token: 'refresh' });
   });
 
@@ -317,23 +317,25 @@ describe('refreshIfNeeded — token lifecycle (cat 05 sc117)', () => {
     const svc = await build();
     const result = await svc.refreshIfNeeded('stale', 'refresh', 0);
 
-    expect(result).not.toBeNull();
-    expect(result?.accessToken).toBe('new-access');
+    expect(result.status).toBe('refreshed');
+    if (result.status === 'refreshed') expect(result.accessToken).toBe('new-access');
   });
 
-  it('returns null when refresh throws (does NOT bubble the error)', async () => {
+  it('returns {status: failed, error} when refresh throws (does NOT bubble the error)', async () => {
     mockRefreshAccessToken.mockRejectedValue(new Error('invalid_grant'));
     const svc = await build();
     const result = await svc.refreshIfNeeded('stale', 'bad-refresh', Date.now() - 1000);
 
-    expect(result).toBeNull();
+    expect(result.status).toBe('failed');
+    if (result.status === 'failed') expect(result.error).toMatch(/invalid_grant/);
   });
 
   it('falls back to old access_token when refresh response omits access_token', async () => {
     mockRefreshAccessToken.mockResolvedValue({ credentials: { expiry_date: Date.now() + 60_000 } });
     const svc = await build();
     const result = await svc.refreshIfNeeded('old-access', 'refresh', 0);
-    expect(result?.accessToken).toBe('old-access');
+    expect(result.status).toBe('refreshed');
+    if (result.status === 'refreshed') expect(result.accessToken).toBe('old-access');
   });
 });
 

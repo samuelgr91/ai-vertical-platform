@@ -21,6 +21,12 @@ class IntentResult(BaseModel):
     intent: Literal[
         "greeting",
         "clinic_info",
+        "pricing_query",
+        "clinic_hours",
+        "clinic_address",
+        "clinic_contact",
+        "clinic_insurances",
+        "clinic_payment",
         "list_doctors",
         "availability_query",
         "schedule",
@@ -101,6 +107,24 @@ class IntentResult(BaseModel):
         ),
     )
 
+    resolved_query: str | None = Field(
+        default=None,
+        description=(
+            "The patient's current message rewritten as a self-contained question "
+            "with all pronouns and references resolved from conversation history. "
+            "Examples: "
+            "'qual a especialidade dela?' after the bot mentioned Dra. Camila Ramos "
+            "→ 'qual a especialidade da Dra. Camila Ramos?'. "
+            "'ele atende sábado?' after talking about Dr. Carlos Mendes → "
+            "'Dr. Carlos Mendes atende sábado?'. "
+            "'esse horário tem outro médico?' after offering 23/06 às 14:00 → "
+            "'no horário 23/06 às 14:00 tem outro médico disponível?'. "
+            "If the message has no pronouns/references that need resolution, "
+            "return the original message unchanged. Used by RAG and lookup nodes "
+            "so downstream retrieval has full context even without history access."
+        ),
+    )
+
 
 _SYSTEM_TEMPLATE = """\
 Você é o classificador de intenção da recepcionista virtual de uma clínica médica
@@ -111,7 +135,27 @@ estruturado. Você NÃO conversa, NÃO confirma nada, NÃO inventa.
 
 Intenções válidas:
 - greeting: "oi", "bom dia" sem pedido específico.
-- clinic_info: endereço, valores, convênios, preparo, documentos, horário geral.
+- pricing_query: pergunta sobre VALOR/PREÇO de consulta — "quanto custa", "qual o
+  valor", "preço da consulta", "valor da consulta com dr X", "valor de cada médico",
+  "tabela de preços". Inclui retorno também.
+- clinic_hours: pergunta sobre HORÁRIO DE FUNCIONAMENTO da clínica — "que horas
+  vocês abrem", "atendem sábado?", "horário da clínica", "abrem domingo?".
+- clinic_address: pergunta sobre LOCALIZAÇÃO/ENDEREÇO — "onde fica a clínica",
+  "qual o endereço", "como chegar", "perto de qual metrô".
+- clinic_contact: pergunta sobre TELEFONE/EMAIL da clínica — "qual o telefone",
+  "número do whatsapp", "e-mail de contato".
+- clinic_insurances: pergunta sobre CONVÊNIOS aceitos — "aceitam Unimed?", "quais
+  convênios", "atendem Bradesco saúde?".
+- clinic_payment: pergunta sobre FORMAS DE PAGAMENTO ou estacionamento —
+  "aceitam cartão", "parcelam?", "tem estacionamento?".
+- clinic_info: dúvida administrativa OU pergunta sobre médico/profissional que NÃO
+  se encaixa nas categorias acima — preparo para consulta/exame, documentos
+  necessários, política de no-show, procedimentos gerais, perguntas genéricas
+  sobre a clínica, e TAMBÉM perguntas sobre atributos/perfil de um médico
+  específico ("qual a especialidade da Dra. X?", "qual o CRM do Dr. Y?",
+  "ela atende crianças?", "qual a formação dele?", "quanto tempo de experiência
+  tem o Dr. Z?"). NÃO use availability_query nem list_doctors para essas
+  perguntas — elas são clinic_info.
 - list_doctors: paciente quer ver médicos disponíveis ou por especialidade.
 - availability_query: paciente quer saber vagas/horários (sem ainda agendar).
 - schedule: paciente quer agendar uma consulta (com ou sem hora explícita).
@@ -121,8 +165,31 @@ Intenções válidas:
 - confirm: paciente está confirmando algo que oferecemos (sim, pode, confirmar).
 - decline: paciente está recusando (não, deixa pra lá).
 - urgent: SE houver QUALQUER sinal de emergência médica.
-- out_of_scope: assunto não relacionado à clínica.
-- unknown: mensagem ambígua, confusa, ou não-classificável.
+- out_of_scope: APENAS assuntos CLARAMENTE não relacionados à clínica — receitas
+  culinárias, política, esportes, conversa pessoal sobre vida do bot, etc. NUNCA
+  classifique como out_of_scope dúvidas sobre a clínica, médicos, valores,
+  agendamentos, exames, convênios, retorno, atestados ou similares: mesmo que
+  ambíguas, use clinic_info ou unknown.
+- unknown: mensagem ambígua/confusa relacionada à clínica mas que você não
+  consegue categorizar com confiança ≥ 0.6.
+
+Resolução de correferência (resolved_query):
+SEMPRE preencha resolved_query. Olhe as últimas mensagens do histórico e
+reescreva a mensagem atual do paciente como uma pergunta self-contained, com
+TODOS os pronomes e referências substituídos pela entidade real mencionada
+antes. Exemplos:
+- Recepcionista mencionou "Dra. Camila Ramos"; paciente: "qual a especialidade
+  dela?" → resolved_query="qual a especialidade da Dra. Camila Ramos?"
+- Recepcionista propôs "23/06/2026 (terça-feira) às 14:00"; paciente: "esse
+  horário tem outro médico?" → resolved_query="no horário 23/06/2026 às 14:00
+  tem outro médico disponível?"
+- Paciente fala de "essa consulta", "minha consulta", "ela", "ele", "esse
+  horário", "esse médico" → substitua pela entidade da última mensagem da
+  recepcionista que se encaixe.
+- Se a mensagem JÁ é self-contained (sem pronome/referência ambígua), copie-a
+  no resolved_query sem mudanças.
+NÃO invente entidades que não aparecem no histórico. Se o pronome não tem
+referente claro, mantenha o pronome no resolved_query.
 
 Regras críticas:
 1. Se o paciente NOMEAR um médico ("dr carlos", "dra ana"), extraia em doctor_name

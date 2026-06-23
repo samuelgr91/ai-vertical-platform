@@ -30,4 +30,9 @@ export class TenantsController {
   listPacks() {
     return this.tenantsService.listVerticalPacks();
   }
+
+  @Get('clinic-info')
+  getClinicInfo(@Request() req: { user: { tenantId: string } }) {
+    return this.tenantsService.getClinicInfo(req.user.tenantId);
+  }
 }

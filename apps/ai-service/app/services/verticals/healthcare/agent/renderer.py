@@ -269,7 +269,124 @@ def reschedule_conflict() -> str:
     return "Esse novo horário acabou de ser ocupado. Quer escolher outro?"
 
 
+def calendar_unavailable(doctor_name: str | None) -> str:
+    """Doctor's GCal is disconnected — we can't safely read or write to their
+    agenda. Refuse to commit anything and steer the patient to the clinic."""
+    who = f" do(a) {doctor_name}" if doctor_name else ""
+    return (
+        f"Não consegui verificar a agenda{who} com segurança no momento. "
+        "Para evitar conflito, recomendo confirmar direto pelos canais oficiais "
+        "da clínica. Vou avisar a recepção também. 🙏"
+    )
+
+
 # ── Clinic info (RAG passthrough) ────────────────────────────────────────────
 
 def clinic_info_from_rag(content: str) -> str:
     return content.strip() if content.strip() else "Não encontrei essa informação na nossa base. Vou encaminhar para a recepção? 🙏"
+
+
+# ── Structured clinic info / pricing ─────────────────────────────────────────
+
+def _brl(cents: int | None) -> str | None:
+    if cents is None:
+        return None
+    reais = cents / 100
+    return f"R$ {reais:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def pricing_list(doctors: list[dict]) -> str:
+    """Tabela de preços por médico. Mostra consulta e (quando houver) retorno."""
+    if not doctors:
+        return "Ainda não tenho a tabela de valores aqui. Vou pedir confirmação à recepção. 🙏"
+    lines: list[str] = []
+    for p in doctors[:10]:
+        price = _brl(p.get("consultationPriceCents"))
+        if not price:
+            continue
+        spec = f" ({p['specialty']})" if p.get("specialty") else ""
+        ret = _brl(p.get("returnPriceCents"))
+        ret_part = f" — retorno {ret}" if ret else ""
+        lines.append(f"• {p['name']}{spec}: {price}{ret_part}")
+    if not lines:
+        return "Ainda não tenho os valores cadastrados aqui. Vou pedir confirmação à recepção. 🙏"
+    return "Valores das consultas:\n" + "\n".join(lines) + "\n\nPosso ajudar a agendar com algum deles? 😊"
+
+
+def pricing_for(doctor: dict) -> str:
+    price = _brl(doctor.get("consultationPriceCents"))
+    if not price:
+        return (
+            f"Ainda não tenho o valor da consulta com {doctor['name']} cadastrado aqui. "
+            "Vou pedir confirmação à recepção. 🙏"
+        )
+    ret = _brl(doctor.get("returnPriceCents"))
+    ret_part = f" Retorno: {ret}." if ret else ""
+    return f"Consulta com {doctor['name']}: {price}.{ret_part} Quer agendar? 😊"
+
+
+def clinic_hours(info: dict) -> str:
+    hours = info.get("openingHours") or {}
+    lines: list[str] = []
+    for label, key in (("Seg–Sex", "weekdays"), ("Sábado", "saturday"), ("Domingo", "sunday")):
+        val = hours.get(key)
+        if val:
+            lines.append(f"• {val}")
+    if not lines:
+        return "Não tenho o horário de funcionamento aqui no momento. Vou pedir à recepção. 🙏"
+    return "Nosso horário de funcionamento:\n" + "\n".join(lines)
+
+
+def clinic_address(info: dict) -> str:
+    addr = info.get("address") or {}
+    parts = [addr.get("street"), addr.get("neighborhood")]
+    city_state = " - ".join([x for x in [addr.get("city"), addr.get("state")] if x])
+    if city_state:
+        parts.append(city_state)
+    if addr.get("zip"):
+        parts.append(f"CEP {addr['zip']}")
+    body = ", ".join([p for p in parts if p])
+    if not body:
+        return "Não tenho o endereço aqui no momento. Vou pedir à recepção. 🙏"
+    out = f"Estamos em: {body}."
+    if addr.get("reference"):
+        out += f"\nReferência: {addr['reference']}"
+    return out
+
+
+def clinic_contact(info: dict) -> str:
+    phones = info.get("phones") or {}
+    emails = info.get("emails") or {}
+    lines: list[str] = []
+    if phones.get("main"):
+        lines.append(f"• Telefone: {phones['main']}")
+    if phones.get("whatsapp"):
+        lines.append(f"• WhatsApp: {phones['whatsapp']}")
+    if emails.get("general"):
+        lines.append(f"• E-mail: {emails['general']}")
+    if not lines:
+        return "Não tenho os contatos aqui no momento. Vou pedir à recepção. 🙏"
+    return "Nossos canais de contato:\n" + "\n".join(lines)
+
+
+def clinic_insurances(info: dict) -> str:
+    items = info.get("acceptedInsurances") or []
+    if not items:
+        return (
+            "Não tenho a lista de convênios aqui no momento. "
+            "Recomendo confirmar direto com a recepção. 🙏"
+        )
+    return "Convênios aceitos:\n" + "\n".join(f"• {n}" for n in items[:12])
+
+
+def clinic_payment(info: dict) -> str:
+    methods = info.get("paymentMethods") or []
+    parking = info.get("parking")
+    lines: list[str] = []
+    if methods:
+        lines.append("Formas de pagamento:\n" + "\n".join(f"• {m}" for m in methods[:10]))
+    if parking:
+        lines.append(f"\nEstacionamento: {parking}")
+    if not lines:
+        return "Não tenho essa informação aqui no momento. Vou pedir à recepção. 🙏"
+    return "\n".join(lines)

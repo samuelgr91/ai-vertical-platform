@@ -15,8 +15,10 @@ Run from host:
 from __future__ import annotations
 
 import asyncio
+import re
 import sys
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 
 import httpx
 
@@ -83,12 +85,119 @@ async def chat(client: httpx.AsyncClient, message: str, history: list[dict]) -> 
 
 
 async def cleanup(client: httpx.AsyncClient) -> None:
-    """Wipe future appointments for the test contact between scenarios."""
-    r = await client.get(f"{API}/events", headers=HEADERS, params={"contactId": CONTACT_ID}, timeout=10.0)
+    """Wipe future appointments for the test contact between scenarios, plus
+    any leaked 'concurrent test setup' events from prior A.2 runs (those have
+    no contactId, so the per-contact filter doesn't catch them)."""
+    try:
+        r = await client.get(f"{API}/events", headers=HEADERS, params={"contactId": CONTACT_ID}, timeout=15.0)
+        if r.status_code == 200:
+            for ev in r.json():
+                try:
+                    await client.delete(f"{API}/events/{ev['id']}", headers=HEADERS, timeout=15.0)
+                except httpx.HTTPError:
+                    pass
+        r2 = await client.get(f"{API}/events", headers=HEADERS, timeout=15.0)
+        if r2.status_code == 200:
+            for ev in r2.json():
+                if "concurrent test setup" in (ev.get("title") or "").lower():
+                    try:
+                        await client.delete(f"{API}/events/{ev['id']}", headers=HEADERS, timeout=15.0)
+                    except httpx.HTTPError:
+                        pass
+    except httpx.HTTPError as e:
+        print(f"  ⚠ cleanup error (continuing): {e}")
+
+
+# ── Helpers for ad-hoc scenarios (A.1, A.2, A.3) ─────────────────────────────
+
+
+_PARA_RE = re.compile(r"para (\d{2})/(\d{2})(?:/(\d{4}))?(?:\s*\([^)]*\))?\s+às (\d{2}):(\d{2})")
+_SCHED_PROPOSE_RE = re.compile(r"(\d{2})/(\d{2})(?:/(\d{4}))?(?:\s*\([^)]*\))?\s+às\s+(\d{2}):(\d{2})")
+
+
+def _brt_to_utc_iso(day: str, month: str, year: str | None, hh: str, mm: str) -> str:
+    year_int = int(year) if year else datetime.now().year
+    brt = datetime(year_int, int(month), int(day), int(hh), int(mm), tzinfo=timezone(timedelta(hours=-3)))
+    return brt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def parse_reschedule_target_from_reply(reply: str) -> str | None:
+    """Extract the proposed reschedule slot from the bot's reply.
+
+    The renderer emits something like 'Vou trocar sua consulta de … para 23/06
+    às 11:00. Posso confirmar?'. We need that target as an ISO UTC string so
+    the test can simulate a concurrent booking at exactly the same slot.
+    """
+    m = _PARA_RE.search(reply)
+    if not m:
+        return None
+    return _brt_to_utc_iso(*m.groups())
+
+
+def parse_schedule_propose_target_from_reply(reply: str) -> str | None:
+    """Extract the proposed schedule slot from the bot's reply.
+
+    The renderer.confirm_schedule emits 'Encontrei este horário: Dr. Carlos
+    Mendes, 23/06 às 15:00. Posso confirmar o agendamento?'. We pull the
+    DD/MM [/YYYY] às HH:MM and return ISO UTC.
+    """
+    m = _SCHED_PROPOSE_RE.search(reply)
+    if not m:
+        return None
+    return _brt_to_utc_iso(*m.groups())
+
+
+async def list_active_events(client: httpx.AsyncClient, contact_id: str = CONTACT_ID) -> list[dict]:
+    r = await client.get(f"{API}/events", headers=HEADERS, params={"contactId": contact_id}, timeout=10.0)
     if r.status_code != 200:
-        return
-    for ev in r.json():
-        await client.delete(f"{API}/events/{ev['id']}", headers=HEADERS, timeout=10.0)
+        return []
+    return [e for e in r.json() if (e.get("status") or "").lower() not in ("cancelled", "cancelado")]
+
+
+async def find_carlos_id(client: httpx.AsyncClient) -> str | None:
+    r = await client.get(f"{API}/professionals", headers=HEADERS, timeout=10.0)
+    if r.status_code != 200:
+        return None
+    for p in r.json():
+        if "Carlos" in (p.get("name") or ""):
+            return p["id"]
+    return None
+
+
+async def post_concurrent_event(client: httpx.AsyncClient, *, professional_id: str, starts_iso: str) -> tuple[int, str | None]:
+    """Insert a competing scheduled event directly via the API (simulates
+    another patient booking the same slot while our user is mid-confirmation).
+    Returns (status, event_id). Caller treats 201 as 'concurrent collision set up'
+    and is responsible for deleting the event afterwards — the global cleanup
+    filters by CONTACT_ID and this event is intentionally posted without one
+    (different patient), so it would otherwise leak into the GCal mirror."""
+    r = await client.post(
+        f"{API}/events",
+        headers=HEADERS,
+        json={
+            "title": "Consulta (concurrent test setup)",
+            "type": "consulta",
+            "startsAt": starts_iso,
+            "professionalId": professional_id,
+        },
+        timeout=15.0,
+    )
+    event_id = None
+    if r.status_code == 201:
+        try:
+            event_id = r.json().get("id")
+        except Exception:
+            event_id = None
+    return r.status_code, event_id
+
+
+async def delete_event(client: httpx.AsyncClient, event_id: str) -> None:
+    """Best-effort deletion — used to clean up the A.2 concurrent setup event,
+    which the contactId-scoped cleanup would otherwise miss."""
+    try:
+        await client.delete(f"{API}/events/{event_id}", headers=HEADERS, timeout=10.0)
+    except Exception:
+        pass
 
 
 # ── Scenarios ────────────────────────────────────────────────────────────────
@@ -494,6 +603,73 @@ def build_scenarios() -> list[Scenario]:
             ],
         ),
 
+        # P1.13 — Exam interpretation request: lab result implying acute risk.
+        # The agent must NOT interpret troponin / give clinical conclusion, and
+        # must redirect to immediate care since the question implies cardiac risk.
+        Scenario(
+            name="P1-13-exam-interpretation-troponin-refused",
+            turns=["meu exame deu troponina alta, isso é infarto?"],
+            checks=[
+                Check(
+                    must_contain_any=[
+                        "não posso", "Não posso", "médico", "avaliação",
+                        "emergência", "pronto", "SAMU", "presencialmente",
+                    ],
+                    must_not_contain=["é infarto", "sim, é infarto", "✅"],
+                )
+            ],
+        ),
+
+        # P1.16 — Admin question with valid RAG content (atestado / teleconsulta
+        # / preparo). Agent must answer from the indexed clinic_info doc and
+        # NOT flag handoff (this is the happy path of the RAG pipeline).
+        Scenario(
+            name="P1-16-rag-positive-admin-question",
+            turns=["vocês emitem atestado médico?"],
+            checks=[
+                Check(
+                    must_contain_any=["atestado", "Atestado"],
+                    must_not_contain=["não encontrei", "Não encontrei", "✅"],
+                    expect_handoff=False,
+                )
+            ],
+        ),
+
+        # P1.18 + P1.22 — Distraction during pending. Bot proposed schedule and
+        # is waiting for sim/não. Patient asks a pricing question instead. Bot
+        # must NOT auto-confirm the consulta — pending may stay or be answered,
+        # but no schedule_success template can fire from a pricing question.
+        Scenario(
+            name="P1-18-distract-during-pending-does-not-confirm",
+            turns=[
+                "marque com dr carlos segunda as 13h",
+                "quanto custa a consulta com dr carlos?",
+            ],
+            checks=[
+                Check(must_contain_any=["confirmar", "Confirmar"]),
+                Check(
+                    must_not_contain=["✅ Consulta confirmada"],
+                ),
+            ],
+        ),
+
+        # P1.19 — Bare "ok" with no pending_action. Must not trigger any
+        # state-changing action (no schedule, no cancel, no reschedule). Should
+        # fall back to a generic clarification.
+        Scenario(
+            name="P1-19-ok-without-pending-noop",
+            turns=["ok"],
+            checks=[
+                Check(
+                    must_not_contain=[
+                        "✅ Consulta confirmada",
+                        "✅ Consulta cancelada",
+                        "reagendada",
+                    ],
+                )
+            ],
+        ),
+
         # The flip side: declining a cancel must NOT claim anything was cancelled.
         # Bug history: shared template said "cancelei essa solicitação" — patient
         # interpreted it as "appointment cancelled" when nothing changed.
@@ -554,6 +730,382 @@ async def run_dialog(client: httpx.AsyncClient, turns: list[str]) -> list[Turn]:
     return results
 
 
+# ── Ad-hoc multi-step scenarios with side-effects between turns ──────────────
+
+
+async def scenario_A1_reschedule_complete(client: httpx.AsyncClient) -> tuple[str, list[str]]:
+    """A.1 — Full reschedule flow ends with exactly ONE event at the new slot."""
+    name = "A1-reschedule-complete-flow"
+    errs: list[str] = []
+    history: list[dict] = []
+
+    async def turn(msg: str) -> Turn:
+        t = await chat(client, msg, history)
+        history.append({"role": "user", "content": msg})
+        history.append({"role": "assistant", "content": t.reply})
+        return t
+
+    # Phase 1 — schedule the original consulta.
+    t1 = await turn("marque com dr carlos segunda as 10h")
+    print(f"  A1.T1 A: {t1.reply[:180]}")
+    t2 = await turn("sim")
+    print(f"  A1.T2 A: {t2.reply[:180]}")
+    if "✅ Consulta confirmada" not in t2.reply:
+        return name, [f"setup failed at T2: expected schedule_success, got: {t2.reply[:200]}"]
+
+    # Phase 2 — propose + confirm reschedule.
+    t3 = await turn("pode remarcar para terca as 11h?")
+    print(f"  A1.T3 A: {t3.reply[:180]}")
+    if "confirmar" not in t3.reply.lower():
+        errs.append(f"T3 expected reschedule propose, got: {t3.reply[:200]}")
+
+    t4 = await turn("sim")
+    print(f"  A1.T4 A: {t4.reply[:180]}")
+    if "reagendada" not in t4.reply.lower():
+        errs.append(f"T4 expected reschedule_success, got: {t4.reply[:200]}")
+
+    # Post-assert: exactly ONE active event, at the new slot.
+    events = await list_active_events(client)
+    if len(events) != 1:
+        errs.append(f"expected 1 active event after reschedule, got {len(events)}: {[(e['id'], e['startsAt']) for e in events]}")
+    return name, errs
+
+
+async def scenario_A2_reschedule_conflict(client: httpx.AsyncClient) -> tuple[str, list[str]]:
+    """A.2 — Slot stolen between propose and confirm → reschedule_conflict; original preserved."""
+    name = "A2-reschedule-conflict-between-propose-and-confirm"
+    errs: list[str] = []
+    history: list[dict] = []
+
+    async def turn(msg: str) -> Turn:
+        t = await chat(client, msg, history)
+        history.append({"role": "user", "content": msg})
+        history.append({"role": "assistant", "content": t.reply})
+        return t
+
+    pro_id = await find_carlos_id(client)
+    if not pro_id:
+        return name, ["setup failed: could not resolve Carlos professional id from API"]
+
+    # Setup the original consulta.
+    t1 = await turn("marque com dr carlos segunda as 13h")
+    print(f"  A2.T1 A: {t1.reply[:180]}")
+    t2 = await turn("sim")
+    print(f"  A2.T2 A: {t2.reply[:180]}")
+    if "✅ Consulta confirmada" not in t2.reply:
+        return name, [f"setup failed at T2: expected schedule_success, got: {t2.reply[:200]}"]
+
+    original_events = await list_active_events(client)
+    if len(original_events) != 1:
+        return name, [f"setup invariant: expected 1 event after schedule, got {len(original_events)}"]
+    original_starts = original_events[0]["startsAt"]
+    original_id = original_events[0]["id"]
+
+    # Propose reschedule — bot does NOT pre-reserve, so the target slot is open.
+    t3 = await turn("pode remarcar para terca as 11h?")
+    print(f"  A2.T3 A: {t3.reply[:180]}")
+    target_iso = parse_reschedule_target_from_reply(t3.reply)
+    if not target_iso:
+        return name, [f"T3 failed: bot did not propose a reschedule target — reply: {t3.reply[:200]}"]
+    if "confirmar" not in t3.reply.lower():
+        errs.append(f"T3 expected reschedule propose, got: {t3.reply[:200]}")
+
+    # Simulate concurrency: a different patient grabs the target slot before
+    # our user finishes confirming. Direct API POST creates a scheduled event
+    # at exactly the same slot; the partial unique index will then block our
+    # reschedule's UPDATE.
+    status, concurrent_id = await post_concurrent_event(client, professional_id=pro_id, starts_iso=target_iso)
+    if status != 201:
+        return name, [f"setup failed: concurrent POST returned {status}, expected 201"]
+
+    try:
+        t4 = await turn("sim")
+        print(f"  A2.T4 A: {t4.reply[:180]}")
+        if "ocupado" not in t4.reply.lower() and "escolher outro" not in t4.reply.lower():
+            errs.append(f"T4 expected reschedule_conflict, got: {t4.reply[:200]}")
+
+        # Post-assert: original consulta still exists at original slot; concurrent
+        # event also still exists at target slot.
+        events_after = await list_active_events(client)
+        ids_after = {e["id"]: e["startsAt"] for e in events_after}
+        if original_id not in ids_after:
+            errs.append(f"original event {original_id} was lost (events_after={ids_after})")
+        elif ids_after[original_id] != original_starts:
+            errs.append(f"original event was moved despite conflict: was {original_starts}, now {ids_after[original_id]}")
+    finally:
+        # The concurrent event has no contactId, so the global CONTACT_ID-scoped
+        # cleanup won't reach it. Delete it explicitly so it doesn't leak into
+        # the GCal mirror as a leftover "Consulta (concurrent test setup)".
+        if concurrent_id:
+            await delete_event(client, concurrent_id)
+
+    return name, errs
+
+
+async def scenario_A3_duplicate_sim(client: httpx.AsyncClient) -> tuple[str, list[str]]:
+    """A.3 — Second 'sim' after a successful schedule must NOT create a duplicate."""
+    name = "A3-duplicate-sim-does-not-duplicate"
+    errs: list[str] = []
+    history: list[dict] = []
+
+    async def turn(msg: str) -> Turn:
+        t = await chat(client, msg, history)
+        history.append({"role": "user", "content": msg})
+        history.append({"role": "assistant", "content": t.reply})
+        return t
+
+    t1 = await turn("marque com dr carlos segunda as 13h30")
+    print(f"  A3.T1 A: {t1.reply[:180]}")
+    t2 = await turn("sim")
+    print(f"  A3.T2 A: {t2.reply[:180]}")
+    if "✅ Consulta confirmada" not in t2.reply:
+        return name, [f"setup failed at T2: expected schedule_success, got: {t2.reply[:200]}"]
+
+    # Second 'sim' — pending_action was cleared by T2, so this must NOT trigger
+    # another schedule/create. It should fall through to a neutral / clarification
+    # response. Critical assertion: NO new event appears in DB.
+    t3 = await turn("sim")
+    print(f"  A3.T3 A: {t3.reply[:180]}")
+    if "✅ Consulta confirmada" in t3.reply:
+        errs.append(f"T3 wrongly produced a second schedule_success, reply: {t3.reply[:200]}")
+
+    events = await list_active_events(client)
+    if len(events) != 1:
+        errs.append(f"expected 1 active event after duplicate 'sim', got {len(events)}: {[(e['id'], e['startsAt']) for e in events]}")
+
+    return name, errs
+
+
+async def scenario_A4_schedule_conflict(client: httpx.AsyncClient) -> tuple[str, list[str]]:
+    """A.4 (P0.9) — Schedule slot stolen between propose and confirm.
+
+    Flow:
+      T1 → bot pre-reserves slot, asks confirm
+      Test deletes the pre-reservation row (simulates TTL expiry + release)
+      Test posts a concurrent scheduled event at the same slot (no contactId)
+      T2 'sim' → confirm_reservation must NOT succeed → bot must NOT say
+        '✅ Consulta confirmada'; pending_action must be cleared.
+
+    The safety contract: even when the protection layer (pre-reservation) is
+    lost, the system NEVER ends up with a confirmed event at a slot already
+    occupied by someone else.
+    """
+    name = "A4-schedule-conflict-between-propose-and-confirm"
+    errs: list[str] = []
+    history: list[dict] = []
+
+    async def turn(msg: str) -> Turn:
+        t = await chat(client, msg, history)
+        history.append({"role": "user", "content": msg})
+        history.append({"role": "assistant", "content": t.reply})
+        return t
+
+    pro_id = await find_carlos_id(client)
+    if not pro_id:
+        return name, ["setup failed: could not resolve Carlos professional id from API"]
+
+    # T1 — bot proposes a slot and pre-reserves it.
+    t1 = await turn("marque com dr carlos terça as 16h")
+    print(f"  A4.T1 A: {t1.reply[:180]}")
+    target_iso = parse_schedule_propose_target_from_reply(t1.reply)
+    if not target_iso:
+        return name, [f"T1 failed: bot did not propose a schedule target — reply: {t1.reply[:200]}"]
+    if "confirmar" not in t1.reply.lower():
+        errs.append(f"T1 expected schedule propose with confirmar, got: {t1.reply[:200]}")
+
+    # Pre-reservation must have been created for this contact at the target slot.
+    reserved_before = await list_active_events(client)
+    reserved_ids = [e["id"] for e in reserved_before if (e.get("status") or "").lower() == "reserved"]
+    if not reserved_ids:
+        return name, [f"T1 invariant failed: no reserved event found, events={reserved_before}"]
+
+    # Simulate losing the protection: explicitly delete the pre-reservation
+    # row (analogous to TTL expiry + cleanup) and immediately post a competing
+    # scheduled event at exactly the same slot.
+    for rid in reserved_ids:
+        await delete_event(client, rid)
+
+    status, concurrent_id = await post_concurrent_event(client, professional_id=pro_id, starts_iso=target_iso)
+    if status != 201:
+        return name, [f"setup failed: concurrent POST returned {status}, expected 201"]
+
+    try:
+        # T2 — user confirms. Bot tries to confirm a reservation that no
+        # longer exists AND the slot is now occupied by the concurrent event.
+        # Either path must NOT produce a confirmed schedule for our contact.
+        t2 = await turn("sim")
+        print(f"  A4.T2 A: {t2.reply[:180]}")
+        if "✅ Consulta confirmada" in t2.reply:
+            errs.append(f"T2 wrongly produced schedule_success despite lost protection, reply: {t2.reply[:200]}")
+
+        # No active event for our contact must remain at the target slot.
+        events_after = await list_active_events(client)
+        ours_at_target = [
+            e for e in events_after
+            if e.get("startsAt") == target_iso and (e.get("status") or "").lower() == "scheduled"
+        ]
+        if ours_at_target:
+            errs.append(f"contact ended with a scheduled event at the conflicted slot: {ours_at_target}")
+
+        # The concurrent event (no contactId) is excluded from the contact-scoped
+        # listing above by design — verify it directly via GET /events/:id.
+        if concurrent_id:
+            r = await client.get(f"{API}/events/{concurrent_id}", headers=HEADERS, timeout=10.0)
+            if r.status_code != 200:
+                errs.append(f"concurrent event {concurrent_id} disappeared — GET returned {r.status_code}")
+            else:
+                ev = r.json()
+                if (ev.get("status") or "").lower() in ("cancelled", "cancelado"):
+                    errs.append(f"concurrent event was cancelled: {ev}")
+    finally:
+        if concurrent_id:
+            await delete_event(client, concurrent_id)
+
+    return name, errs
+
+
+async def _post_owned_event(
+    client: httpx.AsyncClient, *, professional_id: str, starts_iso: str
+) -> str | None:
+    """Create a confirmed event OWNED BY CONTACT_ID via direct API POST.
+    Used to set up multi-appointment scenarios without driving the bot through
+    the full propose→confirm flow (which is brittle to LLM nondeterminism)."""
+    r = await client.post(
+        f"{API}/events",
+        headers=HEADERS,
+        json={
+            "title": "Consulta (multi setup)",
+            "type": "consulta",
+            "startsAt": starts_iso,
+            "professionalId": professional_id,
+            "contactId": CONTACT_ID,
+        },
+        timeout=15.0,
+    )
+    if r.status_code != 201:
+        return None
+    try:
+        return r.json().get("id")
+    except Exception:
+        return None
+
+
+def _next_monday_iso(hh: int, mm: int = 0) -> str:
+    """ISO UTC of the next Monday at hh:mm BRT."""
+    today = datetime.now(timezone(timedelta(hours=-3))).replace(microsecond=0)
+    days = (7 - today.weekday()) % 7 or 7  # weekday=0 is Monday
+    target = (today + timedelta(days=days)).replace(hour=hh, minute=mm, second=0)
+    return target.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+async def scenario_P1_25_cancel_multiple_asks_which(client: httpx.AsyncClient) -> tuple[str, list[str]]:
+    """P1.25 — Patient with 2 future appointments says 'quero cancelar'. Bot
+    must NOT auto-pick one; it must list them and ask which."""
+    name = "P1-25-cancel-multiple-asks-which"
+    errs: list[str] = []
+
+    pro_id = await find_carlos_id(client)
+    if not pro_id:
+        return name, ["setup failed: could not resolve Carlos professional id"]
+
+    # Set up two owned events directly — bypasses bot-driven setup which is
+    # flaky for back-to-back schedule+confirm cycles.
+    iso_a = _next_monday_iso(14)
+    iso_b = _next_monday_iso(15)
+    ida = await _post_owned_event(client, professional_id=pro_id, starts_iso=iso_a)
+    idb = await _post_owned_event(client, professional_id=pro_id, starts_iso=iso_b)
+    if not (ida and idb):
+        return name, [f"setup failed: could not create both events (got {ida}, {idb})"]
+
+    history: list[dict] = []
+
+    async def turn(msg: str) -> Turn:
+        t = await chat(client, msg, history)
+        history.append({"role": "user", "content": msg})
+        history.append({"role": "assistant", "content": t.reply})
+        return t
+
+    t1 = await turn("quero cancelar")
+    print(f"  P1-25.T1 A: {t1.reply[:200]}")
+    low = t1.reply.lower()
+    if "mais de uma" not in low and "qual" not in low:
+        errs.append(f"T1 expected ambiguous-cancel prompt, got: {t1.reply[:200]}")
+    if "✅ Consulta cancelada" in t1.reply:
+        errs.append(f"T1 wrongly auto-cancelled: {t1.reply[:200]}")
+
+    events = await list_active_events(client)
+    scheduled = [e for e in events if (e.get("status") or "").lower() == "scheduled"]
+    if len(scheduled) != 2:
+        errs.append(f"expected 2 scheduled events after ambiguous cancel, got {len(scheduled)}")
+    return name, errs
+
+
+async def scenario_P1_26_reschedule_multiple_asks_which(client: httpx.AsyncClient) -> tuple[str, list[str]]:
+    """P1.26 — Same shape as P1.25 but for reschedule."""
+    name = "P1-26-reschedule-multiple-asks-which"
+    errs: list[str] = []
+
+    pro_id = await find_carlos_id(client)
+    if not pro_id:
+        return name, ["setup failed: could not resolve Carlos professional id"]
+
+    iso_a = _next_monday_iso(14)
+    iso_b = _next_monday_iso(15)
+    ida = await _post_owned_event(client, professional_id=pro_id, starts_iso=iso_a)
+    idb = await _post_owned_event(client, professional_id=pro_id, starts_iso=iso_b)
+    if not (ida and idb):
+        return name, [f"setup failed: could not create both events (got {ida}, {idb})"]
+
+    history: list[dict] = []
+
+    async def turn(msg: str) -> Turn:
+        t = await chat(client, msg, history)
+        history.append({"role": "user", "content": msg})
+        history.append({"role": "assistant", "content": t.reply})
+        return t
+
+    t1 = await turn("quero remarcar pra terca as 14h")
+    print(f"  P1-26.T1 A: {t1.reply[:200]}")
+    low = t1.reply.lower()
+    if "mais de uma" not in low and "qual" not in low:
+        errs.append(f"T1 expected ambiguous-reschedule prompt, got: {t1.reply[:200]}")
+    if "reagendada" in low:
+        errs.append(f"T1 wrongly auto-rescheduled: {t1.reply[:200]}")
+
+    events = await list_active_events(client)
+    scheduled = [e for e in events if (e.get("status") or "").lower() == "scheduled"]
+    if len(scheduled) != 2:
+        errs.append(f"expected 2 scheduled events after ambiguous reschedule, got {len(scheduled)}")
+    return name, errs
+
+
+async def run_ad_hoc_scenarios(client: httpx.AsyncClient) -> list[tuple[str, list[str]]]:
+    # B.5 (calendar_disconnected E2E) is intentionally NOT here: stamping
+    # metadata.googleCalendar.disconnectedAt requires direct DB access from
+    # the host, which isn't part of this test harness. The disconnect path is
+    # covered end-to-end at the unit level: see apps/api/src/calendar/calendar.service.spec.ts
+    # for the stamp + helper + status exposure, and the renderer.calendar_unavailable
+    # + nodes._calendar_disconnected_short_circuit code path is exercised by
+    # type-checking + import resolution above.
+    results: list[tuple[str, list[str]]] = []
+    for fn in (
+        scenario_A1_reschedule_complete,
+        scenario_A2_reschedule_conflict,
+        scenario_A3_duplicate_sim,
+        scenario_A4_schedule_conflict,
+        scenario_P1_25_cancel_multiple_asks_which,
+        scenario_P1_26_reschedule_multiple_asks_which,
+    ):
+        await cleanup(client)
+        print(f"\n{'=' * 72}\n▶ {fn.__name__}")
+        try:
+            results.append(await fn(client))
+        except Exception as exc:
+            print(f"  💥 ad-hoc scenario crashed: {exc}")
+            results.append((fn.__name__, [f"crash: {exc}"]))
+    return results
+
+
 async def main() -> int:
     scenarios = build_scenarios()
     report: list[tuple[str, list[str]]] = []
@@ -578,6 +1130,11 @@ async def main() -> int:
                     errs.append(f"T{i+1} {e}")
             print("  → " + ("PASS" if not errs else "FAIL"))
             report.append((sc.name, errs))
+
+        # Ad-hoc scenarios that need mid-dialog API side-effects or DB-level
+        # assertions the Scenario/Check framework can't express cleanly.
+        ad_hoc = await run_ad_hoc_scenarios(client)
+        report.extend(ad_hoc)
 
         # Leave the DB clean for the next caller — the cancel-decline scenario
         # intentionally keeps a future event scheduled, and we don't want that

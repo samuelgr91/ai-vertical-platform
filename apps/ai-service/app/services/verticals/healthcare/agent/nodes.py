@@ -23,6 +23,7 @@ from app.services.verticals.healthcare.agent.doctors import (
 )
 from app.services.verticals.healthcare.agent.intent import classify_intent
 from app.services.verticals.healthcare.agent.state import AgentState
+from app.services.verticals.healthcare.agent.rag_generator import generate_rag_answer
 from app.services.verticals.healthcare.rag_service import (
     embed_texts,
     search_similar_hybrid,
@@ -57,6 +58,7 @@ async def classify_node(state: AgentState) -> dict:
         "period": intent.period,
         "user_choice": intent.user_choice,
         "affirmative": intent.affirmative,
+        "resolved_query": intent.resolved_query or state["message"],
         "trace": _trace(state, "classify"),
         "tool_calls": _log_tool(
             state,
@@ -146,12 +148,32 @@ async def resolve_doctor_node(state: AgentState) -> dict:
 
 # ── 4. Availability lookup ───────────────────────────────────────────────────
 
+async def _calendar_disconnected_short_circuit(client, state: AgentState, doctor: dict, trace_suffix: str) -> dict | None:
+    """If the doctor's GCal was stamped disconnected, refuse to offer/confirm slots.
+    Returns the reply dict to short-circuit the node, or None when safe to continue."""
+    prof_data = await client.get_professional(doctor["id"])
+    cal_status = (prof_data or {}).get("calendarStatus") or {}
+    if not cal_status.get("disconnectedAt"):
+        return None
+    return {
+        "reply": R.calendar_unavailable(doctor["name"]),
+        "needs_handoff": True,
+        "handoff_reason": "calendar_disconnected",
+        "trace": _trace(state, f"{trace_suffix}:calendar_disconnected"),
+        "tool_calls": _log_tool(state, "get_professional", {"id": doctor["id"], "disconnected": True}),
+    }
+
+
 async def availability_node(state: AgentState) -> dict:
     client = _client(state)
     doc = state.get("resolved_doctor")
     if doc is None:
         # Resolution failed — nothing to look up here; renderer will handle.
         return {"trace": _trace(state, "availability:no_doctor")}
+
+    short = await _calendar_disconnected_short_circuit(client, state, doc, "availability")
+    if short is not None:
+        return short
 
     date_iso = state.get("date_iso")
     if date_iso:
@@ -213,9 +235,14 @@ async def clinic_info_node(state: AgentState) -> dict:
     # off-topic noise than a real answer; bail out and ask the patient to
     # contact the clinic directly rather than fabricate an answer.
     MIN_RELEVANCE = 0.45
+    # Use the correference-resolved query so RAG retrieval sees the full entity
+    # the patient is talking about (e.g. "qual a especialidade dela?" rewritten
+    # to "qual a especialidade da Dra. Camila Ramos?"). Falls back to the raw
+    # message when the classifier didn't fill it.
+    query = state.get("resolved_query") or state["message"]
     try:
         pool = await get_pool()
-        embeddings = await embed_texts([state["message"]], state["api_key"])
+        embeddings = await embed_texts([query], state["api_key"])
         chunks = await search_similar_hybrid(pool, embeddings[0], state["tenant_id"], top_k=4)
         top_score = chunks[0].score if chunks else 0.0
         if not chunks or top_score < MIN_RELEVANCE:
@@ -230,11 +257,20 @@ async def clinic_info_node(state: AgentState) -> dict:
                 "trace": _trace(state, f"clinic_info:low_relevance({top_score:.2f})"),
                 "tool_calls": _log_tool(state, "rag_search", {"hits": len(chunks), "top_score": round(top_score, 3)}),
             }
-        content = "\n\n".join(f"[{c.title}]\n{c.content}" for c in chunks[:3])
+        answer = await generate_rag_answer(
+            question=query,
+            chunks=chunks[:3],
+            api_key=state["api_key"],
+            model=state.get("model", "gpt-4o-mini"),
+        )
         return {
-            "reply": R.clinic_info_from_rag(content),
+            "reply": R.clinic_info_from_rag(answer),
             "trace": _trace(state, "clinic_info"),
-            "tool_calls": _log_tool(state, "rag_search", {"hits": len(chunks), "top_score": round(top_score, 3)}),
+            "tool_calls": _log_tool(
+                state,
+                "rag_search",
+                {"hits": len(chunks), "top_score": round(top_score, 3), "answer_len": len(answer)},
+            ),
         }
     except Exception as exc:
         return {
@@ -246,6 +282,81 @@ async def clinic_info_node(state: AgentState) -> dict:
             "handoff_reason": "rag_error",
             "trace": _trace(state, f"clinic_info:error({exc})"),
         }
+
+
+# ── 6b. Structured clinic info (no LLM, no RAG) ──────────────────────────────
+
+async def pricing_node(state: AgentState) -> dict:
+    """Pricing — uses structured prices in Professional.metadata.
+
+    If the patient named a doctor (or unambiguous specialty), show that doctor's
+    price; otherwise list the full table.
+    """
+    client = _client(state)
+    doc = state.get("resolved_doctor")
+    if doc is not None:
+        # Re-fetch to ensure we have the priceCents field populated.
+        full = await client.get_professional(doc["id"])
+        target = full or doc
+        return {
+            "reply": R.pricing_for(target),
+            "trace": _trace(state, "pricing:single"),
+            "tool_calls": _log_tool(state, "get_professional", {"id": doc["id"]}),
+        }
+    all_docs = state.get("all_doctors_cache") or await client.list_professionals()
+    spec = state.get("specialty_raw")
+    docs = find_doctors_by_specialty(all_docs, spec) if spec else all_docs
+    return {
+        "all_doctors_cache": all_docs,
+        "reply": R.pricing_list(docs),
+        "trace": _trace(state, "pricing:list"),
+        "tool_calls": _log_tool(state, "list_professionals", {"count": len(docs), "specialty": spec}),
+    }
+
+
+async def clinic_hours_node(state: AgentState) -> dict:
+    info = await _client(state).get_clinic_info() or {}
+    return {
+        "reply": R.clinic_hours(info),
+        "trace": _trace(state, "clinic_hours"),
+        "tool_calls": _log_tool(state, "get_clinic_info", {"field": "openingHours"}),
+    }
+
+
+async def clinic_address_node(state: AgentState) -> dict:
+    info = await _client(state).get_clinic_info() or {}
+    return {
+        "reply": R.clinic_address(info),
+        "trace": _trace(state, "clinic_address"),
+        "tool_calls": _log_tool(state, "get_clinic_info", {"field": "address"}),
+    }
+
+
+async def clinic_contact_node(state: AgentState) -> dict:
+    info = await _client(state).get_clinic_info() or {}
+    return {
+        "reply": R.clinic_contact(info),
+        "trace": _trace(state, "clinic_contact"),
+        "tool_calls": _log_tool(state, "get_clinic_info", {"field": "phones+emails"}),
+    }
+
+
+async def clinic_insurances_node(state: AgentState) -> dict:
+    info = await _client(state).get_clinic_info() or {}
+    return {
+        "reply": R.clinic_insurances(info),
+        "trace": _trace(state, "clinic_insurances"),
+        "tool_calls": _log_tool(state, "get_clinic_info", {"field": "acceptedInsurances"}),
+    }
+
+
+async def clinic_payment_node(state: AgentState) -> dict:
+    info = await _client(state).get_clinic_info() or {}
+    return {
+        "reply": R.clinic_payment(info),
+        "trace": _trace(state, "clinic_payment"),
+        "tool_calls": _log_tool(state, "get_clinic_info", {"field": "paymentMethods+parking"}),
+    }
 
 
 # ── 7. Render availability (with mismatch guard) ─────────────────────────────
@@ -368,10 +479,18 @@ async def propose_schedule_node(state: AgentState) -> dict:
 
     starts_iso_utc = brt_to_utc_iso(dt)
 
+    client = _client(state)
+
+    # Refuse to commit anything when the doctor's GCal is disconnected — both
+    # because the agenda can't be safely consulted AND because confirming would
+    # create a DB row the doctor won't see in their own calendar.
+    short = await _calendar_disconnected_short_circuit(client, state, doctor, "propose_schedule")
+    if short is not None:
+        return short
+
     # PRE-RESERVE the slot so a concurrent patient can't take it while this one
     # is reading our "Posso confirmar?" question. Reservation has a server-side
     # TTL; if the patient takes too long, expiration releases it.
-    client = _client(state)
     r = await client.reserve_event(
         starts_iso_utc=starts_iso_utc,
         professional_id=doctor["id"],

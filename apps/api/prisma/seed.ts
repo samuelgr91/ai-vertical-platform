@@ -64,6 +64,8 @@ const PROFESSIONALS_DATA = [
       workingDays: 'Seg, Ter, Qua, Qui, Sex',
       workingHours: '08:00–12:00 e 14:00–18:00',
       consultationDurationMins: 30,
+      consultationPriceCents: 25000,
+      returnPriceCents: 15000,
       bio: 'Médico clínico geral com 15 anos de experiência. Atende adultos e idosos.',
     },
   },
@@ -77,6 +79,8 @@ const PROFESSIONALS_DATA = [
       workingDays: 'Seg, Qua, Sex',
       workingHours: '09:00–17:00',
       consultationDurationMins: 45,
+      consultationPriceCents: 40000,
+      returnPriceCents: 25000,
       bio: 'Cardiologista com especialização em ecocardiografia e prevenção cardiovascular.',
     },
   },
@@ -90,6 +94,8 @@ const PROFESSIONALS_DATA = [
       workingDays: 'Ter, Qui, Sex',
       workingHours: '08:00–16:00',
       consultationDurationMins: 30,
+      consultationPriceCents: 35000,
+      returnPriceCents: 20000,
       bio: 'Ortopedista especializado em joelho e coluna. Cirurgião com 10 anos de experiência.',
     },
   },
@@ -103,6 +109,8 @@ const PROFESSIONALS_DATA = [
       workingDays: 'Seg, Ter, Qui',
       workingHours: '10:00–18:00',
       consultationDurationMins: 30,
+      consultationPriceCents: 38000,
+      returnPriceCents: 22000,
       bio: 'Dermatologista com foco em dermatoscopia, acne, envelhecimento cutâneo e dermatite.',
     },
   },
@@ -116,6 +124,8 @@ const PROFESSIONALS_DATA = [
       workingDays: 'Seg, Qua, Sex',
       workingHours: '08:00–14:00',
       consultationDurationMins: 40,
+      consultationPriceCents: 35000,
+      returnPriceCents: 20000,
       bio: 'Ginecologista e obstetra. Pré-natal de baixo e alto risco, saúde da mulher.',
     },
   },
@@ -129,10 +139,52 @@ const PROFESSIONALS_DATA = [
       workingDays: 'Ter, Qui',
       workingHours: '14:00–20:00',
       consultationDurationMins: 60,
+      consultationPriceCents: 50000,
+      returnPriceCents: 30000,
       bio: 'Psiquiatra com experiência em depressão, ansiedade, TDAH e transtorno bipolar.',
     },
   },
 ];
+
+const CLINIC_INFO = {
+  address: {
+    street: 'Rua das Acácias, 1234 — Conj. 502',
+    neighborhood: 'Vila Mariana',
+    city: 'São Paulo',
+    state: 'SP',
+    zip: '04101-000',
+    reference: 'Em frente à estação Ana Rosa do metrô (linha azul).',
+  },
+  phones: {
+    main: '(11) 3000-1000',
+    whatsapp: '(11) 99000-1000',
+  },
+  emails: {
+    general: 'contato@clinicasaolucas.com',
+    billing: 'financeiro@clinicasaolucas.com',
+  },
+  openingHours: {
+    weekdays: 'Segunda a sexta, 08:00 às 20:00',
+    saturday: 'Sábado, 08:00 às 13:00',
+    sunday: 'Fechado aos domingos e feriados nacionais',
+  },
+  acceptedInsurances: [
+    'Bradesco Saúde',
+    'SulAmérica',
+    'Amil',
+    'Porto Seguro Saúde',
+    'Unimed (planos nacionais)',
+    'Notre Dame Intermédica',
+  ],
+  paymentMethods: [
+    'Dinheiro',
+    'PIX',
+    'Cartão de débito',
+    'Cartão de crédito (parcelamento em até 3x sem juros)',
+  ],
+  parking: 'Estacionamento conveniado no prédio. R$ 15,00 por consulta (mediante validação na recepção).',
+  accessibility: 'Acesso para cadeirantes em todas as salas. Banheiro adaptado no térreo.',
+};
 
 const CONTACTS_DATA = [
   { name: 'Ana Paula Ferreira', email: 'ana.ferreira@gmail.com', phone: '(11) 98765-4321', documentNumber: '123.456.789-01', obs: 'Hipertensa, usa losartana 50mg. Alergia a dipirona.' },
@@ -167,6 +219,20 @@ const d = (daysOffset: number, hour = 9, min = 0) => {
 
 async function main() {
   // ─── Tenant ────────────────────────────────────────────────────────────────
+  // Preserve any pre-existing whatsappConfig credentials so reruns of the seed
+  // never wipe production-style settings entered via the admin UI.
+  const existingTenant = await prisma.tenant.findUnique({ where: { slug: 'demo-healthcare' } });
+  const existingMeta = (existingTenant?.metadata ?? {}) as Record<string, unknown>;
+  const existingWa = (existingMeta.whatsappConfig as Record<string, unknown>) ?? {};
+  const whatsappConfig = {
+    enabled: existingWa.enabled ?? false,
+    phoneNumberId: existingWa.phoneNumberId ?? '',
+    wabaId: existingWa.wabaId ?? '',
+    apiToken: existingWa.apiToken ?? '',
+    verifyToken: existingWa.verifyToken ?? '',
+    ...(existingWa.allowedPhones ? { allowedPhones: existingWa.allowedPhones } : {}),
+  };
+
   const tenant = await prisma.tenant.upsert({
     where: { slug: 'demo-healthcare' },
     update: {
@@ -176,8 +242,9 @@ async function main() {
         businessHours: 'Seg–Sex 08:00–20:00, Sáb 08:00–13:00',
         approvalThreshold: 'medium',
         enabledChannels: { whatsapp: true, email: true, calendar: true },
-        whatsappConfig: { enabled: false, phoneNumberId: '', wabaId: '', apiToken: '', verifyToken: '' },
+        whatsappConfig,
         calendarProvider: 'internal',
+        clinicInfo: CLINIC_INFO,
       },
     },
     create: {
@@ -190,8 +257,9 @@ async function main() {
         businessHours: 'Seg–Sex 08:00–20:00, Sáb 08:00–13:00',
         approvalThreshold: 'medium',
         enabledChannels: { whatsapp: true, email: true, calendar: true },
-        whatsappConfig: { enabled: false, phoneNumberId: '', wabaId: '', apiToken: '', verifyToken: '' },
+        whatsappConfig,
         calendarProvider: 'internal',
+        clinicInfo: CLINIC_INFO,
       },
     },
   });

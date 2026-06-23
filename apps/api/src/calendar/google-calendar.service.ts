@@ -219,23 +219,34 @@ export class GoogleCalendarService {
     }
   }
 
+  /**
+   * Refresh result. The previous shape (`{...} | null`) conflated "still valid"
+   * with "refresh failed" — callers couldn't tell the difference and would
+   * silently keep using an expired token on failure. The discriminated union
+   * lets callers stamp `disconnectedAt` on `failed` only.
+   */
   async refreshIfNeeded(
     accessToken: string,
     refreshToken: string,
     expiry: number,
-  ): Promise<{ accessToken: string; expiry: number } | null> {
-    if (expiry > 0 && Date.now() < expiry - 60_000) return null;
+  ): Promise<
+    | { status: 'fresh' }
+    | { status: 'refreshed'; accessToken: string; expiry: number }
+    | { status: 'failed'; error: string }
+  > {
+    if (expiry > 0 && Date.now() < expiry - 60_000) return { status: 'fresh' };
     try {
       const client = this.createOAuth2Client();
       client.setCredentials({ refresh_token: refreshToken });
       const result = await client.refreshAccessToken() as { credentials: { access_token?: string; expiry_date?: number } };
       return {
+        status: 'refreshed',
         accessToken: result.credentials.access_token ?? accessToken,
         expiry: result.credentials.expiry_date ?? 0,
       };
     } catch (err) {
       this.logger.warn(`Token refresh failed: ${String(err)}`);
-      return null;
+      return { status: 'failed', error: String(err) };
     }
   }
 }

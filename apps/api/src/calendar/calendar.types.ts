@@ -11,6 +11,11 @@ export interface GoogleCalendarConfig {
   tokenExpiry?: number;
   connectedAt?: string;
   connectedEmail?: string;
+  /** Set when a refresh attempt against valid-looking tokens fails (revoked, invalid_grant).
+   *  Cleared by the next successful save / reconnect flow. While set, callers must
+   *  treat the calendar as unavailable and avoid offering bookings. */
+  disconnectedAt?: string;
+  disconnectedReason?: 'refresh_failed' | 'manual';
 }
 
 export type CalendarProvider = 'internal' | 'google';

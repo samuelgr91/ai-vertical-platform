@@ -72,10 +72,12 @@ export class CalendarService {
   ): Promise<void> {
     const { meta } = await this.getMeta(tenantId);
     const existing = meta.googleCalendar ?? {};
+    // Strip any disconnectedAt/Reason stamp — the operator just reconnected.
+    const { disconnectedAt: _da, disconnectedReason: _dr, ...rest } = existing;
     await this.saveMeta(tenantId, {
       ...meta,
       googleCalendar: {
-        ...existing,
+        ...rest,
         accessToken: tokens.accessToken,
         refreshToken: tokens.refreshToken,
         tokenExpiry: tokens.expiry,
@@ -89,9 +91,15 @@ export class CalendarService {
     const gc = meta.googleCalendar;
     if (!gc?.accessToken || !gc?.refreshToken) throw new NotFoundException('Google Calendar não conectado');
     const refreshed = await this.google.refreshIfNeeded(gc.accessToken, gc.refreshToken, gc.tokenExpiry ?? 0);
-    if (refreshed) {
-      await this.saveMeta(tenantId, { ...meta, googleCalendar: { ...gc, ...refreshed } });
+    if (refreshed.status === 'refreshed') {
+      await this.saveMeta(tenantId, {
+        ...meta,
+        googleCalendar: { ...gc, accessToken: refreshed.accessToken, tokenExpiry: refreshed.expiry },
+      });
       gc.accessToken = refreshed.accessToken;
+    } else if (refreshed.status === 'failed') {
+      await this.stampTenantDisconnected(tenantId, meta, gc, refreshed.error);
+      throw new NotFoundException('Google Calendar desconectado — reconecte a conta.');
     }
     return this.google.listCalendars(gc.accessToken, gc.refreshToken);
   }
@@ -118,9 +126,16 @@ export class CalendarService {
       throw new Error('Google Calendar não configurado para este tenant');
     }
     const refreshed = await this.google.refreshIfNeeded(gc.accessToken, gc.refreshToken, gc.tokenExpiry ?? 0);
-    if (refreshed) {
-      await this.saveMeta(tenantId, { ...meta, googleCalendar: { ...gc, ...refreshed } });
+    if (refreshed.status === 'refreshed') {
+      await this.saveMeta(tenantId, {
+        ...meta,
+        googleCalendar: { ...gc, accessToken: refreshed.accessToken, tokenExpiry: refreshed.expiry },
+      });
       return { accessToken: refreshed.accessToken, refreshToken: gc.refreshToken, calendarId: gc.calendarId };
+    }
+    if (refreshed.status === 'failed') {
+      await this.stampTenantDisconnected(tenantId, meta, gc, refreshed.error);
+      throw new Error('Google Calendar desconectado — reconecte a conta no painel.');
     }
     return { accessToken: gc.accessToken, refreshToken: gc.refreshToken, calendarId: gc.calendarId };
   }
@@ -153,6 +168,8 @@ export class CalendarService {
       }
     }
 
+    // Strip any disconnectedAt/Reason stamp — the operator just reconnected.
+    const { disconnectedAt: _da, disconnectedReason: _dr, ...rest } = existing;
     // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
     await this.prisma.professional.update({
       where: { id: professionalId },
@@ -160,7 +177,7 @@ export class CalendarService {
         metadata: JSON.parse(JSON.stringify({
           ...meta,
           googleCalendar: {
-            ...existing,
+            ...rest,
             accessToken: tokens.accessToken,
             refreshToken: tokens.refreshToken,
             tokenExpiry: tokens.expiry,
@@ -203,12 +220,15 @@ export class CalendarService {
     const prof = await this.prisma.professional.findUnique({ where: { id: professionalId } });
     const meta = (prof?.metadata ?? {}) as ProfessionalMeta;
     const gc = meta.googleCalendar ?? {};
+    const disconnected = !!gc.disconnectedAt;
     return {
-      connected: !!(gc.accessToken && gc.refreshToken),
+      connected: !!(gc.accessToken && gc.refreshToken) && !disconnected,
       calendarId: gc.calendarId ?? null,
       calendarName: gc.calendarName ?? null,
       connectedEmail: gc.connectedEmail ?? null,
       connectedAt: gc.connectedAt ?? null,
+      disconnectedAt: gc.disconnectedAt ?? null,
+      disconnectedReason: gc.disconnectedReason ?? null,
     };
   }
 
@@ -239,19 +259,68 @@ export class CalendarService {
       const gc = meta.googleCalendar;
       if (gc?.accessToken && gc?.refreshToken && gc?.calendarId) {
         const refreshed = await this.google.refreshIfNeeded(gc.accessToken, gc.refreshToken, gc.tokenExpiry ?? 0);
-        if (refreshed) {
-          // Update token inline without re-fetching professional
+        if (refreshed.status === 'refreshed') {
           await this.prisma.professional.update({
             where: { id: professionalId },
             data: { metadata: JSON.parse(JSON.stringify({ ...meta, googleCalendar: { ...gc, accessToken: refreshed.accessToken, tokenExpiry: refreshed.expiry } })) },
           });
           return { accessToken: refreshed.accessToken, refreshToken: gc.refreshToken, calendarId: gc.calendarId };
         }
+        if (refreshed.status === 'failed') {
+          await this.stampProfessionalDisconnected(professionalId, meta, gc, refreshed.error);
+          throw new Error(`Google Calendar do profissional ${professionalId} desconectado — reconecte a conta.`);
+        }
         return { accessToken: gc.accessToken, refreshToken: gc.refreshToken, calendarId: gc.calendarId };
       }
     }
     // Fall back to tenant-level tokens
     return this.getGoogleTokens(tenantId);
+  }
+
+  /** Stamp disconnectedAt on tenant.metadata.googleCalendar after a permanent refresh failure. */
+  private async stampTenantDisconnected(
+    tenantId: string,
+    meta: TenantMeta,
+    gc: GoogleCalendarConfig,
+    reason: string,
+  ): Promise<void> {
+    this.logger.warn(`Stamping tenant ${tenantId} GCal as disconnected: ${reason}`);
+    await this.saveMeta(tenantId, {
+      ...meta,
+      googleCalendar: { ...gc, disconnectedAt: new Date().toISOString(), disconnectedReason: 'refresh_failed' },
+    });
+  }
+
+  /** Stamp disconnectedAt on professional.metadata.googleCalendar after a permanent refresh failure. */
+  private async stampProfessionalDisconnected(
+    professionalId: string,
+    meta: ProfessionalMeta,
+    gc: GoogleCalendarConfig,
+    reason: string,
+  ): Promise<void> {
+    this.logger.warn(`Stamping professional ${professionalId} GCal as disconnected: ${reason}`);
+    await this.prisma.professional.update({
+      where: { id: professionalId },
+      data: {
+        metadata: JSON.parse(JSON.stringify({
+          ...meta,
+          googleCalendar: { ...gc, disconnectedAt: new Date().toISOString(), disconnectedReason: 'refresh_failed' },
+        })),
+      },
+    });
+  }
+
+  /**
+   * True when this professional had a connected Google Calendar that is now
+   * stamped as disconnected (refresh failure on previously-valid tokens).
+   * Used by the bot to refuse offering/confirming slots with a doctor whose
+   * calendar can't be safely consulted.
+   */
+  async isProfessionalCalendarDisconnected(professionalId: string): Promise<boolean> {
+    const prof = await this.prisma.professional.findUnique({ where: { id: professionalId } });
+    const meta = (prof?.metadata ?? {}) as ProfessionalMeta;
+    const gc = meta.googleCalendar;
+    return !!(gc?.accessToken && gc?.disconnectedAt);
   }
 
   /** Set a per-doctor Google Calendar ID (when sharing tenant account) */
@@ -275,6 +344,11 @@ export class CalendarService {
     const prof = await this.prisma.professional.findUnique({ where: { id: professionalId } });
     const meta = (prof?.metadata ?? {}) as ProfessionalMeta;
     const gc = meta.googleCalendar;
+    // A disconnected calendar still has tokens in metadata (so the operator can see
+    // it needs reconnecting in the UI), but it is NOT usable for booking — caller
+    // should NOT mirror writes nor query slots. Return false so shouldMirrorToGoogle
+    // and getAvailableSlotsFor both short-circuit to DB-only paths.
+    if (gc?.disconnectedAt) return false;
     return !!(gc?.accessToken && gc?.refreshToken && gc?.calendarId);
   }
 

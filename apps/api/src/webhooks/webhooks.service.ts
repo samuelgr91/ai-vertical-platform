@@ -11,6 +11,25 @@ interface AgentRouteResult {
   handoffReason?: string | null;
 }
 
+const WHATSAPP_MAX_TEXT = 4096;
+const WHATSAPP_CHUNK_TARGET = 4000;
+
+export function chunkForWhatsApp(text: string): string[] {
+  if (text.length <= WHATSAPP_MAX_TEXT) return [text];
+  const out: string[] = [];
+  let rest = text;
+  while (rest.length > WHATSAPP_MAX_TEXT) {
+    const window = rest.slice(0, WHATSAPP_CHUNK_TARGET);
+    const breakAt =
+      Math.max(window.lastIndexOf('\n\n'), window.lastIndexOf('\n'), window.lastIndexOf('. '), window.lastIndexOf(' '));
+    const cut = breakAt > WHATSAPP_CHUNK_TARGET / 2 ? breakAt : WHATSAPP_CHUNK_TARGET;
+    out.push(rest.slice(0, cut).trimEnd());
+    rest = rest.slice(cut).trimStart();
+  }
+  if (rest.length) out.push(rest);
+  return out;
+}
+
 @Injectable()
 export class WebhooksService {
   private readonly logger = new Logger(WebhooksService.name);
@@ -362,23 +381,34 @@ export class WebhooksService {
     to: string,
     text: string,
   ): Promise<void> {
-    try {
-      await this.httpService.axiosRef.post(
-        `https://graph.facebook.com/v19.0/${phoneNumberId}/messages`,
-        {
-          messaging_product: 'whatsapp',
-          to,
-          type: 'text',
-          text: { body: text },
-        },
-        {
-          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-          timeout: 10_000,
-        },
-      );
-    } catch (err: unknown) {
-      const axiosErr = err as { response?: { data?: unknown; status?: number } };
-      this.logger.warn(`WhatsApp send failed: ${String(err)} | status: ${axiosErr?.response?.status} | body: ${JSON.stringify(axiosErr?.response?.data)}`);
+    // WhatsApp text.body has a hard limit of 4096 characters. Anything over
+    // that gets rejected with HTTP 400 and the user receives nothing. Split
+    // long replies into ordered chunks so even a long RAG passthrough or
+    // doctor list still delivers.
+    const chunks = chunkForWhatsApp(text);
+    for (let i = 0; i < chunks.length; i++) {
+      try {
+        await this.httpService.axiosRef.post(
+          `https://graph.facebook.com/v19.0/${phoneNumberId}/messages`,
+          {
+            messaging_product: 'whatsapp',
+            to,
+            type: 'text',
+            text: { body: chunks[i] },
+          },
+          {
+            headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+            timeout: 10_000,
+          },
+        );
+      } catch (err: unknown) {
+        const axiosErr = err as { response?: { data?: unknown; status?: number } };
+        this.logger.warn(`WhatsApp send failed (chunk ${i + 1}/${chunks.length}, ${chunks[i].length} chars): ${String(err)} | status: ${axiosErr?.response?.status} | body: ${JSON.stringify(axiosErr?.response?.data)}`);
+        return;
+      }
+      if (i < chunks.length - 1) {
+        await new Promise((r) => setTimeout(r, 150));
+      }
     }
   }
 
