@@ -29,3 +29,27 @@ storage
 # Uploaded files (keep directory tracked via .gitkeep)
 apps/api/uploads/**
 !apps/api/uploads/.gitkeep
+
+# Local agent state (Claude Code worktrees, settings)
+.claude/
+
+# Media / recordings (local scratch, never repo content)
+*.mp4
+*.mp3
+*.mov
+*.wav
+*.m4a
+
+# Local scratch / ad-hoc scripts
+**/scratch_*
+*.local.sql
+
+# IDE
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.example.json
+
+# OS
+Thumbs.db
+desktop.ini
