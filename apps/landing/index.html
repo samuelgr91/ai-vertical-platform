@@ -1,0 +1,477 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Nexo — recepcionista no WhatsApp para sua clínica</title>
+<meta name="description" content="Um recepcionista que confirma, agenda e remarca sozinho no WhatsApp — 24h, sem secretária extra. Integra com Google Calendar. Zero double-booking." />
+<meta property="og:title" content="Nexo — recepcionista no WhatsApp para clínicas" />
+<meta property="og:description" content="Sua clínica perde 1 em cada 4 consultas por no-show e WhatsApp esquecido. Nexo resolve." />
+<meta property="og:type" content="website" />
+<meta property="og:url" content="https://nexoatendimento.com" />
+
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Figtree:wght@300;400;500;600;700&family=Cormorant:ital,wght@1,500;1,600;1,700&family=Inter:wght@400;500;700&display=swap" rel="stylesheet" />
+
+<script src="https://cdn.tailwindcss.com"></script>
+<script>
+  tailwind.config = {
+    theme: {
+      extend: {
+        colors: {
+          paper: '#FAFAF7',
+          ink: '#0A0A0A',
+          muted: '#6B7280',
+          line: '#E7E5DF',
+          chat: '#E5DDD5',
+          bubble: '#DCF8C6',
+          received: '#FFFFFF',
+        },
+        fontFamily: {
+          sans: ['Figtree', 'system-ui', 'sans-serif'],
+          ui: ['Inter', 'system-ui', 'sans-serif'],
+          serif: ['Cormorant', 'Georgia', 'serif'],
+        },
+      },
+    },
+  };
+</script>
+
+<style>
+  html { scroll-behavior: smooth; }
+  body { background: #FAFAF7; color: #0A0A0A; font-family: 'Figtree', system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
+  .accent { font-family: 'Cormorant', Georgia, serif; font-style: italic; font-weight: 600; letter-spacing: -0.01em; }
+  .num { font-family: 'Cormorant', Georgia, serif; font-style: italic; font-weight: 600; }
+  .cta-shimmer { position: relative; overflow: hidden; }
+  .cta-shimmer::before {
+    content: ''; position: absolute; inset: 0;
+    background: linear-gradient(110deg, transparent 30%, rgba(255,255,255,0.25) 50%, transparent 70%);
+    transform: translateX(-100%);
+    transition: transform 0.8s ease;
+  }
+  .cta-shimmer:hover::before { transform: translateX(100%); }
+  .grid-cal { background-image:
+    linear-gradient(to right, rgba(10,10,10,0.06) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(10,10,10,0.06) 1px, transparent 1px);
+    background-size: 14.28% 25%;
+  }
+  details > summary { list-style: none; cursor: pointer; }
+  details > summary::-webkit-details-marker { display: none; }
+  details[open] .caret { transform: rotate(45deg); }
+  .caret { transition: transform 0.2s ease; }
+  .bubble-in { animation: in 0.4s ease forwards; opacity: 0; transform: translateY(6px); }
+  @keyframes in { to { opacity: 1; transform: none; } }
+  .b1 { animation-delay: 0.1s; } .b2 { animation-delay: 0.6s; }
+  .b3 { animation-delay: 1.2s; } .b4 { animation-delay: 1.8s; }
+  .b5 { animation-delay: 2.4s; }
+</style>
+</head>
+<body>
+
+<!-- ============== NAV ============== -->
+<header class="sticky top-0 z-40 backdrop-blur-md bg-paper/80 border-b border-line/60">
+  <div class="max-w-6xl mx-auto px-6 h-16 flex items-center justify-between">
+    <a href="#top" class="flex items-center gap-2 text-ink">
+      <span class="text-xl font-semibold tracking-tight">Nexo</span>
+      <span class="accent text-base text-muted">atendimento</span>
+    </a>
+    <nav class="hidden md:flex items-center gap-8 text-sm text-muted">
+      <a href="#calc" class="hover:text-ink transition">Calculadora</a>
+      <a href="#como" class="hover:text-ink transition">Como funciona</a>
+      <a href="#diferenciais" class="hover:text-ink transition">Diferenciais</a>
+      <a href="#faq" class="hover:text-ink transition">FAQ</a>
+    </nav>
+    <a href="https://wa.me/5531986167947?text=Quero%20ver%20o%20Nexo%20funcionando%20na%20minha%20cl%C3%ADnica."
+       class="cta-shimmer bg-ink text-paper text-sm px-4 py-2 rounded-full font-medium hover:bg-ink/90 transition">
+      Falar no WhatsApp
+    </a>
+  </div>
+</header>
+
+<!-- ============== HERO ============== -->
+<section id="top" class="max-w-6xl mx-auto px-6 pt-20 pb-28 md:pt-32 md:pb-36">
+  <div class="grid md:grid-cols-12 gap-12 items-center">
+    <div class="md:col-span-7">
+      <p class="text-xs uppercase tracking-[0.2em] text-muted mb-6">para clínicas e consultórios</p>
+      <h1 class="text-4xl md:text-6xl leading-[1.05] tracking-tight font-medium">
+        Sua clínica perde <span class="accent">1 em cada 4</span> consultas por no-show e WhatsApp esquecido.
+      </h1>
+      <p class="mt-7 text-lg md:text-xl text-muted max-w-xl leading-relaxed">
+        O Nexo é um <span class="accent text-ink">recepcionista</span> que confirma, agenda e remarca sozinho no WhatsApp — 24h, sem secretária extra. Integra direto com o Google Calendar do médico.
+      </p>
+      <div class="mt-10 flex flex-wrap items-center gap-4">
+        <a href="https://wa.me/5531986167947?text=Quero%20ver%20o%20Nexo%20funcionando%20na%20minha%20cl%C3%ADnica."
+           class="cta-shimmer inline-flex items-center gap-2 bg-ink text-paper px-7 py-4 rounded-full font-medium hover:bg-ink/90 transition">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M17.5 14.4c-.3-.1-1.7-.8-1.9-.9-.3-.1-.5-.1-.7.1-.2.3-.8.9-.9 1.1-.2.2-.3.2-.6.1-.3-.1-1.2-.4-2.3-1.4-.8-.7-1.4-1.6-1.6-1.9-.2-.3 0-.4.1-.6.1-.1.3-.3.4-.5.1-.2.2-.3.3-.5.1-.2 0-.4 0-.5 0-.1-.7-1.6-.9-2.2-.2-.6-.5-.5-.7-.5h-.6c-.2 0-.5.1-.8.4-.3.3-1 1-1 2.5s1.1 2.9 1.2 3.1c.1.2 2.1 3.2 5.1 4.5.7.3 1.3.5 1.7.6.7.2 1.4.2 1.9.1.6-.1 1.7-.7 2-1.4.2-.7.2-1.3.2-1.4-.1-.1-.3-.2-.6-.3zM12 2C6.5 2 2 6.5 2 12c0 1.8.5 3.5 1.3 5L2 22l5.2-1.3c1.4.8 3.1 1.2 4.8 1.2 5.5 0 10-4.5 10-10S17.5 2 12 2zm0 18c-1.6 0-3.1-.4-4.4-1.2l-.3-.2-3.1.8.8-3-.2-.3C3.9 14.9 3.5 13.5 3.5 12c0-4.7 3.8-8.5 8.5-8.5s8.5 3.8 8.5 8.5-3.8 8.5-8.5 8.5z"/>
+          </svg>
+          Falar no WhatsApp
+        </a>
+        <a href="#calc" class="text-ink underline underline-offset-4 decoration-line hover:decoration-ink transition text-sm">
+          Calcular quanto você perde por mês →
+        </a>
+      </div>
+      <p class="mt-6 text-xs text-muted">Resposta direta comigo. Sem formulário, sem demo agendada.</p>
+    </div>
+
+    <!-- WhatsApp mockup -->
+    <div class="md:col-span-5">
+      <div class="bg-chat rounded-3xl p-4 shadow-2xl shadow-ink/10 ring-1 ring-ink/5 max-w-sm mx-auto">
+        <div class="flex items-center gap-3 px-2 py-2 mb-3 border-b border-ink/5">
+          <div class="w-9 h-9 rounded-full bg-ink text-paper flex items-center justify-center text-xs font-semibold">N</div>
+          <div>
+            <div class="text-sm font-medium text-ink">Clínica · Nexo</div>
+            <div class="text-[10px] text-muted">online</div>
+          </div>
+        </div>
+        <div class="space-y-2 text-[13px] leading-snug">
+          <div class="bubble-in b1 bg-received rounded-2xl rounded-tl-sm px-3 py-2 max-w-[80%] text-ink">
+            Oi, queria marcar com a Dra. Camila pra essa semana
+          </div>
+          <div class="bubble-in b2 bg-bubble rounded-2xl rounded-tr-sm px-3 py-2 max-w-[85%] ml-auto text-ink">
+            Olá! 👋 Tenho com a Dra. Camila <b>quinta às 14h</b> ou <b>sexta às 09h30</b>. Qual prefere?
+          </div>
+          <div class="bubble-in b3 bg-received rounded-2xl rounded-tl-sm px-3 py-2 max-w-[80%] text-ink">
+            quinta 14h tá ótimo
+          </div>
+          <div class="bubble-in b4 bg-bubble rounded-2xl rounded-tr-sm px-3 py-2 max-w-[85%] ml-auto text-ink">
+            Confirmando: <b>quinta-feira, 14h</b> com Dra. Camila Ramos. Pode confirmar?
+          </div>
+          <div class="bubble-in b5 bg-received rounded-2xl rounded-tl-sm px-3 py-2 max-w-[80%] text-ink">
+            sim
+          </div>
+        </div>
+        <div class="mt-3 px-2 py-2 border-t border-ink/5">
+          <div class="flex items-center gap-2 text-[10px] text-muted">
+            <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
+            Agendado no Google Calendar · sem double-booking
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============== CALCULADORA ============== -->
+<section id="calc" class="border-y border-line bg-white/40">
+  <div class="max-w-6xl mx-auto px-6 py-24">
+    <div class="grid md:grid-cols-12 gap-12 items-center">
+      <div class="md:col-span-5">
+        <p class="num text-2xl text-muted mb-3">01</p>
+        <h2 class="text-3xl md:text-4xl tracking-tight font-medium">
+          Quanto sua clínica perde <span class="accent">por mês</span> com no-show?
+        </h2>
+        <p class="mt-5 text-muted leading-relaxed">
+          Em média, <b>20% a 30%</b> das consultas marcadas viram falta. Em dermatologia chega a <b>32%</b>. Faça a conta:
+        </p>
+      </div>
+
+      <div class="md:col-span-7">
+        <div class="bg-paper border border-line rounded-2xl p-8">
+          <div class="grid sm:grid-cols-3 gap-5">
+            <label class="block">
+              <span class="text-xs uppercase tracking-wider text-muted">Consultas / dia</span>
+              <input id="consultas" type="number" min="0" value="20" class="mt-2 w-full bg-transparent border-b border-line text-2xl font-medium focus:border-ink outline-none py-1" />
+            </label>
+            <label class="block">
+              <span class="text-xs uppercase tracking-wider text-muted">Dias / mês</span>
+              <input id="dias" type="number" min="0" value="22" class="mt-2 w-full bg-transparent border-b border-line text-2xl font-medium focus:border-ink outline-none py-1" />
+            </label>
+            <label class="block">
+              <span class="text-xs uppercase tracking-wider text-muted">Ticket médio (R$)</span>
+              <input id="ticket" type="number" min="0" value="250" class="mt-2 w-full bg-transparent border-b border-line text-2xl font-medium focus:border-ink outline-none py-1" />
+            </label>
+          </div>
+          <div class="mt-8 pt-8 border-t border-line">
+            <p class="text-sm text-muted">Sua clínica perde aproximadamente</p>
+            <p class="mt-1 text-4xl md:text-5xl font-medium tracking-tight">
+              <span id="resultado">R$ 24.200</span>
+              <span class="text-base text-muted font-normal"> / mês</span>
+            </p>
+            <p class="mt-3 text-xs text-muted">22% das consultas marcadas viram falta sem confirmação ativa.</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============== COMO FUNCIONA ============== -->
+<section id="como" class="max-w-6xl mx-auto px-6 py-28">
+  <div class="max-w-2xl mb-16">
+    <p class="text-xs uppercase tracking-[0.2em] text-muted mb-4">como funciona</p>
+    <h2 class="text-3xl md:text-5xl tracking-tight font-medium leading-tight">
+      Três passos. <span class="accent">Sem fricção.</span>
+    </h2>
+  </div>
+
+  <div class="grid md:grid-cols-3 gap-10">
+    <div>
+      <p class="num text-5xl text-ink mb-6">01</p>
+      <h3 class="text-xl font-medium mb-3">Conecta</h3>
+      <p class="text-muted leading-relaxed">
+        Você liga o Google Calendar de cada médico e cadastra os horários de atendimento. Leva 3 minutos.
+      </p>
+    </div>
+    <div>
+      <p class="num text-5xl text-ink mb-6">02</p>
+      <h3 class="text-xl font-medium mb-3">Conversa</h3>
+      <p class="text-muted leading-relaxed">
+        Divulga o número do Nexo. Paciente manda mensagem em português normal — "queria marcar com o cardio dia 15" — e o bot resolve.
+      </p>
+    </div>
+    <div>
+      <p class="num text-5xl text-ink mb-6">03</p>
+      <h3 class="text-xl font-medium mb-3">Confirma</h3>
+      <p class="text-muted leading-relaxed">
+        Slot reservado, evento criado no Google Calendar do médico, lembrete automático. Você só atende quem chegou.
+      </p>
+    </div>
+  </div>
+</section>
+
+<!-- ============== DEMO ============== -->
+<section class="border-y border-line bg-white/40">
+  <div class="max-w-6xl mx-auto px-6 py-24">
+    <div class="grid md:grid-cols-12 gap-12 items-center">
+      <div class="md:col-span-5">
+        <p class="num text-2xl text-muted mb-3">04</p>
+        <h2 class="text-3xl md:text-4xl tracking-tight font-medium leading-tight">
+          Conversa real, <span class="accent">sem roteiro</span>.
+        </h2>
+        <p class="mt-5 text-muted leading-relaxed">
+          O Nexo entende pronome ("ela atende criança?"), reconhece sintomas de urgência e redireciona pro SAMU, e responde dúvida da sua clínica usando seus próprios documentos.
+        </p>
+        <a href="https://wa.me/5531986167947?text=Quero%20ver%20uma%20demo%20do%20Nexo"
+           class="mt-7 inline-block text-ink underline underline-offset-4 decoration-line hover:decoration-ink transition">
+          Quero ver uma demo →
+        </a>
+      </div>
+      <div class="md:col-span-7">
+        <div class="aspect-video rounded-2xl border border-line bg-paper grid-cal flex items-center justify-center">
+          <div class="text-center">
+            <div class="w-16 h-16 rounded-full bg-ink text-paper mx-auto flex items-center justify-center mb-4">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+            </div>
+            <p class="text-sm text-muted">vídeo de 60s · em breve</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============== DIFERENCIAIS ============== -->
+<section id="diferenciais" class="max-w-6xl mx-auto px-6 py-28">
+  <div class="max-w-2xl mb-16">
+    <p class="text-xs uppercase tracking-[0.2em] text-muted mb-4">diferenciais técnicos</p>
+    <h2 class="text-3xl md:text-5xl tracking-tight font-medium leading-tight">
+      Construído pra <span class="accent">não dar bug</span> em horário comercial.
+    </h2>
+  </div>
+
+  <div class="grid md:grid-cols-2 gap-px bg-line border border-line rounded-2xl overflow-hidden">
+    <div class="bg-paper p-8">
+      <h3 class="text-lg font-medium mb-2">Zero double-booking</h3>
+      <p class="text-muted text-sm leading-relaxed">
+        Reserva o slot com TTL antes de confirmar. Dois pacientes pedindo o mesmo horário? Só um agenda — o outro recebe alternativa na hora.
+      </p>
+    </div>
+    <div class="bg-paper p-8">
+      <h3 class="text-lg font-medium mb-2">Detecta urgência</h3>
+      <p class="text-muted text-sm leading-relaxed">
+        Sintomas graves (dor no peito, falta de ar, sangramento) viram orientação imediata pra SAMU. Bot não tenta agendar nessas situações.
+      </p>
+    </div>
+    <div class="bg-paper p-8">
+      <h3 class="text-lg font-medium mb-2">RAG da sua clínica</h3>
+      <p class="text-muted text-sm leading-relaxed">
+        Sobe PDFs e FAQs uma vez. Bot responde "qual o preparo do exame?", "tem estacionamento?", "atendem convênio X?" com base nos seus documentos.
+      </p>
+    </div>
+    <div class="bg-paper p-8">
+      <h3 class="text-lg font-medium mb-2">Google Calendar nativo</h3>
+      <p class="text-muted text-sm leading-relaxed">
+        O médico continua usando o Google Calendar que já usa. Bloqueio manual no calendário = bot não oferece aquele horário. Sem sistema novo pra aprender.
+      </p>
+    </div>
+    <div class="bg-paper p-8">
+      <h3 class="text-lg font-medium mb-2">Multi-médico, multi-unidade</h3>
+      <p class="text-muted text-sm leading-relaxed">
+        Cada profissional com calendário próprio, regras de horário próprias. Paciente só precisa dizer o nome ou a especialidade.
+      </p>
+    </div>
+    <div class="bg-paper p-8">
+      <h3 class="text-lg font-medium mb-2">LGPD-ready</h3>
+      <p class="text-muted text-sm leading-relaxed">
+        Conversas auditáveis, dados isolados por clínica, controle de retenção. Nada de WhatsApp pessoal de secretária com prontuário no rolo.
+      </p>
+    </div>
+  </div>
+</section>
+
+<!-- ============== FAQ ============== -->
+<section id="faq" class="border-y border-line bg-white/40">
+  <div class="max-w-3xl mx-auto px-6 py-24">
+    <div class="mb-12">
+      <p class="text-xs uppercase tracking-[0.2em] text-muted mb-4">perguntas honestas</p>
+      <h2 class="text-3xl md:text-5xl tracking-tight font-medium leading-tight">
+        Você está pensando <span class="accent">isso aqui</span>.
+      </h2>
+    </div>
+
+    <div class="divide-y divide-line border-y border-line">
+      <details class="py-6 group">
+        <summary class="flex items-center justify-between gap-6">
+          <span class="text-lg font-medium">E se o bot errar com um paciente?</span>
+          <span class="caret text-2xl text-muted shrink-0">+</span>
+        </summary>
+        <p class="mt-4 text-muted leading-relaxed">
+          O Nexo passa pra atendimento humano (você ou sua equipe) quando: detecta urgência médica, recebe pedido explícito de "falar com humano", ou não tem certeza da resposta. Nada de inventar agenda ou diagnóstico.
+        </p>
+      </details>
+
+      <details class="py-6 group">
+        <summary class="flex items-center justify-between gap-6">
+          <span class="text-lg font-medium">Substitui minha secretária?</span>
+          <span class="caret text-2xl text-muted shrink-0">+</span>
+        </summary>
+        <p class="mt-4 text-muted leading-relaxed">
+          Não. Substitui o gargalo: agendamento repetitivo, confirmação, remarcação fora de horário. Sua secretária volta a fazer o que importa — acolher quem chega na clínica e resolver casos complexos.
+        </p>
+      </details>
+
+      <details class="py-6 group">
+        <summary class="flex items-center justify-between gap-6">
+          <span class="text-lg font-medium">Preciso instalar alguma coisa?</span>
+          <span class="caret text-2xl text-muted shrink-0">+</span>
+        </summary>
+        <p class="mt-4 text-muted leading-relaxed">
+          Não. Você conecta sua conta Google Calendar, configura um número WhatsApp Business (te ajudo) e divulga. Funciona no celular do paciente sem ele instalar nada — é o WhatsApp normal.
+        </p>
+      </details>
+
+      <details class="py-6 group">
+        <summary class="flex items-center justify-between gap-6">
+          <span class="text-lg font-medium">Quanto custa?</span>
+          <span class="caret text-2xl text-muted shrink-0">+</span>
+        </summary>
+        <p class="mt-4 text-muted leading-relaxed">
+          Estamos em piloto privado com algumas clínicas. Preço justo, sem fidelidade, sem setup absurdo. Falamos no WhatsApp e calculamos pro tamanho da sua operação.
+        </p>
+      </details>
+
+      <details class="py-6 group">
+        <summary class="flex items-center justify-between gap-6">
+          <span class="text-lg font-medium">E LGPD?</span>
+          <span class="caret text-2xl text-muted shrink-0">+</span>
+        </summary>
+        <p class="mt-4 text-muted leading-relaxed">
+          Dados de cada clínica isolados (multi-tenant), conversas auditáveis, política de retenção configurável, contrato de operador. Sem expor prontuário em WhatsApp pessoal de funcionário.
+        </p>
+      </details>
+    </div>
+  </div>
+</section>
+
+<!-- ============== CTA FINAL ============== -->
+<section class="max-w-6xl mx-auto px-6 py-32 text-center">
+  <h2 class="text-4xl md:text-6xl tracking-tight font-medium leading-[1.05] max-w-3xl mx-auto">
+    Pare de perder paciente <span class="accent">no domingo de noite</span>.
+  </h2>
+  <p class="mt-6 text-lg text-muted max-w-xl mx-auto">
+    Manda mensagem direto pra mim. Em 10 minutos a gente decide se faz sentido pra sua clínica.
+  </p>
+
+  <div class="mt-10 flex flex-col sm:flex-row items-center justify-center gap-4">
+    <a href="https://wa.me/5531986167947?text=Quero%20ver%20o%20Nexo%20funcionando%20na%20minha%20cl%C3%ADnica."
+       class="cta-shimmer inline-flex items-center gap-2 bg-ink text-paper px-8 py-4 rounded-full text-lg font-medium hover:bg-ink/90 transition">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+        <path d="M17.5 14.4c-.3-.1-1.7-.8-1.9-.9-.3-.1-.5-.1-.7.1-.2.3-.8.9-.9 1.1-.2.2-.3.2-.6.1-.3-.1-1.2-.4-2.3-1.4-.8-.7-1.4-1.6-1.6-1.9-.2-.3 0-.4.1-.6.1-.1.3-.3.4-.5.1-.2.2-.3.3-.5.1-.2 0-.4 0-.5 0-.1-.7-1.6-.9-2.2-.2-.6-.5-.5-.7-.5h-.6c-.2 0-.5.1-.8.4-.3.3-1 1-1 2.5s1.1 2.9 1.2 3.1c.1.2 2.1 3.2 5.1 4.5.7.3 1.3.5 1.7.6.7.2 1.4.2 1.9.1.6-.1 1.7-.7 2-1.4.2-.7.2-1.3.2-1.4-.1-.1-.3-.2-.6-.3zM12 2C6.5 2 2 6.5 2 12c0 1.8.5 3.5 1.3 5L2 22l5.2-1.3c1.4.8 3.1 1.2 4.8 1.2 5.5 0 10-4.5 10-10S17.5 2 12 2zm0 18c-1.6 0-3.1-.4-4.4-1.2l-.3-.2-3.1.8.8-3-.2-.3C3.9 14.9 3.5 13.5 3.5 12c0-4.7 3.8-8.5 8.5-8.5s8.5 3.8 8.5 8.5-3.8 8.5-8.5 8.5z"/>
+      </svg>
+      Falar agora no WhatsApp
+    </a>
+    <a href="#waitlist" class="text-ink underline underline-offset-4 decoration-line hover:decoration-ink transition">
+      ou entrar na lista de espera →
+    </a>
+  </div>
+
+  <!-- Waitlist -->
+  <div id="waitlist" class="mt-24 max-w-xl mx-auto text-left">
+    <h3 class="text-2xl font-medium tracking-tight">Lista de espera</h3>
+    <p class="mt-2 text-sm text-muted">3 perguntas. Aviso por email quando abrir uma vaga no piloto.</p>
+
+    <!-- TODO: trocar action por seu endpoint Formspree (formspree.io → criar form → copiar URL f/xxxxxxx) -->
+    <form action="https://formspree.io/f/REPLACE_ME" method="POST" class="mt-8 space-y-5">
+      <label class="block">
+        <span class="text-xs uppercase tracking-wider text-muted">Seu nome</span>
+        <input name="nome" required class="mt-2 w-full bg-transparent border-b border-line text-lg focus:border-ink outline-none py-2" />
+      </label>
+      <label class="block">
+        <span class="text-xs uppercase tracking-wider text-muted">Email</span>
+        <input name="email" type="email" required class="mt-2 w-full bg-transparent border-b border-line text-lg focus:border-ink outline-none py-2" />
+      </label>
+      <label class="block">
+        <span class="text-xs uppercase tracking-wider text-muted">Quantos médicos atendem na sua clínica?</span>
+        <select name="medicos" required class="mt-2 w-full bg-transparent border-b border-line text-lg focus:border-ink outline-none py-2">
+          <option value="">selecione</option>
+          <option>1 (só eu)</option>
+          <option>2–5</option>
+          <option>6–15</option>
+          <option>16+</option>
+        </select>
+      </label>
+      <label class="block">
+        <span class="text-xs uppercase tracking-wider text-muted">Volume de agendamentos por mês</span>
+        <select name="volume" required class="mt-2 w-full bg-transparent border-b border-line text-lg focus:border-ink outline-none py-2">
+          <option value="">selecione</option>
+          <option>até 200</option>
+          <option>200–800</option>
+          <option>800–2.000</option>
+          <option>2.000+</option>
+        </select>
+      </label>
+      <label class="block">
+        <span class="text-xs uppercase tracking-wider text-muted">Como agenda hoje?</span>
+        <input name="sistema" placeholder="ex: planilha, Doctoralia, iClinic, WhatsApp da secretária…" class="mt-2 w-full bg-transparent border-b border-line text-lg focus:border-ink outline-none py-2" />
+      </label>
+      <button type="submit" class="cta-shimmer w-full bg-ink text-paper py-4 rounded-full text-base font-medium hover:bg-ink/90 transition">
+        Entrar na lista
+      </button>
+      <p class="text-xs text-muted">Sem spam. Sem repasse de dados. Você sai quando quiser.</p>
+    </form>
+  </div>
+</section>
+
+<!-- ============== FOOTER ============== -->
+<footer class="border-t border-line">
+  <div class="max-w-6xl mx-auto px-6 py-10 flex flex-col md:flex-row items-center justify-between gap-4 text-sm text-muted">
+    <div class="flex items-center gap-2">
+      <span class="font-semibold text-ink">Nexo</span>
+      <span class="accent">atendimento</span>
+      <span>· © 2026</span>
+    </div>
+    <div class="flex items-center gap-6">
+      <a href="#" class="hover:text-ink transition">Privacidade</a>
+      <a href="#" class="hover:text-ink transition">Termos</a>
+      <a href="https://wa.me/5531986167947" class="hover:text-ink transition">Contato</a>
+    </div>
+  </div>
+</footer>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  const fmt = (n) => n.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL', maximumFractionDigits: 0 });
+  function recalc() {
+    const c = +$('consultas').value || 0;
+    const d = +$('dias').value || 0;
+    const t = +$('ticket').value || 0;
+    $('resultado').textContent = fmt(c * d * t * 0.22);
+  }
+  ['consultas','dias','ticket'].forEach(id => $(id).addEventListener('input', recalc));
+  recalc();
+</script>
+
+</body>
+</html>
