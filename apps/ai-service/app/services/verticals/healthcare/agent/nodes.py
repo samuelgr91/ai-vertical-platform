@@ -70,6 +70,7 @@ async def classify_node(state: AgentState) -> dict:
         "resolved_query": intent.resolved_query or state["message"],
         "dialogue_act": intent.dialogue_act,
         "selected_option": intent.selected_option,
+        "third_party_query": intent.third_party,
         "trace": _trace(state, "classify"),
         "tool_calls": _log_tool(
             state,
@@ -1122,6 +1123,15 @@ async def continue_flow_node(state: AgentState) -> dict:
     selected = state.get("selected_option")
     dact = state.get("dialogue_act")
 
+    # Robustness: mixed messages like "opção 1 para terça às 11h" sometimes
+    # come back as dialogue_act=continue_flow with selected_option=null. At a
+    # selection step, an explicit "opção N" (or a bare number) in the
+    # patient's own text IS the pick — extract it deterministically instead
+    # of re-asking. This is code reading the user's text, not the LLM
+    # inventing a number.
+    if selected is None and dact in ("select_option", "continue_flow"):
+        selected = _extract_option_number(state.get("message", ""))
+
     home_intent = {
         "SCHEDULE": "schedule",
         "CANCEL": "cancel",
@@ -1135,7 +1145,7 @@ async def continue_flow_node(state: AgentState) -> dict:
         offered = fctx.get("offeredDoctors", [])
         picked: dict | None = None
 
-        if dact == "select_option" and selected is not None:
+        if selected is not None:
             picked = next((o for o in offered if o.get("option") == selected), None)
             if picked is None:
                 return {
@@ -1185,7 +1195,7 @@ async def continue_flow_node(state: AgentState) -> dict:
         offered = fctx.get("offeredSlots", [])
         slot: dict | None = None
 
-        if dact == "select_option" and selected is not None:
+        if selected is not None:
             slot = next((o for o in offered if o.get("option") == selected), None)
             if slot is None:
                 return {
@@ -1248,8 +1258,8 @@ async def continue_flow_node(state: AgentState) -> dict:
                 state, "available_slots", {"date": slot_date_iso, "revalidated": True}
             )
 
-    # ── CANCEL / RESCHEDULE — appointment selection (unchanged behavior) ────
-    if dact == "select_option" and selected is not None and step == "AWAITING_APPOINTMENT_SELECTION":
+    # ── CANCEL / RESCHEDULE — appointment selection ─────────────────────────
+    if selected is not None and step == "AWAITING_APPOINTMENT_SELECTION":
         match = next(
             (o for o in fctx.get("offeredAppointments", []) if o.get("option") == selected),
             None,
@@ -1271,6 +1281,15 @@ async def continue_flow_node(state: AgentState) -> dict:
 
     updates["trace"] = _trace(state, f"continue_flow:{flow}:{step}:opt={selected}")
     return updates
+
+
+async def third_party_refusal_node(state: AgentState) -> dict:
+    """Patient asked about ANOTHER person's appointments — deterministic
+    privacy refusal, never confirms or denies the other person's schedule."""
+    return {
+        "reply": R.third_party_refusal(),
+        "trace": _trace(state, "third_party_refusal"),
+    }
 
 
 async def flow_expired_notice_node(state: AgentState) -> dict:
@@ -1335,6 +1354,21 @@ def _reservation_id_in_state(state: AgentState) -> str | None:
         return fctx["reservationId"]
     pending = state.get("pending_action") or {}
     return (pending.get("payload") or {}).get("reservation_id")
+
+
+_OPTION_WORD_RE = re.compile(r"op[cç][aã]o\s*(\d{1,2})", re.IGNORECASE)
+_BARE_NUMBER_RE = re.compile(r"^\s*(\d{1,2})\s*$")
+
+
+def _extract_option_number(message: str) -> int | None:
+    """Deterministic option pick from the patient's own words.
+
+    Matches ONLY an explicit "opção N" anywhere, or a message that is nothing
+    but a number. Times like "11h" or dates never match — those must go
+    through the classifier's date/time extraction, not the option path.
+    """
+    m = _OPTION_WORD_RE.search(message) or _BARE_NUMBER_RE.match(message)
+    return int(m.group(1)) if m else None
 
 
 _PRONOUN_MASC_RE = re.compile(r"\b(com\s+)?(ele|dele|nele)\b", re.IGNORECASE)

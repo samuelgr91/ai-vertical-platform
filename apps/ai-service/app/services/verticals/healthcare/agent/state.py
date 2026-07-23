@@ -105,6 +105,7 @@ class AgentState(TypedDict, total=False):
     # before. See intent.IntentResult for the field's semantics.
     dialogue_act: Literal["continue_flow", "select_option", "abandon_flow", "new_intent"]
     selected_option: int | None        # 1-based, only meaningful with dialogue_act=select_option
+    third_party_query: bool            # asking about ANOTHER person's data → privacy refusal
 
     # ── Resolved doctor (set by resolve_doctor node)
     resolved_doctor: dict | None       # {id, name, specialty, crm}
@@ -182,6 +183,7 @@ def initial_state(
         resolved_query=None,
         dialogue_act="new_intent",
         selected_option=None,
+        third_party_query=False,
         resolved_doctor=None,
         doctor_resolution="not_required",
         doctor_candidates=[],

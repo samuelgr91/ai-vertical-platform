@@ -164,7 +164,10 @@ def available_slots(
         return f"Não há horários disponíveis{who} em {fmt_date_brt(date_iso)}. Quer tentar outra data?"
     who = f" com {doctor_name}" if doctor_name else ""
     head = f"Horários disponíveis{who} em {fmt_date_brt(date_iso)}:"
-    lines = [f"• {fmt_time_brt_from_iso(s)}" for s in slots_iso[:8]]
+    # Show the WHOLE day (up to a sane ceiling). An 8-item cap used to hide
+    # every afternoon slot behind a full morning — patients (and tests) read
+    # that as "13:00 is taken" when it was actually free.
+    lines = [f"• {fmt_time_brt_from_iso(s)}" for s in slots_iso[:20]]
     return head + "\n" + "\n".join(lines) + "\n\nQual prefere? 😊"
 
 
@@ -301,6 +304,17 @@ def pronoun_ambiguous(offered: list[dict]) -> str:
 def flow_switched_notice() -> str:
     """Old flow's resources were released because the patient switched intents."""
     return "Certo, deixei o processo anterior de lado. 👍"
+
+
+def third_party_refusal() -> str:
+    """Patient asked about ANOTHER person's appointments/data. Deterministic
+    privacy refusal — never confirm or deny the other person's schedule."""
+    return (
+        "Por privacidade, não posso informar dados de consultas de outra pessoa "
+        "por este canal — apenas o(a) próprio(a) titular pode consultar as "
+        "consultas dele(a), falando diretamente conosco. Posso ajudar com as "
+        "SUAS consultas ou com um agendamento? 😊"
+    )
 
 
 def confirm_reschedule(*, old_starts_iso: str, new_date_iso: str, new_time_brt: str) -> str:

@@ -162,6 +162,16 @@ class IntentResult(BaseModel):
         ),
     )
 
+    third_party: bool = Field(
+        default=False,
+        description=(
+            "True ONLY when the patient asks about ANOTHER person's data or "
+            "appointments ('minha esposa tem consulta amanhã?', 'que horas é a "
+            "consulta do meu pai?'). Scheduling FOR someone else accompanied by "
+            "the patient is NOT third_party. When in doubt, false."
+        ),
+    )
+
 
 _SYSTEM_TEMPLATE = """\
 Você é o classificador de intenção da recepcionista virtual de uma clínica médica
@@ -282,6 +292,12 @@ Distinção crítica list_doctors vs availability_query:
    negar a pergunta de confirmação anterior.
 9. Se NÃO houve pergunta de confirmação anterior e o paciente disse apenas "sim"
    ou "não" isolado, use intent=unknown.
+
+Privacidade de terceiros (third_party):
+- Se o paciente pergunta sobre CONSULTAS/DADOS DE OUTRA PESSOA ("minha esposa
+  tem consulta amanhã?", "que horas é a consulta do meu filho?"), marque
+  third_party=true. O intent continua sendo o que ele pede (por ex.
+  list_my_appointments), mas o sistema recusará por privacidade.
 
 dialogue_act (regras curtas, veja doc do schema para exemplos):
 - "select_option" + selected_option=N: paciente escolheu uma opção numerada

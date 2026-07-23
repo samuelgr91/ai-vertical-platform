@@ -94,6 +94,16 @@ def _route_by_intent(state: AgentState) -> str:
     # the LLM is allowed to be unsure there; pending_action is what matters).
     if intent in ("confirm", "decline"):
         return "confirm_decline"
+    # Privacy guard: questions about ANOTHER person's appointments get a
+    # deterministic refusal — never a listing keyed to the current contact
+    # (which would silently answer the wrong question) and never a guess.
+    if state.get("third_party_query") and intent in (
+        "list_my_appointments",
+        "availability_query",
+        "clinic_info",
+        "unknown",
+    ):
+        return "third_party_refusal"
     # Anything else with low confidence: fall back to clarification instead of
     # taking a confident action on shaky ground. Greeting/out_of_scope are
     # cheap and safe so we don't downgrade them.
@@ -174,6 +184,7 @@ def build_graph():
     g.add_node("continue_flow", nodes.continue_flow_node)
     g.add_node("flow_expired_notice", nodes.flow_expired_notice_node)
     g.add_node("pending_expired_notice", nodes.pending_expired_notice_node)
+    g.add_node("third_party_refusal", nodes.third_party_refusal_node)
 
     g.set_entry_point("classify")
     g.add_edge("classify", "safety")
@@ -237,9 +248,11 @@ def build_graph():
             "fetch_my_appts_for_reschedule": "fetch_my_appts_for_reschedule",
             "fetch_my_appts_for_cancel": "fetch_my_appts_for_cancel",
             "confirm_decline": "confirm_decline",
+            "third_party_refusal": "third_party_refusal",
             "END": END,
         },
     )
+    g.add_edge("third_party_refusal", END)
 
     # Terminals
     g.add_edge("greeting", END)

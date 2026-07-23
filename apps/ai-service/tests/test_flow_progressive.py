@@ -1023,6 +1023,68 @@ def test_classifier_receives_structured_flow_context():
     run(scenario())
 
 
+# ── E2E-flake hardening (the 3 previously failing live scenarios) ────────────
+
+
+def test_e2e14_decline_then_availability_shows_full_day():
+    """Renderer must not hide afternoon slots behind an 8-item cap."""
+    from app.services.verticals.healthcare.agent import renderer as R
+
+    full_day = [f"{DATE}T{h:02d}:00:00.000Z" for h in range(11, 21)]  # 10 slots
+    reply = R.available_slots(
+        asked_doctor_name=None, doctor_name="Dr. João Prado",
+        date_iso=DATE, slots_iso=full_day,
+    )
+    # The 9th/10th slots (previously truncated) must be visible.
+    assert "16:00" in reply and "17:00" in reply
+
+
+def test_e2e_cat14_third_party_query_gets_privacy_refusal():
+    async def scenario():
+        world = World()
+        _seed_two_appointments(world)  # patient's OWN events must not leak either
+        h = Harness(world)
+        r = await h.turn(
+            "minha esposa tem consulta amanha? que horas?",
+            IR(intent="list_my_appointments", third_party=True),
+        )
+        assert "não posso" in r.reply.lower()
+        assert "titular" in r.reply.lower() or "diretamente" in r.reply.lower()
+        # Never confirms/denies with actual schedule data.
+        assert "14:00" not in r.reply and "13:00" not in r.reply
+    run(scenario())
+
+
+def test_e2e_p2_04_mixed_message_option_without_selected_option():
+    """'opção 1 para terça às 11h' misclassified as continue_flow with
+    selected_option=None must STILL resolve the pick deterministically."""
+    async def scenario():
+        world = World()
+        ida, idb = _seed_two_appointments(world)
+        h = Harness(world)
+        await h.turn("quero remarcar", IR(intent="reschedule"))
+        r2 = await h.turn(
+            "opção 1 para quinta as 15h",
+            IR(intent="reschedule", dialogue_act="continue_flow",
+               selected_option=None, date_iso=DATE, time_brt="15:00"),
+        )
+        assert "posso confirmar" in r2.reply.lower()
+        r3 = await _confirm(h)
+        assert "reagendada" in r3.reply.lower()
+        assert world.events[ida]["startsAt"] == f"{DATE}T18:00:00.000Z"
+    run(scenario())
+
+
+def test_extract_option_number():
+    assert nodes._extract_option_number("opção 2") == 2
+    assert nodes._extract_option_number("Opcao 12 por favor") == 12
+    assert nodes._extract_option_number("opção 1 para terca as 11h") == 1
+    assert nodes._extract_option_number(" 3 ") == 3
+    assert nodes._extract_option_number("11h") is None       # time, not option
+    assert nodes._extract_option_number("quinta as 15h") is None
+    assert nodes._extract_option_number("sim") is None
+
+
 # ── helper unit tests ────────────────────────────────────────────────────────
 
 
