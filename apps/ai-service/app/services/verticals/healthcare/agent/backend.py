@@ -13,6 +13,12 @@ import httpx
 from app.config import get_settings
 
 
+# Sentinel for "field not provided" in partial upserts — distinct from `None`
+# which means "explicitly clear this field". Using a private object identity
+# check (`is _UNSET`) is safer than a string/None marker.
+_UNSET: Any = object()
+
+
 @dataclass
 class ApiResponse:
     status: int
@@ -131,3 +137,93 @@ class BackendClient:
 
     async def delete_event(self, event_id: str) -> ApiResponse:
         return await self.delete(f"/events/{event_id}")
+
+    # ── Cross-turn pending action (persisted in Core API, keyed by conv) ────
+    #
+    # These are the only surface for the agent's cross-turn state. Callers
+    # must translate ApiResponse.ok into their control flow — a network error
+    # is NOT the same as "no pending action", and this client refuses to
+    # collapse the two.
+
+    async def get_pending_action(self, conversation_id: str) -> ApiResponse:
+        """Read the current pending action for a conversation.
+
+        Response.data on 200: `{conversationId, pendingAction, expiresAt, ...}`
+        where `pendingAction` is either a `{kind,payload,summary}` dict or `None`
+        (row absent OR expired-and-just-cleared by the server).
+        """
+        return await self.get(f"/conversations/{conversation_id}/pending-action")
+
+    async def upsert_pending_action(
+        self,
+        conversation_id: str,
+        *,
+        pending_action: dict,
+        expires_at_iso: str | None,
+    ) -> ApiResponse:
+        body: dict = {"pendingAction": pending_action}
+        if expires_at_iso is not None:
+            body["expiresAt"] = expires_at_iso
+        return await self._put(f"/conversations/{conversation_id}/pending-action", body)
+
+    async def clear_pending_action(self, conversation_id: str) -> ApiResponse:
+        return await self.delete(f"/conversations/{conversation_id}/pending-action")
+
+    # ── Full agent-state envelope (Point 2) ─────────────────────────────────
+    #
+    # The envelope carries both the Point 1 pending-action layer AND the
+    # incomplete-flow layer (flow/step/context/flowExpiresAt). Callers should
+    # use these for cross-turn continuation; the /pending-action methods above
+    # remain for narrow single-layer updates (apply_pending clearing pending
+    # without touching the flow, e.g.).
+
+    async def get_agent_state(self, conversation_id: str) -> ApiResponse:
+        """Read the full envelope.
+
+        Response.data on 200: `{conversationId, pendingAction, expiresAt,
+        flow, step, context, flowExpiresAt, version, updatedAt,
+        expired:{flow,pending}}`. `expired.*` is true when the server just
+        cleared that layer on this read — the agent should tell the user
+        their previous process expired instead of interpreting the current
+        message under stale context.
+        """
+        return await self.get(f"/conversations/{conversation_id}/agent-state")
+
+    async def put_agent_state(
+        self,
+        conversation_id: str,
+        *,
+        pending_action: dict | None = _UNSET,
+        expires_at_iso: str | None = _UNSET,
+        flow: str | None = _UNSET,
+        step: str | None = _UNSET,
+        context: dict | None = _UNSET,
+        flow_expires_at_iso: str | None = _UNSET,
+    ) -> ApiResponse:
+        """Partial upsert. Fields left as _UNSET are omitted from the body,
+        so the server preserves the existing value. Pass `None` to explicitly
+        clear a field. This matches the semantics of the NestJS DTO.
+        """
+        body: dict = {}
+        if pending_action is not _UNSET:
+            body["pendingAction"] = pending_action
+        if expires_at_iso is not _UNSET:
+            body["expiresAt"] = expires_at_iso
+        if flow is not _UNSET:
+            body["flow"] = flow
+        if step is not _UNSET:
+            body["step"] = step
+        if context is not _UNSET:
+            body["context"] = context
+        if flow_expires_at_iso is not _UNSET:
+            body["flowExpiresAt"] = flow_expires_at_iso
+        return await self._put(f"/conversations/{conversation_id}/agent-state", body)
+
+    async def clear_agent_state(self, conversation_id: str) -> ApiResponse:
+        """Full wipe (both layers). Idempotent server-side."""
+        return await self.delete(f"/conversations/{conversation_id}/agent-state")
+
+    async def _put(self, path: str, json: dict) -> ApiResponse:
+        async with httpx.AsyncClient() as c:
+            r = await c.put(f"{self._base}{path}", json=json, headers=self._headers, timeout=self._timeout)
+        return self._wrap(r)

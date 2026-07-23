@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import sys
 import uuid
+from datetime import datetime, timedelta, timezone
 
 import httpx
 
@@ -31,6 +32,29 @@ HEADERS = {
     "x-tenant-id": TENANT_ID,
     "Content-Type": "application/json",
 }
+
+
+def _next_weekday_iso(weekday_target: int, min_days_ahead: int = 1) -> str:
+    """Return an ISO date (YYYY-MM-DD, BRT wall clock) for the next occurrence
+    of a given weekday (Mon=0..Sun=6), at least `min_days_ahead` days away.
+
+    Rationale: reservation tests must never depend on today's absolute date.
+    Carlos's calendar has slots on weekdays; picking the *next* weekday of a
+    given kind guarantees the date is in the future and lands on a working day
+    regardless of when the test is run.
+    """
+    now_brt = datetime.now(timezone(timedelta(hours=-3)))
+    delta = (weekday_target - now_brt.weekday()) % 7
+    if delta < min_days_ahead:
+        delta += 7
+    target = now_brt + timedelta(days=delta)
+    return target.strftime("%Y-%m-%d")
+
+
+# Two distinct weekdays in the future — test 1 uses DATE_A, tests 2/3/4 share
+# DATE_B (pick three different indices from that day's free slots).
+DATE_A = _next_weekday_iso(0)  # next Monday, at least 1 day out
+DATE_B = _next_weekday_iso(1)  # next Tuesday, at least 1 day out
 
 
 async def cleanup_slot(client: httpx.AsyncClient, starts_iso_utc: str) -> None:
@@ -74,9 +98,9 @@ async def reserve(client: httpx.AsyncClient, starts_iso_utc: str) -> httpx.Respo
 
 
 async def test_concurrent_reserve_picks_one_winner(client: httpx.AsyncClient) -> tuple[bool, str]:
-    slot = await pick_free_slot(client, "2026-06-22", 0)
+    slot = await pick_free_slot(client, DATE_A, 0)
     if not slot:
-        return False, "no free slot available for 2026-06-22"
+        return False, f"no free slot available for {DATE_A}"
     await cleanup_slot(client, slot)
     r1, r2 = await asyncio.gather(reserve(client, slot), reserve(client, slot))
     statuses = sorted([r1.status_code, r2.status_code])
@@ -92,9 +116,9 @@ async def test_concurrent_reserve_picks_one_winner(client: httpx.AsyncClient) ->
 
 
 async def test_confirm_transitions_reserved_to_scheduled(client: httpx.AsyncClient) -> tuple[bool, str]:
-    slot = await pick_free_slot(client, "2026-06-23", 0)
+    slot = await pick_free_slot(client, DATE_B, 0)
     if not slot:
-        return False, "no free slot for 2026-06-23"
+        return False, f"no free slot for {DATE_B}"
     await cleanup_slot(client, slot)
 
     r = await reserve(client, slot)
@@ -120,9 +144,9 @@ async def test_confirm_transitions_reserved_to_scheduled(client: httpx.AsyncClie
 
 
 async def test_release_returns_slot_to_pool(client: httpx.AsyncClient) -> tuple[bool, str]:
-    slot = await pick_free_slot(client, "2026-06-23", 1)
+    slot = await pick_free_slot(client, DATE_B, 1)
     if not slot:
-        return False, "no free slot for 2026-06-23 (index 1)"
+        return False, f"no free slot for {DATE_B} (index 1)"
     await cleanup_slot(client, slot)
 
     r = await reserve(client, slot)
@@ -133,7 +157,7 @@ async def test_release_returns_slot_to_pool(client: httpx.AsyncClient) -> tuple[
     a1 = await client.get(
         f"{API}/events/available-slots",
         headers=HEADERS,
-        params={"date": "2026-06-23", "professionalId": PROF_CARLOS},
+        params={"date": DATE_B, "professionalId": PROF_CARLOS},
     )
     if slot in (a1.json() or []):
         await client.delete(f"{API}/events/{rid}", headers=HEADERS)
@@ -146,7 +170,7 @@ async def test_release_returns_slot_to_pool(client: httpx.AsyncClient) -> tuple[
     a2 = await client.get(
         f"{API}/events/available-slots",
         headers=HEADERS,
-        params={"date": "2026-06-23", "professionalId": PROF_CARLOS},
+        params={"date": DATE_B, "professionalId": PROF_CARLOS},
     )
     if slot not in (a2.json() or []):
         return False, f"slot {slot} did not return to pool after release"
@@ -157,9 +181,9 @@ async def test_release_returns_slot_to_pool(client: httpx.AsyncClient) -> tuple[
 
 
 async def test_confirm_after_release_is_error(client: httpx.AsyncClient) -> tuple[bool, str]:
-    slot = await pick_free_slot(client, "2026-06-23", 2)
+    slot = await pick_free_slot(client, DATE_B, 2)
     if not slot:
-        return False, "no free slot for 2026-06-23 (index 2)"
+        return False, f"no free slot for {DATE_B} (index 2)"
     await cleanup_slot(client, slot)
 
     r = await reserve(client, slot)

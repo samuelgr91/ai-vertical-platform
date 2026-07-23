@@ -34,6 +34,42 @@ Risk = Literal["none", "urgent", "medical_advice"]
 
 DoctorResolution = Literal["exact", "ambiguous", "none", "by_specialty", "not_required"]
 
+# ── Point 2 — incomplete-flow layer ──────────────────────────────────────────
+# Names mirror the NestJS enums (AGENT_FLOWS / AGENT_STEPS in
+# conversation-agent-state.service.ts). Kept as Literals so mypy catches
+# typos before we PUT them to the API.
+Flow = Literal["SCHEDULE", "CANCEL", "RESCHEDULE"]
+Step = Literal[
+    "AWAITING_DOCTOR",
+    "AWAITING_DATE",
+    "AWAITING_TIME",
+    "AWAITING_SLOT_SELECTION",
+    "AWAITING_APPOINTMENT_SELECTION",
+    "AWAITING_CONFIRMATION",
+]
+
+
+class FlowContext(TypedDict, total=False):
+    """Structured slot values we carry between turns.
+
+    The LLM extracts entities, code puts them here. Nothing else may live in
+    context — no free-form chat memory, no clinical notes. If a new field is
+    needed, add it here AND to the NestJS AgentFlowContext / DTO.
+    """
+    doctorId: str
+    doctorName: str
+    specialtyId: str
+    requestedDate: str          # YYYY-MM-DD
+    requestedTime: str          # HH:MM (BRT wall clock)
+    requestedPeriod: Literal["manhã", "tarde", "noite", "qualquer"]
+    appointmentId: str
+    offeredDoctors: list[dict]        # [{option:int, doctorId, doctorName}]
+    offeredAppointments: list[dict]   # [{option, appointmentId, starts, doctorId, doctorName?}]
+    offeredSlots: list[dict]          # [{option, start, end?, doctorId}]
+    selectedOption: int
+    reservationId: str
+    reservedUntil: str          # ISO UTC
+
 
 class PendingAction(TypedDict, total=False):
     kind: Literal["schedule", "cancel", "reschedule"]
@@ -64,6 +100,11 @@ class AgentState(TypedDict, total=False):
     user_choice: str | None            # patient's pick when we offered options
     affirmative: bool | None           # for confirm/decline replies
     resolved_query: str | None         # message rewritten with pronouns resolved
+    # How the current turn relates to any in-progress flow. Only steers the
+    # graph when active_flow is set — otherwise the intent router runs as
+    # before. See intent.IntentResult for the field's semantics.
+    dialogue_act: Literal["continue_flow", "select_option", "abandon_flow", "new_intent"]
+    selected_option: int | None        # 1-based, only meaningful with dialogue_act=select_option
 
     # ── Resolved doctor (set by resolve_doctor node)
     resolved_doctor: dict | None       # {id, name, specialty, crm}
@@ -76,9 +117,28 @@ class AgentState(TypedDict, total=False):
     next_available_date: str | None
     my_appointments: list[dict]
 
-    # ── Confirmation flow
+    # ── Confirmation flow (pending-action layer, Point 1)
     pending_action: PendingAction | None
+    pending_expires_at: str | None     # ISO UTC, mirrors DB expiresAt
     confirmed: bool
+
+    # ── Incomplete-flow layer (Point 2)
+    #
+    # These four fields are what allows a multi-turn process (schedule,
+    # cancel, reschedule) to resume across messages without relying on the
+    # LLM re-reading the whole history each turn. Loaded from the API
+    # envelope at run_receptionist() entry; persisted at exit.
+    active_flow: Flow | None
+    current_step: Step | None
+    flow_context: FlowContext | None
+    flow_expires_at: str | None        # ISO UTC, mirrors DB flowExpiresAt
+
+    # True when the API just told us it cleared an expired layer on this
+    # read. Nodes use this to render an "seu processo anterior expirou"
+    # reply instead of silently reinterpreting the message in the wrong
+    # context. Two booleans so pending vs flow expiries are addressable.
+    pending_expired_just_now: bool
+    flow_expired_just_now: bool
 
     # ── Output (set by render/handoff nodes)
     reply: str
@@ -120,6 +180,8 @@ def initial_state(
         user_choice=None,
         affirmative=None,
         resolved_query=None,
+        dialogue_act="new_intent",
+        selected_option=None,
         resolved_doctor=None,
         doctor_resolution="not_required",
         doctor_candidates=[],
@@ -128,7 +190,14 @@ def initial_state(
         next_available_date=None,
         my_appointments=[],
         pending_action=None,
+        pending_expires_at=None,
         confirmed=False,
+        active_flow=None,
+        current_step=None,
+        flow_context=None,
+        flow_expires_at=None,
+        pending_expired_just_now=False,
+        flow_expired_just_now=False,
         reply="",
         needs_handoff=False,
         handoff_reason=None,

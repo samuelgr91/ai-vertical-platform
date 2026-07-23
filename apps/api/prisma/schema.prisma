@@ -103,6 +103,7 @@ model Tenant {
   waitlistEntries Waitlist[]
   studentProfiles StudentProfile[]
   studioProjects  StudioProject[]
+  conversationAgentStates ConversationAgentState[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -374,9 +375,10 @@ model Conversation {
   needsHandoff  Boolean @default(false)
   handoffReason String?
 
-  tenant   Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  contact  Contact?  @relation(fields: [contactId], references: [id], onDelete: SetNull)
-  messages Message[]
+  tenant     Tenant                  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  contact    Contact?                @relation(fields: [contactId], references: [id], onDelete: SetNull)
+  messages   Message[]
+  agentState ConversationAgentState?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -385,6 +387,58 @@ model Conversation {
   @@index([tenantId, contactId])
   @@index([tenantId, needsHandoff])
   @@map("conversations")
+}
+
+// Persistent cross-turn state for the healthcare receptionist agent.
+// Owned by the Core API — the FastAPI agent never touches Postgres directly.
+// One row per Conversation (1:1).
+//
+// Two independent concerns share this row:
+//   - pendingAction / expiresAt  → operation ready to execute pending user
+//     confirmation. Written by propose_* nodes; cleared by apply_pending or
+//     when the patient declines. Short TTL (reservedUntil for schedule,
+//     CONFIRMATION_TTL for cancel/reschedule).
+//   - flow / step / context / flowExpiresAt → incomplete conversational
+//     process the agent is still collecting information for. Written whenever
+//     the agent asks a follow-up ("com qual médico?", "para qual dia?"),
+//     cleared when the flow finishes, is abandoned, or expires (FLOW_TTL,
+//     default 30 min).
+//
+// These lifecycles are deliberately separate: clearing one must not silently
+// drop the other. DELETE /pending-action preserves an active flow; expiring
+// a flow does not auto-cancel a still-valid pendingAction (though in practice
+// they usually terminate together).
+//
+// version reserved for point 3 (optimistic concurrency); this iteration
+// always writes 1.
+model ConversationAgentState {
+  conversationId String   @id @db.Uuid
+  tenantId       String   @db.Uuid
+
+  // Pending-action layer (Point 1).
+  pendingAction  Json?
+  expiresAt      DateTime?
+
+  // Incomplete-flow layer (Point 2). flow/step values are validated at the
+  // application boundary (see UpsertAgentStateDto) — kept as plain strings so
+  // adding a new flow does not require a migration.
+  flow           String?   @db.VarChar(32)
+  step           String?   @db.VarChar(48)
+  context        Json?
+  flowExpiresAt  DateTime?
+
+  version        Int      @default(1)
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  tenant       Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([tenantId])
+  @@index([expiresAt])
+  @@index([flowExpiresAt])
+  @@map("conversation_agent_states")
 }
 
 model Message {

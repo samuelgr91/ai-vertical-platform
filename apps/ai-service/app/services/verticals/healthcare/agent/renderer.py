@@ -40,6 +40,29 @@ def unknown_intent() -> str:
     )
 
 
+def flow_abandoned() -> str:
+    return (
+        "Sem problema, cancelei o processo anterior. Como posso ajudar agora? 😊"
+    )
+
+
+def flow_expired() -> str:
+    # Shown when the API told us the flow row was auto-cleared because
+    # flowExpiresAt had passed. We deliberately don't try to reinterpret the
+    # patient's current message under the (now-cleared) old context.
+    return (
+        "Seu processo anterior expirou por inatividade. Pode me dizer novamente "
+        "o que precisa? 😊"
+    )
+
+
+def pending_expired() -> str:
+    return (
+        "A confirmação da sua solicitação anterior expirou. Pode me dizer o que "
+        "gostaria de fazer? 😊"
+    )
+
+
 def urgent_redirect() -> str:
     return (
         "Pelo que você descreveu, isso pode precisar de atendimento imediato. "
@@ -188,6 +211,22 @@ def confirm_schedule(*, doctor_name: str, date_iso: str, time_brt: str) -> str:
 def confirm_cancel(*, doctor_name: str | None, starts_iso: str) -> str:
     who = f" com {doctor_name}" if doctor_name else ""
     return f"Você quer cancelar a consulta{who} em {fmt_datetime_brt_from_iso(starts_iso)}?"
+
+
+def ask_which_appointment(offered: list[dict], *, verb: str) -> str:
+    """Numbered list of the patient's appointments for select_option corref.
+
+    `offered` items carry {option:int, starts:str, doctorName?:str}. The number
+    is what the patient replies with ("opção 2", "a segunda"), and continue_flow
+    looks it up in flow_context.offeredAppointments to recover the ID.
+    """
+    lines = []
+    for o in offered:
+        when = fmt_datetime_brt_from_iso(o["starts"])
+        who = f" — {o['doctorName']}" if o.get("doctorName") else ""
+        lines.append(f"{o['option']}. {when}{who}")
+    head = "Você tem mais de uma consulta agendada. Qual quer " + verb + "?"
+    return head + "\n" + "\n".join(lines) + "\n\nResponda com o número da opção."
 
 
 def confirm_reschedule(*, old_starts_iso: str, new_date_iso: str, new_time_brt: str) -> str:

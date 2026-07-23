@@ -1,6 +1,6 @@
 """Receptionist router — wires HTTP to the LangGraph state machine."""
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.config import get_settings
 from app.services.verticals.healthcare.agent import run_receptionist
@@ -17,7 +17,12 @@ class RecepcionistaRequest(BaseModel):
     message: str
     contact_id: str
     tenant_id: str
-    conversation_id: str | None = None
+    # Required: cross-turn state is keyed by conversation_id. Missing it means
+    # the caller cannot honour a pending confirmation across turns, and the
+    # service is not allowed to silently fabricate one. Absence surfaces as
+    # 422 (Pydantic contract error), not as a conversational handoff — that
+    # would hide a wiring bug behind a user-facing message.
+    conversation_id: str = Field(..., min_length=1)
     history: list[HistoryMessage] = []
     model: str = "gpt-4o-mini"
 

@@ -1,20 +1,32 @@
 """LangGraph state machine wiring.
 
-Flow:
+Flow (Point 2 additions marked ★):
     classify → safety
       ├ urgent / medical_advice → END (reply already set)
-      └ → route_by_intent
-            ├ greeting/out_of_scope/unknown → END
-            ├ clinic_info → clinic_info → END
-            ├ list_doctors → list_doctors → END
-            ├ list_my_appointments → list_my_appointments → render_my → END
-            ├ availability_query → resolve_doctor → availability → render_availability → END
-            ├ schedule → resolve_doctor → propose_schedule → END (waiting for sim/não)
-            ├ reschedule → list_my_appointments → propose_reschedule → END
-            ├ cancel → list_my_appointments → propose_cancel → END
-            └ confirm / decline → confirm_or_decline
-                  ├ yes → apply_pending → END
-                  └ no/ambiguous → END
+      └ → flow_gate ★  (only branches when active_flow is set)
+            ├ pending expired ★ → pending_expired_notice → END
+            ├ flow expired ★    → flow_expired_notice    → END
+            ├ abandon_flow ★    → abandon_flow → route_by_intent (same msg)
+            └ default           → route_by_intent
+                  ├ greeting/out_of_scope/unknown → END
+                  ├ clinic_info → clinic_info → END
+                  ├ list_doctors → list_doctors → END
+                  ├ list_my_appointments → list_my_appointments → render_my → END
+                  ├ availability_query → resolve_doctor → availability → render_availability → END
+                  ├ schedule → resolve_doctor → propose_schedule → END (waiting for sim/não)
+                  ├ reschedule → list_my_appointments → propose_reschedule → END
+                  ├ cancel → list_my_appointments → propose_cancel → END
+                  └ confirm / decline → confirm_or_decline
+                        ├ yes → apply_pending → END
+                        └ no/ambiguous → END
+
+Priority in flow_gate matches the spec (urgency > pending > abandon > continue >
+new intent). Urgency is already terminated in safety_node so it never reaches
+flow_gate; the remaining priorities are enforced by the router's if-order.
+
+Stage 3 wires the router but only exercises the "default" branch — no node
+sets active_flow yet, so existing scenarios are unchanged. Stage 4 will start
+setting active_flow inside propose_* nodes and add per-step handlers.
 """
 from __future__ import annotations
 
@@ -29,7 +41,34 @@ from app.services.verticals.healthcare.agent.state import AgentState
 def _after_safety(state: AgentState) -> str:
     if state.get("risk") in ("urgent", "medical_advice"):
         return "END"
-    return "route"
+    return "flow_gate"
+
+
+def _flow_gate(state: AgentState) -> str:
+    """Priority router for Point 2. See module docstring for the ordering.
+
+    All branches other than 'route_by_intent' require an active flow, so this
+    function is a no-op when active_flow is None — which is every path prior
+    to Stage 4 wiring propose_* into the flow layer.
+    """
+    if state.get("pending_expired_just_now"):
+        return "pending_expired_notice"
+    if state.get("flow_expired_just_now"):
+        return "flow_expired_notice"
+    if state.get("active_flow"):
+        act = state.get("dialogue_act", "new_intent")
+        if act == "abandon_flow":
+            return "abandon_flow"
+        # confirm/decline own their route even mid-flow: they consume the
+        # pending_action row directly, and diverting to continue_flow_node
+        # would re-run propose_* on top of an already-reserved slot,
+        # producing a spurious "esse horário foi ocupado" the next turn.
+        intent = state.get("intent", "unknown")
+        if intent in ("confirm", "decline"):
+            return "route_by_intent"
+        if act in ("select_option", "continue_flow"):
+            return "continue_flow"
+    return "route_by_intent"
 
 
 def _route_by_intent(state: AgentState) -> str:
@@ -114,10 +153,46 @@ def build_graph():
     g.add_node("confirm_decline", nodes.confirm_or_decline_node)
     g.add_node("apply_pending", nodes.apply_pending_node)
 
+    # Point 2 — flow-aware routing between safety and the intent router.
+    g.add_node("abandon_flow", nodes.abandon_flow_node)
+    g.add_node("continue_flow", nodes.continue_flow_node)
+    g.add_node("flow_expired_notice", nodes.flow_expired_notice_node)
+    g.add_node("pending_expired_notice", nodes.pending_expired_notice_node)
+
     g.set_entry_point("classify")
     g.add_edge("classify", "safety")
 
-    g.add_conditional_edges("safety", _after_safety, {"END": END, "route": "ROUTER_PROXY"})
+    g.add_conditional_edges(
+        "safety",
+        _after_safety,
+        {"END": END, "flow_gate": "FLOW_GATE_PROXY"},
+    )
+    g.add_node("FLOW_GATE_PROXY", lambda s: {})  # no-op fan-out target
+    g.add_conditional_edges(
+        "FLOW_GATE_PROXY",
+        _flow_gate,
+        {
+            "route_by_intent": "ROUTER_PROXY",
+            "abandon_flow": "abandon_flow",
+            "continue_flow": "continue_flow",
+            "flow_expired_notice": "flow_expired_notice",
+            "pending_expired_notice": "pending_expired_notice",
+        },
+    )
+    # After abandoning, the SAME message goes through the intent router so a
+    # combined "esquece isso, quais horários com dr X?" is handled in one turn.
+    g.add_edge("abandon_flow", "ROUTER_PROXY")
+    # continue_flow may terminate early (bad option pick → clarification reply);
+    # in that case skip the router. Otherwise route into intent handling with
+    # the entities it just injected.
+    g.add_conditional_edges(
+        "continue_flow",
+        lambda s: "END" if s.get("reply") else "route_by_intent",
+        {"END": END, "route_by_intent": "ROUTER_PROXY"},
+    )
+    g.add_edge("flow_expired_notice", END)
+    g.add_edge("pending_expired_notice", END)
+
     g.add_node("ROUTER_PROXY", lambda s: {})  # no-op fan-out target
     g.add_conditional_edges(
         "ROUTER_PROXY",

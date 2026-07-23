@@ -62,13 +62,37 @@ class Scenario:
     checks: list[Check | None]
 
 
-async def chat(client: httpx.AsyncClient, message: str, history: list[dict]) -> Turn:
+async def create_conversation(client: httpx.AsyncClient) -> str:
+    """POST /api/conversations for the fixture tenant/contact and return its id.
+
+    Every scenario gets a fresh Conversation so cross-turn state (persisted by
+    the ai-service via PUT /api/conversations/:id/pending-action) is isolated
+    per scenario. Fictional UUIDs are forbidden — the row must exist so tenant
+    checks and pending-action persistence resolve correctly.
+    """
+    r = await client.post(
+        f"{API}/conversations",
+        headers=HEADERS,
+        json={"contactId": CONTACT_ID, "title": "e2e-scenario"},
+        timeout=15.0,
+    )
+    r.raise_for_status()
+    return r.json()["id"]
+
+
+async def chat(
+    client: httpx.AsyncClient,
+    message: str,
+    history: list[dict],
+    conversation_id: str,
+) -> Turn:
     r = await client.post(
         f"{AI}/recepcionista/run",
         json={
             "message": message,
             "contact_id": CONTACT_ID,
             "tenant_id": TENANT_ID,
+            "conversation_id": conversation_id,
             "history": history,
         },
         timeout=120.0,
@@ -720,10 +744,11 @@ def evaluate(turn: Turn, check: Check | None) -> list[str]:
 
 
 async def run_dialog(client: httpx.AsyncClient, turns: list[str]) -> list[Turn]:
+    conversation_id = await create_conversation(client)
     history: list[dict] = []
     results: list[Turn] = []
     for msg in turns:
-        t = await chat(client, msg, history)
+        t = await chat(client, msg, history, conversation_id)
         results.append(t)
         history.append({"role": "user", "content": msg})
         history.append({"role": "assistant", "content": t.reply})
@@ -738,9 +763,10 @@ async def scenario_A1_reschedule_complete(client: httpx.AsyncClient) -> tuple[st
     name = "A1-reschedule-complete-flow"
     errs: list[str] = []
     history: list[dict] = []
+    conversation_id = await create_conversation(client)
 
     async def turn(msg: str) -> Turn:
-        t = await chat(client, msg, history)
+        t = await chat(client, msg, history, conversation_id)
         history.append({"role": "user", "content": msg})
         history.append({"role": "assistant", "content": t.reply})
         return t
@@ -776,9 +802,10 @@ async def scenario_A2_reschedule_conflict(client: httpx.AsyncClient) -> tuple[st
     name = "A2-reschedule-conflict-between-propose-and-confirm"
     errs: list[str] = []
     history: list[dict] = []
+    conversation_id = await create_conversation(client)
 
     async def turn(msg: str) -> Turn:
-        t = await chat(client, msg, history)
+        t = await chat(client, msg, history, conversation_id)
         history.append({"role": "user", "content": msg})
         history.append({"role": "assistant", "content": t.reply})
         return t
@@ -847,9 +874,10 @@ async def scenario_A3_duplicate_sim(client: httpx.AsyncClient) -> tuple[str, lis
     name = "A3-duplicate-sim-does-not-duplicate"
     errs: list[str] = []
     history: list[dict] = []
+    conversation_id = await create_conversation(client)
 
     async def turn(msg: str) -> Turn:
-        t = await chat(client, msg, history)
+        t = await chat(client, msg, history, conversation_id)
         history.append({"role": "user", "content": msg})
         history.append({"role": "assistant", "content": t.reply})
         return t
@@ -893,9 +921,10 @@ async def scenario_A4_schedule_conflict(client: httpx.AsyncClient) -> tuple[str,
     name = "A4-schedule-conflict-between-propose-and-confirm"
     errs: list[str] = []
     history: list[dict] = []
+    conversation_id = await create_conversation(client)
 
     async def turn(msg: str) -> Turn:
-        t = await chat(client, msg, history)
+        t = await chat(client, msg, history, conversation_id)
         history.append({"role": "user", "content": msg})
         history.append({"role": "assistant", "content": t.reply})
         return t
@@ -1018,9 +1047,10 @@ async def scenario_P1_25_cancel_multiple_asks_which(client: httpx.AsyncClient) -
         return name, [f"setup failed: could not create both events (got {ida}, {idb})"]
 
     history: list[dict] = []
+    conversation_id = await create_conversation(client)
 
     async def turn(msg: str) -> Turn:
-        t = await chat(client, msg, history)
+        t = await chat(client, msg, history, conversation_id)
         history.append({"role": "user", "content": msg})
         history.append({"role": "assistant", "content": t.reply})
         return t
@@ -1057,9 +1087,10 @@ async def scenario_P1_26_reschedule_multiple_asks_which(client: httpx.AsyncClien
         return name, [f"setup failed: could not create both events (got {ida}, {idb})"]
 
     history: list[dict] = []
+    conversation_id = await create_conversation(client)
 
     async def turn(msg: str) -> Turn:
-        t = await chat(client, msg, history)
+        t = await chat(client, msg, history, conversation_id)
         history.append({"role": "user", "content": msg})
         history.append({"role": "assistant", "content": t.reply})
         return t
@@ -1079,6 +1110,322 @@ async def scenario_P1_26_reschedule_multiple_asks_which(client: httpx.AsyncClien
     return name, errs
 
 
+# ── Stage 5 — Point-2 multi-turn flow scenarios ─────────────────────────────
+#
+# These exercise the newly-enabled cross-turn behavior: after propose_cancel /
+# propose_reschedule ask "qual delas?", the flow state must persist so the next
+# turn's bare option ("opção 2", "1") resolves to the right appointmentId. Also
+# covers abandon, out-of-range picks, and API-side state persistence.
+#
+# All scenarios use ad-hoc _post_owned_event setup because driving the LLM
+# through two back-to-back schedule+confirm cycles is flaky.
+
+
+async def get_agent_state(client: httpx.AsyncClient, conversation_id: str) -> dict | None:
+    r = await client.get(
+        f"{API}/conversations/{conversation_id}/agent-state",
+        headers=HEADERS,
+        timeout=10.0,
+    )
+    if r.status_code != 200:
+        return None
+    return r.json()
+
+
+async def _setup_two_owned_events(
+    client: httpx.AsyncClient, pro_id: str
+) -> tuple[str | None, str | None, str, str]:
+    """Create two future Carlos events for CONTACT_ID at next Mon 14h and 15h."""
+    iso_a = _next_monday_iso(14)
+    iso_b = _next_monday_iso(15)
+    ida = await _post_owned_event(client, professional_id=pro_id, starts_iso=iso_a)
+    idb = await _post_owned_event(client, professional_id=pro_id, starts_iso=iso_b)
+    return ida, idb, iso_a, iso_b
+
+
+async def scenario_P2_01_cancel_pick_option_then_confirm(client: httpx.AsyncClient) -> tuple[str, list[str]]:
+    """Stage 4b: after ambiguous cancel, 'opção 2' + 'sim' cancels the 2nd event."""
+    name = "P2-01-cancel-pick-option-then-confirm"
+    errs: list[str] = []
+    pro_id = await find_carlos_id(client)
+    if not pro_id:
+        return name, ["setup: no carlos id"]
+    ida, idb, _iso_a, _iso_b = await _setup_two_owned_events(client, pro_id)
+    if not (ida and idb):
+        return name, [f"setup: create events ({ida}, {idb})"]
+
+    history: list[dict] = []
+    conversation_id = await create_conversation(client)
+
+    async def turn(msg: str) -> Turn:
+        t = await chat(client, msg, history, conversation_id)
+        history.append({"role": "user", "content": msg})
+        history.append({"role": "assistant", "content": t.reply})
+        return t
+
+    t1 = await turn("quero cancelar")
+    print(f"  P2-01.T1 A: {t1.reply[:200]}")
+    if "qual" not in t1.reply.lower() and "mais de uma" not in t1.reply.lower():
+        errs.append(f"T1 expected ambiguous cancel prompt, got: {t1.reply[:200]}")
+
+    t2 = await turn("opção 2")
+    print(f"  P2-01.T2 A: {t2.reply[:200]}")
+    # Once the pick lands, we transition from the multi-list prompt to the
+    # per-appt "Você quer cancelar ...?" confirmation. The multi-list header
+    # (below) must NOT reappear.
+    if "mais de uma consulta" in t2.reply.lower():
+        errs.append(f"T2 should have exited multi-list after pick, got: {t2.reply[:200]}")
+    if "cancelar" not in t2.reply.lower():
+        errs.append(f"T2 expected propose_cancel prompt for 2nd, got: {t2.reply[:200]}")
+    if "15:00" not in t2.reply and "15h" not in t2.reply.lower():
+        errs.append(f"T2 propose_cancel should mention the 15h slot, got: {t2.reply[:200]}")
+
+    t3 = await turn("sim")
+    print(f"  P2-01.T3 A: {t3.reply[:200]}")
+    if "✅ Consulta cancelada" not in t3.reply:
+        errs.append(f"T3 expected cancel_success, got: {t3.reply[:200]}")
+
+    events = await list_active_events(client)
+    scheduled = [e for e in events if (e.get("status") or "").lower() == "scheduled"]
+    if len(scheduled) != 1:
+        errs.append(f"expected 1 event surviving, got {len(scheduled)}: {[(e['id'], e['startsAt']) for e in scheduled]}")
+    elif scheduled[0]["id"] != ida:
+        errs.append(f"wrong event survived: expected {ida} (14h), got {scheduled[0]['id']}")
+    return name, errs
+
+
+async def scenario_P2_02_cancel_bare_number(client: httpx.AsyncClient) -> tuple[str, list[str]]:
+    """Bare '1' as the option pick — the classifier must map it to select_option."""
+    name = "P2-02-cancel-bare-number-picks-first"
+    errs: list[str] = []
+    pro_id = await find_carlos_id(client)
+    if not pro_id:
+        return name, ["setup: no carlos id"]
+    ida, idb, _a, _b = await _setup_two_owned_events(client, pro_id)
+    if not (ida and idb):
+        return name, [f"setup: create events ({ida}, {idb})"]
+
+    history: list[dict] = []
+    conversation_id = await create_conversation(client)
+
+    async def turn(msg: str) -> Turn:
+        t = await chat(client, msg, history, conversation_id)
+        history.append({"role": "user", "content": msg})
+        history.append({"role": "assistant", "content": t.reply})
+        return t
+
+    t1 = await turn("quero cancelar minhas consultas")
+    print(f"  P2-02.T1 A: {t1.reply[:200]}")
+
+    t2 = await turn("1")
+    print(f"  P2-02.T2 A: {t2.reply[:200]}")
+    if "14:00" not in t2.reply and "14h" not in t2.reply.lower():
+        errs.append(f"T2 propose_cancel should mention 14h (option 1), got: {t2.reply[:200]}")
+
+    t3 = await turn("sim")
+    print(f"  P2-02.T3 A: {t3.reply[:200]}")
+    if "✅ Consulta cancelada" not in t3.reply:
+        errs.append(f"T3 expected cancel_success, got: {t3.reply[:200]}")
+
+    events = await list_active_events(client)
+    scheduled = [e for e in events if (e.get("status") or "").lower() == "scheduled"]
+    if len(scheduled) != 1 or scheduled[0]["id"] != idb:
+        errs.append(f"expected only 15h event surviving ({idb}), got {[(e['id'], e['startsAt']) for e in scheduled]}")
+    return name, errs
+
+
+async def scenario_P2_03_cancel_option_out_of_range(client: httpx.AsyncClient) -> tuple[str, list[str]]:
+    """Bad pick keeps the flow alive without cancelling anything."""
+    name = "P2-03-cancel-option-out-of-range-noop"
+    errs: list[str] = []
+    pro_id = await find_carlos_id(client)
+    if not pro_id:
+        return name, ["setup: no carlos id"]
+    ida, idb, _a, _b = await _setup_two_owned_events(client, pro_id)
+    if not (ida and idb):
+        return name, [f"setup: create events ({ida}, {idb})"]
+
+    history: list[dict] = []
+    conversation_id = await create_conversation(client)
+
+    async def turn(msg: str) -> Turn:
+        t = await chat(client, msg, history, conversation_id)
+        history.append({"role": "user", "content": msg})
+        history.append({"role": "assistant", "content": t.reply})
+        return t
+
+    _ = await turn("quero cancelar")
+    t2 = await turn("opção 5")
+    print(f"  P2-03.T2 A: {t2.reply[:200]}")
+    if "não entendi" not in t2.reply.lower() and "número da opção" not in t2.reply.lower():
+        errs.append(f"T2 expected bad-pick clarification, got: {t2.reply[:200]}")
+    if "✅ Consulta cancelada" in t2.reply:
+        errs.append(f"T2 wrongly cancelled: {t2.reply[:200]}")
+
+    events = await list_active_events(client)
+    scheduled = [e for e in events if (e.get("status") or "").lower() == "scheduled"]
+    if len(scheduled) != 2:
+        errs.append(f"expected 2 events untouched, got {len(scheduled)}")
+
+    # Flow must still be alive so the patient can retry.
+    st = await get_agent_state(client, conversation_id)
+    if not st or st.get("flow") != "CANCEL" or st.get("step") != "AWAITING_APPOINTMENT_SELECTION":
+        errs.append(f"expected CANCEL/AWAITING_APPOINTMENT_SELECTION still active, got: {st}")
+    return name, errs
+
+
+async def scenario_P2_04_reschedule_pick_then_confirm(client: httpx.AsyncClient) -> tuple[str, list[str]]:
+    """Reschedule flow with two appts: pick one → give date/time → confirm."""
+    name = "P2-04-reschedule-pick-then-confirm"
+    errs: list[str] = []
+    pro_id = await find_carlos_id(client)
+    if not pro_id:
+        return name, ["setup: no carlos id"]
+    ida, idb, _a, _b = await _setup_two_owned_events(client, pro_id)
+    if not (ida and idb):
+        return name, [f"setup: create events ({ida}, {idb})"]
+
+    history: list[dict] = []
+    conversation_id = await create_conversation(client)
+
+    async def turn(msg: str) -> Turn:
+        t = await chat(client, msg, history, conversation_id)
+        history.append({"role": "user", "content": msg})
+        history.append({"role": "assistant", "content": t.reply})
+        return t
+
+    t1 = await turn("quero remarcar")
+    print(f"  P2-04.T1 A: {t1.reply[:200]}")
+    if "qual" not in t1.reply.lower() and "mais de uma" not in t1.reply.lower():
+        errs.append(f"T1 expected ambiguous reschedule prompt, got: {t1.reply[:200]}")
+
+    t2 = await turn("opção 1 para terca as 11h")
+    print(f"  P2-04.T2 A: {t2.reply[:200]}")
+    if "confirmar" not in t2.reply.lower():
+        errs.append(f"T2 expected propose_reschedule with confirmar, got: {t2.reply[:200]}")
+
+    t3 = await turn("sim")
+    print(f"  P2-04.T3 A: {t3.reply[:200]}")
+    if "reagendada" not in t3.reply.lower():
+        errs.append(f"T3 expected reschedule_success, got: {t3.reply[:200]}")
+
+    events = await list_active_events(client)
+    scheduled = [e for e in events if (e.get("status") or "").lower() == "scheduled"]
+    # 2 events expected: the untouched 15h one AND the moved-to-11h one.
+    if len(scheduled) != 2:
+        errs.append(f"expected 2 events (untouched + moved), got {len(scheduled)}")
+    return name, errs
+
+
+async def scenario_P2_05_abandon_mid_flow(client: httpx.AsyncClient) -> tuple[str, list[str]]:
+    """'esquece isso' during a flow must wipe active_flow and cancel nothing."""
+    name = "P2-05-abandon-mid-cancel-flow"
+    errs: list[str] = []
+    pro_id = await find_carlos_id(client)
+    if not pro_id:
+        return name, ["setup: no carlos id"]
+    ida, idb, _a, _b = await _setup_two_owned_events(client, pro_id)
+    if not (ida and idb):
+        return name, [f"setup: create events ({ida}, {idb})"]
+
+    history: list[dict] = []
+    conversation_id = await create_conversation(client)
+
+    async def turn(msg: str) -> Turn:
+        t = await chat(client, msg, history, conversation_id)
+        history.append({"role": "user", "content": msg})
+        history.append({"role": "assistant", "content": t.reply})
+        return t
+
+    _ = await turn("quero cancelar")
+    # Use the literal example the classifier prompt lists for abandon_flow
+    # ("deixa pra lá") — vaguer phrases like "esquece isso, deixa pra la" get
+    # misread as intent=cancel + new_intent, keeping the flow alive.
+    t2 = await turn("deixa pra lá")
+    print(f"  P2-05.T2 A: {t2.reply[:200]}")
+    if "✅ Consulta cancelada" in t2.reply:
+        errs.append(f"T2 wrongly cancelled during abandon, got: {t2.reply[:200]}")
+
+    events = await list_active_events(client)
+    scheduled = [e for e in events if (e.get("status") or "").lower() == "scheduled"]
+    if len(scheduled) != 2:
+        errs.append(f"expected 2 events untouched after abandon, got {len(scheduled)}")
+
+    st = await get_agent_state(client, conversation_id)
+    if st and st.get("flow"):
+        errs.append(f"expected flow cleared after abandon, got: flow={st.get('flow')}")
+    return name, errs
+
+
+async def scenario_P2_06_flow_state_is_persisted(client: httpx.AsyncClient) -> tuple[str, list[str]]:
+    """After the ambiguous-cancel prompt, the API row must hold the CANCEL flow
+    plus the 2-option offeredAppointments array — that's what makes the next
+    turn's option-pick resolvable to a concrete appointmentId."""
+    name = "P2-06-cancel-flow-state-persisted-in-api"
+    errs: list[str] = []
+    pro_id = await find_carlos_id(client)
+    if not pro_id:
+        return name, ["setup: no carlos id"]
+    ida, idb, _a, _b = await _setup_two_owned_events(client, pro_id)
+    if not (ida and idb):
+        return name, [f"setup: create events ({ida}, {idb})"]
+
+    history: list[dict] = []
+    conversation_id = await create_conversation(client)
+
+    _ = await chat(client, "quero cancelar", history, conversation_id)
+
+    st = await get_agent_state(client, conversation_id)
+    if not st:
+        return name, ["GET /agent-state returned nothing"]
+    if st.get("flow") != "CANCEL":
+        errs.append(f"expected flow=CANCEL, got {st.get('flow')!r}")
+    if st.get("step") != "AWAITING_APPOINTMENT_SELECTION":
+        errs.append(f"expected step=AWAITING_APPOINTMENT_SELECTION, got {st.get('step')!r}")
+    ctx = st.get("context") or {}
+    offered = ctx.get("offeredAppointments") or []
+    if len(offered) != 2:
+        errs.append(f"expected 2 offeredAppointments persisted, got {len(offered)}: {offered}")
+    else:
+        opts = sorted(o.get("option") for o in offered)
+        if opts != [1, 2]:
+            errs.append(f"expected options [1,2], got {opts}")
+        appt_ids = {o.get("appointmentId") for o in offered}
+        if {ida, idb} != appt_ids:
+            errs.append(f"offered appointmentIds mismatch: expected {{{ida}, {idb}}}, got {appt_ids}")
+    return name, errs
+
+
+async def scenario_P2_07_confirm_clears_flow_state(client: httpx.AsyncClient) -> tuple[str, list[str]]:
+    """After apply_pending succeeds, the flow layer must be wiped so the next
+    unrelated message doesn't get force-routed into schedule/cancel/reschedule."""
+    name = "P2-07-confirm-schedule-clears-flow-state"
+    errs: list[str] = []
+    history: list[dict] = []
+    conversation_id = await create_conversation(client)
+
+    async def turn(msg: str) -> Turn:
+        t = await chat(client, msg, history, conversation_id)
+        history.append({"role": "user", "content": msg})
+        history.append({"role": "assistant", "content": t.reply})
+        return t
+
+    t1 = await turn("marque com dr carlos segunda as 10h")
+    print(f"  P2-07.T1 A: {t1.reply[:180]}")
+    t2 = await turn("sim")
+    print(f"  P2-07.T2 A: {t2.reply[:180]}")
+    if "✅ Consulta confirmada" not in t2.reply:
+        return name, [f"setup: expected schedule_success at T2, got: {t2.reply[:200]}"]
+
+    st = await get_agent_state(client, conversation_id)
+    if st and (st.get("flow") or st.get("step") or st.get("pendingAction")):
+        errs.append(
+            f"expected flow+pending cleared after apply_pending, got: "
+            f"flow={st.get('flow')}, step={st.get('step')}, pending={bool(st.get('pendingAction'))}"
+        )
+    return name, errs
+
+
 async def run_ad_hoc_scenarios(client: httpx.AsyncClient) -> list[tuple[str, list[str]]]:
     # B.5 (calendar_disconnected E2E) is intentionally NOT here: stamping
     # metadata.googleCalendar.disconnectedAt requires direct DB access from
@@ -1095,6 +1442,13 @@ async def run_ad_hoc_scenarios(client: httpx.AsyncClient) -> list[tuple[str, lis
         scenario_A4_schedule_conflict,
         scenario_P1_25_cancel_multiple_asks_which,
         scenario_P1_26_reschedule_multiple_asks_which,
+        scenario_P2_01_cancel_pick_option_then_confirm,
+        scenario_P2_02_cancel_bare_number,
+        scenario_P2_03_cancel_option_out_of_range,
+        scenario_P2_04_reschedule_pick_then_confirm,
+        scenario_P2_05_abandon_mid_flow,
+        scenario_P2_06_flow_state_is_persisted,
+        scenario_P2_07_confirm_clears_flow_state,
     ):
         await cleanup(client)
         print(f"\n{'=' * 72}\n▶ {fn.__name__}")

@@ -125,6 +125,43 @@ class IntentResult(BaseModel):
         ),
     )
 
+    # ── Point 2 — flow-aware routing signals ────────────────────────────────
+    # These only steer the state machine when there's an ACTIVE flow (schedule,
+    # cancel, reschedule) that the bot is progressing through. When no flow is
+    # active, the router ignores them and behaves exactly as before.
+    dialogue_act: Literal[
+        "continue_flow",
+        "select_option",
+        "abandon_flow",
+        "new_intent",
+    ] = Field(
+        default="new_intent",
+        description=(
+            "How the patient's turn relates to the CURRENT in-progress flow. "
+            "Only meaningful when a flow is active — otherwise leave 'new_intent'. "
+            "'continue_flow' = answering the slot the bot just asked for (a date, "
+            "a time, a doctor name in reply to 'qual médico?'). "
+            "'select_option' = picking one of the numbered options the bot listed "
+            "('a segunda', 'a terceira opção', 'a primeira'); ALSO fill "
+            "selected_option with the 1-based number. "
+            "'abandon_flow' = wants to give up / start over / cancel the CURRENT "
+            "in-progress process ('esquece', 'deixa pra lá', 'cancela isso', "
+            "'começar de novo', 'quero outra coisa'). NOT the same as cancelling "
+            "an EXISTING appointment (that stays intent=cancel). "
+            "'new_intent' = talking about something unrelated to the current flow — "
+            "let the intent router handle it."
+        ),
+    )
+
+    selected_option: int | None = Field(
+        default=None,
+        description=(
+            "1-based option number when dialogue_act=='select_option'. "
+            "'a primeira'→1, 'a segunda'→2, etc. Null otherwise. Do NOT invent "
+            "a number if the patient didn't clearly pick one."
+        ),
+    )
+
 
 _SYSTEM_TEMPLATE = """\
 Você é o classificador de intenção da recepcionista virtual de uma clínica médica
@@ -245,6 +282,14 @@ Distinção crítica list_doctors vs availability_query:
    negar a pergunta de confirmação anterior.
 9. Se NÃO houve pergunta de confirmação anterior e o paciente disse apenas "sim"
    ou "não" isolado, use intent=unknown.
+
+dialogue_act (regras curtas, veja doc do schema para exemplos):
+- "select_option" + selected_option=N: paciente escolheu uma opção numerada
+  que a recepcionista listou ("a segunda", "opção 3"). N é base 1.
+- "abandon_flow": paciente quer desistir do processo atual ("esquece",
+  "deixa pra lá", "cancela isso"). NÃO confundir com intent=cancel de
+  consulta existente.
+- "new_intent" (default): tudo o mais.
 
 Responda APENAS com o JSON conforme o schema.
 """

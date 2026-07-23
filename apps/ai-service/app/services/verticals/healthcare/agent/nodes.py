@@ -59,6 +59,8 @@ async def classify_node(state: AgentState) -> dict:
         "user_choice": intent.user_choice,
         "affirmative": intent.affirmative,
         "resolved_query": intent.resolved_query or state["message"],
+        "dialogue_act": intent.dialogue_act,
+        "selected_option": intent.selected_option,
         "trace": _trace(state, "classify"),
         "tool_calls": _log_tool(
             state,
@@ -221,6 +223,14 @@ async def list_my_appointments_node(state: AgentState) -> dict:
         if ev.get("startsAt") and ev["startsAt"] >= now_iso
         and (ev.get("status") or "").lower() not in ("cancelled", "cancelado")
     ]
+    # Point 2 (Stage 4b): if a prior turn already narrowed the choice via
+    # select_option, continue_flow injected target_event_id. Filter down so
+    # the propose_* nodes treat this as a single-appt (unambiguous) case.
+    target = state.get("target_event_id")
+    if target:
+        narrowed = [ev for ev in upcoming if ev.get("id") == target]
+        if narrowed:
+            upcoming = narrowed
     return {
         "my_appointments": upcoming,
         "trace": _trace(state, "list_my_appointments"),
@@ -511,6 +521,7 @@ async def propose_schedule_node(state: AgentState) -> dict:
         }
 
     reservation_id = (r.data or {}).get("id")
+    reserved_until = (r.data or {}).get("reservedUntil")
 
     pending = {
         "kind": "schedule",
@@ -521,25 +532,57 @@ async def propose_schedule_node(state: AgentState) -> dict:
             "time_brt": time_brt,
             "starts_iso_utc": starts_iso_utc,
             "reservation_id": reservation_id,
+            "reserved_until": reserved_until,
         },
         "summary": R.confirm_schedule(
             doctor_name=doctor["name"], date_iso=date_iso, time_brt=time_brt
         ),
     }
+    # Point 2: mirror the pending confirmation in the flow layer. If the patient
+    # walks away without answering sim/não, the AWAITING_CONFIRMATION marker
+    # lets a later "aliás pode confirmar aquela consulta?" resume with intact
+    # context; if the flow simply expires, the pending-action reservation TTL
+    # is the safety net anyway.
     return {
         "pending_action": pending,
         "reply": pending["summary"],
+        "active_flow": "SCHEDULE",
+        "current_step": "AWAITING_CONFIRMATION",
+        "flow_context": {
+            "doctorId": doctor["id"],
+            "doctorName": doctor["name"],
+            "requestedDate": date_iso,
+            "requestedTime": time_brt,
+            "reservationId": reservation_id,
+            "reservedUntil": reserved_until,
+        },
         "trace": _trace(state, "propose_schedule:reserved"),
         "tool_calls": _log_tool(state, "reserve_event", {"id": reservation_id}),
     }
 
 
+# Flow-layer clear helper. Every terminal-outcome path (success, decline,
+# operational error) must wipe both pending and flow layers together so the
+# next turn doesn't resume a process that already ended.
+_CLEAR_FLOW: dict = {
+    "active_flow": None,
+    "current_step": None,
+    "flow_context": None,
+    "flow_expires_at": None,
+}
+
+
 # ── 10. Apply pending action (post-confirmation) ─────────────────────────────
 
 async def apply_pending_node(state: AgentState) -> dict:
+    # Every return here is a terminal outcome of the flow (success, conflict,
+    # not-found, ...), so we always merge `_CLEAR_FLOW` alongside
+    # `pending_action=None` — the process is over, don't leave the AWAITING_*
+    # marker around for the next turn to accidentally resume.
     pending = state.get("pending_action")
     if not pending:
         return {
+            **_CLEAR_FLOW,
             "reply": R.unknown_intent(),
             "trace": _trace(state, "apply_pending:no_pending"),
         }
@@ -564,6 +607,7 @@ async def apply_pending_node(state: AgentState) -> dict:
         if r.ok and isinstance(r.data, dict):
             return {
                 "pending_action": None,
+                **_CLEAR_FLOW,
                 "confirmed": True,
                 "reply": R.schedule_success(
                     doctor_name=payload["professional_name"],
@@ -576,6 +620,7 @@ async def apply_pending_node(state: AgentState) -> dict:
         if r.status == 409 or "ocupado" in body or "reservado" in body or "expirou" in body:
             return {
                 "pending_action": None,
+                **_CLEAR_FLOW,
                 "reply": R.schedule_conflict(date_iso=payload["date_iso"], alt_slots_iso=state.get("available_slots") or None),
                 "trace": _trace(state, "apply:schedule_conflict"),
                 "tool_calls": _log_tool(state, tool_name, {"status": r.status, "reason": "conflict"}),
@@ -583,11 +628,13 @@ async def apply_pending_node(state: AgentState) -> dict:
         if "passado" in body:
             return {
                 "pending_action": None,
+                **_CLEAR_FLOW,
                 "reply": R.schedule_past(),
                 "trace": _trace(state, "apply:schedule_past"),
             }
         return {
             "pending_action": None,
+            **_CLEAR_FLOW,
             "reply": R.schedule_generic_error(),
             "trace": _trace(state, f"apply:schedule_error({r.status})"),
             "tool_calls": _log_tool(state, tool_name, {"status": r.status}),
@@ -598,6 +645,7 @@ async def apply_pending_node(state: AgentState) -> dict:
         if r.ok:
             return {
                 "pending_action": None,
+                **_CLEAR_FLOW,
                 "confirmed": True,
                 "reply": R.cancel_success(),
                 "trace": _trace(state, "apply:cancel_ok"),
@@ -606,11 +654,13 @@ async def apply_pending_node(state: AgentState) -> dict:
         if r.status == 404:
             return {
                 "pending_action": None,
+                **_CLEAR_FLOW,
                 "reply": R.cancel_not_found(),
                 "trace": _trace(state, "apply:cancel_not_found"),
             }
         return {
             "pending_action": None,
+            **_CLEAR_FLOW,
             "reply": R.schedule_generic_error(),
             "trace": _trace(state, f"apply:cancel_error({r.status})"),
         }
@@ -622,6 +672,7 @@ async def apply_pending_node(state: AgentState) -> dict:
         if r.ok and isinstance(r.data, dict):
             return {
                 "pending_action": None,
+                **_CLEAR_FLOW,
                 "confirmed": True,
                 "reply": R.reschedule_success(new_starts_iso=r.data.get("startsAt", payload["starts_iso_utc"])),
                 "trace": _trace(state, "apply:reschedule_ok"),
@@ -630,23 +681,47 @@ async def apply_pending_node(state: AgentState) -> dict:
         if r.status == 409:
             return {
                 "pending_action": None,
+                **_CLEAR_FLOW,
                 "reply": R.reschedule_conflict(),
                 "trace": _trace(state, "apply:reschedule_conflict"),
             }
         return {
             "pending_action": None,
+            **_CLEAR_FLOW,
             "reply": R.schedule_generic_error(),
             "trace": _trace(state, f"apply:reschedule_error({r.status})"),
         }
 
     return {
         "pending_action": None,
+        **_CLEAR_FLOW,
         "reply": R.unknown_intent(),
         "trace": _trace(state, "apply:unknown_kind"),
     }
 
 
 # ── 11. Cancel/reschedule flow start ─────────────────────────────────────────
+
+def _offered_from_event(option: int, ev: dict) -> dict:
+    """Shape an event into the OfferedAppointmentDto contract for flow_context.
+
+    Required: option, appointmentId, starts, doctorId. Optional: doctorName.
+    We omit optional keys entirely rather than sending nulls, because the DTO
+    validators treat `null` as an invalid string (only omission is 'absent').
+    """
+    prof = ev.get("professional", {}) or {}
+    doctor_id = ev.get("professionalId") or prof.get("id") or ""
+    doctor_name = ev.get("professionalName") or prof.get("name")
+    out: dict = {
+        "option": option,
+        "appointmentId": ev["id"],
+        "starts": ev["startsAt"],
+        "doctorId": doctor_id,
+    }
+    if doctor_name:
+        out["doctorName"] = doctor_name
+    return out
+
 
 async def propose_cancel_node(state: AgentState) -> dict:
     appts = state.get("my_appointments", [])
@@ -656,15 +731,12 @@ async def propose_cancel_node(state: AgentState) -> dict:
             "trace": _trace(state, "propose_cancel:none"),
         }
     if len(appts) > 1:
-        lines = [
-            f"• {fmt_datetime_brt_from_iso(ev['startsAt'])}"
-            for ev in appts[:5]
-        ]
+        offered = [_offered_from_event(i + 1, ev) for i, ev in enumerate(appts[:5])]
         return {
-            "reply": (
-                "Você tem mais de uma consulta agendada. Qual quer cancelar?\n"
-                + "\n".join(lines)
-            ),
+            "reply": R.ask_which_appointment(offered, verb="cancelar"),
+            "active_flow": "CANCEL",
+            "current_step": "AWAITING_APPOINTMENT_SELECTION",
+            "flow_context": {"offeredAppointments": offered},
             "trace": _trace(state, "propose_cancel:ambiguous"),
         }
     ev = appts[0]
@@ -677,6 +749,9 @@ async def propose_cancel_node(state: AgentState) -> dict:
     return {
         "pending_action": pending,
         "reply": pending["summary"],
+        "active_flow": "CANCEL",
+        "current_step": "AWAITING_CONFIRMATION",
+        "flow_context": {"appointmentId": ev["id"]},
         "trace": _trace(state, "propose_cancel:asked"),
     }
 
@@ -689,22 +764,26 @@ async def propose_reschedule_node(state: AgentState) -> dict:
             "trace": _trace(state, "propose_reschedule:none"),
         }
     if len(appts) > 1:
-        lines = [
-            f"• {fmt_datetime_brt_from_iso(ev['startsAt'])}"
-            for ev in appts[:5]
-        ]
+        offered = [_offered_from_event(i + 1, ev) for i, ev in enumerate(appts[:5])]
         return {
-            "reply": (
-                "Você tem mais de uma consulta. Qual delas quer remarcar?\n"
-                + "\n".join(lines)
-            ),
+            "reply": R.ask_which_appointment(offered, verb="remarcar"),
+            "active_flow": "RESCHEDULE",
+            "current_step": "AWAITING_APPOINTMENT_SELECTION",
+            "flow_context": {"offeredAppointments": offered},
             "trace": _trace(state, "propose_reschedule:ambiguous"),
         }
     date_iso = state.get("date_iso")
     time_brt = state.get("time_brt")
     if not date_iso or not time_brt:
+        # Keep the flow alive so the patient can supply date/time next turn
+        # without repeating the appointment pick.
+        ev0 = appts[0]
+        fctx = state.get("flow_context") or {}
         return {
             "reply": "Para qual data e horário você gostaria de remarcar?",
+            "active_flow": "RESCHEDULE",
+            "current_step": "AWAITING_DATE",
+            "flow_context": {**fctx, "appointmentId": ev0["id"]},
             "trace": _trace(state, "propose_reschedule:incomplete"),
         }
     dt = parse_brt(f"{date_iso} {time_brt}")
@@ -729,6 +808,13 @@ async def propose_reschedule_node(state: AgentState) -> dict:
     return {
         "pending_action": pending,
         "reply": pending["summary"],
+        "active_flow": "RESCHEDULE",
+        "current_step": "AWAITING_CONFIRMATION",
+        "flow_context": {
+            "appointmentId": ev["id"],
+            "requestedDate": date_iso,
+            "requestedTime": time_brt,
+        },
         "trace": _trace(state, "propose_reschedule:asked"),
     }
 
@@ -761,6 +847,7 @@ async def confirm_or_decline_node(state: AgentState) -> dict:
             tools = _log_tool(state, "release_reservation", {"id": reservation_id, "status": r.status})
         return {
             "pending_action": None,
+            **_CLEAR_FLOW,
             "reply": R.decline_pending(kind),
             "trace": _trace(state, f"confirm:no({kind})"),
             **({"tool_calls": tools} if tools else {}),
@@ -768,6 +855,124 @@ async def confirm_or_decline_node(state: AgentState) -> dict:
     return {
         "reply": "Pode confirmar? Responda com sim ou não, por favor. 😊",
         "trace": _trace(state, "confirm:ambiguous"),
+    }
+
+
+# ── 12b. Flow control (Point 2) ──────────────────────────────────────────────
+#
+# These nodes only fire when the router detects the patient is interacting
+# with an in-progress flow — abandoning it, resuming after expiry, or
+# handling an expired pending confirmation. When no flow is active they are
+# never reached, so existing intent-only paths are untouched.
+
+async def abandon_flow_node(state: AgentState) -> dict:
+    """Patient wants out of the current schedule/cancel/reschedule process.
+
+    We release any reserved slot from the flow context (best-effort — same
+    contract as confirm_or_decline_node) and wipe the flow layer. The graph
+    then continues into the intent router so the SAME message can be
+    interpreted as a fresh request ("esquece isso, quais horários com dr X?"
+    should not require a second turn).
+    """
+    fctx = state.get("flow_context") or {}
+    reservation_id = fctx.get("reservationId")
+    tools: list[dict] = []
+    if reservation_id:
+        try:
+            r = await _client(state).release_reservation(reservation_id)
+            tools = _log_tool(state, "release_reservation", {"id": reservation_id, "status": r.status})
+        except Exception:
+            # Best-effort: the reservation TTL is the safety net if release fails.
+            pass
+    return {
+        "active_flow": None,
+        "current_step": None,
+        "flow_context": None,
+        "flow_expires_at": None,
+        # Cross-turn pending confirmation belongs to the same abandoned process.
+        "pending_action": None,
+        "pending_expires_at": None,
+        "trace": _trace(state, "abandon_flow"),
+        **({"tool_calls": tools} if tools else {}),
+    }
+
+
+async def continue_flow_node(state: AgentState) -> dict:
+    """Resume an in-progress flow with information the patient just supplied.
+
+    Fires when flow_gate sees active_flow AND dialogue_act in
+    {"select_option", "continue_flow"}. Two jobs:
+
+    1) Translate select_option → concrete IDs by looking up the picked slot in
+       the flow_context.offered* arrays. This is the corref anchor — the LLM
+       never invents IDs; we resolve them deterministically from what we
+       ourselves offered on the prior turn.
+
+    2) Force the intent to the flow's home intent (SCHEDULE→schedule, etc.)
+       and bypass the low-confidence guardrail. The patient's message might be
+       just "opção 2" or "amanhã 15h", which the classifier could easily label
+       unknown/low-confidence — but WE know what they're doing because there's
+       an active flow.
+
+    After this node the graph re-enters the intent router, so the very same
+    turn ends in propose_cancel / propose_reschedule / propose_schedule with a
+    now-complete state.
+    """
+    flow = state.get("active_flow")
+    step = state.get("current_step")
+    fctx = state.get("flow_context") or {}
+    selected = state.get("selected_option")
+    dact = state.get("dialogue_act")
+
+    home_intent = {
+        "SCHEDULE": "schedule",
+        "CANCEL": "cancel",
+        "RESCHEDULE": "reschedule",
+    }.get(flow or "", "unknown")
+
+    updates: dict = {"intent": home_intent, "confidence": 1.0}
+
+    if dact == "select_option" and selected is not None and step == "AWAITING_APPOINTMENT_SELECTION":
+        match = next(
+            (o for o in fctx.get("offeredAppointments", []) if o.get("option") == selected),
+            None,
+        )
+        if match is None:
+            # Pick out of range — clarify without touching flow state so the
+            # patient can retry against the same list.
+            return {
+                "reply": "Não entendi qual opção você escolheu. Pode responder com o número da opção? 😊",
+                "trace": _trace(state, f"continue_flow:bad_pick({selected})"),
+            }
+        updates["target_event_id"] = match["appointmentId"]
+
+    # Regardless of the current step, if the flow already knows the appointment
+    # (either from a prior pick or from a single-appt path), carry it forward
+    # so list_my_appointments_node can narrow down again this turn.
+    if "target_event_id" not in updates and fctx.get("appointmentId"):
+        updates["target_event_id"] = fctx["appointmentId"]
+
+    updates["trace"] = _trace(state, f"continue_flow:{flow}:{step}:opt={selected}")
+    return updates
+
+
+async def flow_expired_notice_node(state: AgentState) -> dict:
+    """API told us on load that the flow layer was auto-cleared for expiry.
+
+    Reply plainly and stop — do NOT reinterpret the current message under the
+    (now-gone) context. The patient will restate what they need next turn.
+    """
+    return {
+        "reply": R.flow_expired(),
+        "trace": _trace(state, "flow_expired_notice"),
+    }
+
+
+async def pending_expired_notice_node(state: AgentState) -> dict:
+    """Same as flow_expired_notice_node but for the pending confirmation layer."""
+    return {
+        "reply": R.pending_expired(),
+        "trace": _trace(state, "pending_expired_notice"),
     }
 
 
