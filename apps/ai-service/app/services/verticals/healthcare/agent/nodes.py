@@ -3,6 +3,7 @@ update. No node composes free-form text; replies come from renderer functions.
 """
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta
 
 from app.database import get_pool
@@ -41,11 +42,19 @@ def _log_tool(state: AgentState, name: str, payload: dict) -> list[dict]:
 # ── 1. Intent classification ─────────────────────────────────────────────────
 
 async def classify_node(state: AgentState) -> dict:
+    pending = state.get("pending_action") or {}
     intent = await classify_intent(
         message=state["message"],
         history=state.get("history", []),
         api_key=state["api_key"],
         model=state.get("model", "gpt-4o-mini"),
+        # Point 2 §3.3: the classifier sees the structured flow snapshot, not
+        # just raw history — "a segunda", "com ele", "sim" are interpreted
+        # against the SAME persisted state the code will resolve them with.
+        flow=state.get("active_flow"),
+        step=state.get("current_step"),
+        flow_context=state.get("flow_context"),
+        pending_summary=pending.get("summary"),
     )
     return {
         "intent": intent.intent,
@@ -75,11 +84,30 @@ async def classify_node(state: AgentState) -> dict:
 async def safety_node(state: AgentState) -> dict:
     risk = state.get("risk", "none")
     if risk == "urgent":
+        # Point 2 §3.7: a clinical urgency interrupts whatever administrative
+        # process was in progress. Release any pre-reserved slot and wipe both
+        # state layers so the next turn doesn't resume a schedule/cancel flow
+        # on top of an emergency. The urgent reply itself is unchanged.
+        tools: list[dict] = []
+        reservation_id = _reservation_id_in_state(state)
+        if reservation_id:
+            try:
+                r = await _client(state).release_reservation(reservation_id)
+                tools = _log_tool(
+                    state, "release_reservation", {"id": reservation_id, "status": r.status}
+                )
+            except Exception:
+                # Best-effort: the reservation TTL is the safety net.
+                pass
         return {
             "reply": R.urgent_redirect(),
             "needs_handoff": True,
             "handoff_reason": "urgency",
+            "pending_action": None,
+            "pending_expires_at": None,
+            **_CLEAR_FLOW,
             "trace": _trace(state, "safety:urgent"),
+            **({"tool_calls": tools} if tools else {}),
         }
     if risk == "medical_advice":
         return {
@@ -138,6 +166,21 @@ async def resolve_doctor_node(state: AgentState) -> dict:
             "all_doctors_cache": all_docs,
             "trace": _trace(state, "resolve_doctor:by_specialty_none"),
         }
+
+    # Point 2: mid-flow the doctor may already be pinned in the persisted
+    # context (picked on a previous turn — possibly before a service restart).
+    # Recover it deterministically instead of asking again.
+    fctx = state.get("flow_context") or {}
+    if state.get("active_flow") == "SCHEDULE" and fctx.get("doctorId"):
+        pinned = next((d for d in all_docs if d.get("id") == fctx["doctorId"]), None)
+        if pinned is not None:
+            return {
+                "resolved_doctor": pinned,
+                "doctor_resolution": "exact",
+                "doctor_candidates": [],
+                "all_doctors_cache": all_docs,
+                "trace": _trace(state, "resolve_doctor:from_flow_context"),
+            }
 
     return {
         "resolved_doctor": None,
@@ -462,21 +505,92 @@ async def propose_schedule_node(state: AgentState) -> dict:
     date_iso = state.get("date_iso")
     time_brt = state.get("time_brt")
 
-    # Missing pieces — ask, don't guess.
+    client = _client(state)
+    # Progressive flow (Point 2): every missing piece becomes a persisted
+    # step, so the process survives new turns AND service restarts. The
+    # carried context only ever holds entities WE resolved — option numbers
+    # map to IDs via the persisted offered* arrays, never via the LLM.
+    fctx: dict = dict(state.get("flow_context") or {})
+
+    # Missing doctor → offer a numbered list and wait at AWAITING_DOCTOR.
     if doctor is None:
+        all_docs = state.get("all_doctors_cache") or await client.list_professionals()
+        if not all_docs:
+            return {
+                "reply": R.list_doctors([]),
+                "needs_handoff": True,
+                "handoff_reason": "no_professionals",
+                "trace": _trace(state, "propose_schedule:no_professionals"),
+            }
+        offered = [
+            {
+                "option": i + 1,
+                "doctorId": d["id"],
+                "doctorName": d["name"],
+                **({"specialty": d["specialty"]} if d.get("specialty") else {}),
+            }
+            for i, d in enumerate(all_docs[:10])
+        ]
+        new_ctx: dict = {"offeredDoctors": [
+            {k: v for k, v in o.items() if k in ("option", "doctorId", "doctorName")}
+            for o in offered
+        ]}
+        if date_iso:
+            new_ctx["requestedDate"] = date_iso
+        if time_brt:
+            new_ctx["requestedTime"] = time_brt
         return {
-            "reply": (
-                "Com qual médico você quer agendar? Posso listar os disponíveis. 😊"
-            ),
-            "trace": _trace(state, "propose_schedule:no_doctor"),
+            "reply": R.ask_which_doctor(offered),
+            "active_flow": "SCHEDULE",
+            "current_step": "AWAITING_DOCTOR",
+            "flow_context": new_ctx,
+            "trace": _trace(state, "propose_schedule:awaiting_doctor"),
+            "tool_calls": _log_tool(state, "list_professionals", {"count": len(all_docs)}),
         }
-    if not date_iso or not time_brt:
+
+    # Doctor known but no date → wait at AWAITING_DATE.
+    if not date_iso:
+        date_iso = fctx.get("requestedDate")
+    if not time_brt:
+        time_brt = fctx.get("requestedTime")
+    if not date_iso:
+        new_ctx = {"doctorId": doctor["id"], "doctorName": doctor["name"]}
+        if time_brt:
+            new_ctx["requestedTime"] = time_brt
         return {
-            "reply": (
-                f"Para agendar com {doctor['name']} preciso da data e do horário. "
-                "Quer que eu liste os horários disponíveis para alguma data?"
-            ),
-            "trace": _trace(state, "propose_schedule:incomplete"),
+            "reply": R.ask_date(doctor["name"]),
+            "active_flow": "SCHEDULE",
+            "current_step": "AWAITING_DATE",
+            "flow_context": new_ctx,
+            "trace": _trace(state, "propose_schedule:awaiting_date"),
+        }
+
+    # Doctor + date but no explicit time → offer the CURRENT slots for that
+    # date (fresh from the operational source) and wait at AWAITING_SLOT_SELECTION.
+    if not time_brt:
+        slots = await client.available_slots(date_iso, professional_id=doctor["id"])
+        if not slots:
+            return {
+                "reply": R.no_slots_on_date(doctor_name=doctor["name"], date_iso=date_iso),
+                "active_flow": "SCHEDULE",
+                "current_step": "AWAITING_DATE",
+                "flow_context": {"doctorId": doctor["id"], "doctorName": doctor["name"]},
+                "trace": _trace(state, "propose_schedule:no_slots_on_date"),
+                "tool_calls": _log_tool(state, "available_slots", {"date": date_iso, "count": 0}),
+            }
+        offered_slots = _offered_slots_from_iso(slots, doctor["id"])
+        return {
+            "reply": R.offer_slots(doctor_name=doctor["name"], date_iso=date_iso, offered=offered_slots),
+            "active_flow": "SCHEDULE",
+            "current_step": "AWAITING_SLOT_SELECTION",
+            "flow_context": {
+                "doctorId": doctor["id"],
+                "doctorName": doctor["name"],
+                "requestedDate": date_iso,
+                "offeredSlots": offered_slots,
+            },
+            "trace": _trace(state, "propose_schedule:awaiting_slot"),
+            "tool_calls": _log_tool(state, "available_slots", {"date": date_iso, "count": len(slots)}),
         }
 
     # Build pending action — confirmation will run it.
@@ -488,8 +602,6 @@ async def propose_schedule_node(state: AgentState) -> dict:
         }
 
     starts_iso_utc = brt_to_utc_iso(dt)
-
-    client = _client(state)
 
     # Refuse to commit anything when the doctor's GCal is disconnected — both
     # because the agenda can't be safely consulted AND because confirming would
@@ -554,11 +666,19 @@ async def propose_schedule_node(state: AgentState) -> dict:
             "requestedDate": date_iso,
             "requestedTime": time_brt,
             "reservationId": reservation_id,
-            "reservedUntil": reserved_until,
+            **({"reservedUntil": reserved_until} if reserved_until else {}),
         },
         "trace": _trace(state, "propose_schedule:reserved"),
         "tool_calls": _log_tool(state, "reserve_event", {"id": reservation_id}),
     }
+
+
+def _offered_slots_from_iso(slots_iso: list[str], doctor_id: str) -> list[dict]:
+    """Shape ISO-UTC slot strings into the OfferedSlotDto contract."""
+    return [
+        {"option": i + 1, "start": s, "doctorId": doctor_id}
+        for i, s in enumerate(slots_iso[:8])
+    ]
 
 
 # Flow-layer clear helper. Every terminal-outcome path (success, decline,
@@ -625,6 +745,28 @@ async def apply_pending_node(state: AgentState) -> dict:
                 "trace": _trace(state, "apply:schedule_conflict"),
                 "tool_calls": _log_tool(state, tool_name, {"status": r.status, "reason": "conflict"}),
             }
+        if r.status == 404:
+            # Reservation row is gone (expired sweep, manual cleanup). Never
+            # claim success — tell the patient the slot must be re-checked.
+            return {
+                "pending_action": None,
+                **_CLEAR_FLOW,
+                "reply": R.schedule_conflict(date_iso=payload["date_iso"], alt_slots_iso=None),
+                "trace": _trace(state, "apply:schedule_reservation_gone"),
+                "tool_calls": _log_tool(state, tool_name, {"status": 404}),
+            }
+        if r.status in (401, 403):
+            # Auth/tenant failure between services is an ops problem, not a
+            # patient problem — controlled reply + handoff, nothing confirmed.
+            return {
+                "pending_action": None,
+                **_CLEAR_FLOW,
+                "reply": R.schedule_generic_error(),
+                "needs_handoff": True,
+                "handoff_reason": "backend_auth_error",
+                "trace": _trace(state, f"apply:schedule_auth_error({r.status})"),
+                "tool_calls": _log_tool(state, tool_name, {"status": r.status}),
+            }
         if "passado" in body:
             return {
                 "pending_action": None,
@@ -636,6 +778,8 @@ async def apply_pending_node(state: AgentState) -> dict:
             "pending_action": None,
             **_CLEAR_FLOW,
             "reply": R.schedule_generic_error(),
+            "needs_handoff": True,
+            "handoff_reason": "backend_error",
             "trace": _trace(state, f"apply:schedule_error({r.status})"),
             "tool_calls": _log_tool(state, tool_name, {"status": r.status}),
         }
@@ -652,17 +796,31 @@ async def apply_pending_node(state: AgentState) -> dict:
                 "tool_calls": _log_tool(state, "delete_event", {"id": payload["event_id"]}),
             }
         if r.status == 404:
+            # Already absent — different from "couldn't cancel": nothing to do.
             return {
                 "pending_action": None,
                 **_CLEAR_FLOW,
                 "reply": R.cancel_not_found(),
                 "trace": _trace(state, "apply:cancel_not_found"),
             }
+        if r.status in (401, 403):
+            return {
+                "pending_action": None,
+                **_CLEAR_FLOW,
+                "reply": R.schedule_generic_error(),
+                "needs_handoff": True,
+                "handoff_reason": "backend_auth_error",
+                "trace": _trace(state, f"apply:cancel_auth_error({r.status})"),
+                "tool_calls": _log_tool(state, "delete_event", {"status": r.status}),
+            }
         return {
             "pending_action": None,
             **_CLEAR_FLOW,
             "reply": R.schedule_generic_error(),
+            "needs_handoff": True,
+            "handoff_reason": "backend_error",
             "trace": _trace(state, f"apply:cancel_error({r.status})"),
+            "tool_calls": _log_tool(state, "delete_event", {"status": r.status}),
         }
 
     if kind == "reschedule":
@@ -685,11 +843,31 @@ async def apply_pending_node(state: AgentState) -> dict:
                 "reply": R.reschedule_conflict(),
                 "trace": _trace(state, "apply:reschedule_conflict"),
             }
+        if r.status == 404:
+            return {
+                "pending_action": None,
+                **_CLEAR_FLOW,
+                "reply": R.cancel_not_found(),
+                "trace": _trace(state, "apply:reschedule_not_found"),
+            }
+        if r.status in (401, 403):
+            return {
+                "pending_action": None,
+                **_CLEAR_FLOW,
+                "reply": R.schedule_generic_error(),
+                "needs_handoff": True,
+                "handoff_reason": "backend_auth_error",
+                "trace": _trace(state, f"apply:reschedule_auth_error({r.status})"),
+                "tool_calls": _log_tool(state, "update_event", {"status": r.status}),
+            }
         return {
             "pending_action": None,
             **_CLEAR_FLOW,
             "reply": R.schedule_generic_error(),
+            "needs_handoff": True,
+            "handoff_reason": "backend_error",
             "trace": _trace(state, f"apply:reschedule_error({r.status})"),
+            "tool_calls": _log_tool(state, "update_event", {"status": r.status}),
         }
 
     return {
@@ -874,8 +1052,7 @@ async def abandon_flow_node(state: AgentState) -> dict:
     interpreted as a fresh request ("esquece isso, quais horários com dr X?"
     should not require a second turn).
     """
-    fctx = state.get("flow_context") or {}
-    reservation_id = fctx.get("reservationId")
+    reservation_id = _reservation_id_in_state(state)
     tools: list[dict] = []
     if reservation_id:
         try:
@@ -884,7 +1061,8 @@ async def abandon_flow_node(state: AgentState) -> dict:
         except Exception:
             # Best-effort: the reservation TTL is the safety net if release fails.
             pass
-    return {
+
+    updates: dict = {
         "active_flow": None,
         "current_step": None,
         "flow_context": None,
@@ -895,6 +1073,26 @@ async def abandon_flow_node(state: AgentState) -> dict:
         "trace": _trace(state, "abandon_flow"),
         **({"tool_calls": tools} if tools else {}),
     }
+
+    # Decide whether the SAME message carries a fresh request worth routing.
+    #  - dialogue_act == "new_intent": explicit flow switch ("na verdade quero
+    #    remarcar") — always continue into the router with the new intent.
+    #  - dialogue_act == "abandon_flow": only continue when the message also
+    #    names something actionable ("esquece isso, quais horários do dr X?").
+    #    A bare abandon — or an ambiguous "cancela isso", which refers to the
+    #    PROCESS, not to an existing appointment — terminates with a plain
+    #    acknowledgement instead of accidentally starting a cancel flow.
+    intent = state.get("intent", "unknown")
+    dact = state.get("dialogue_act", "abandon_flow")
+    passthrough_intents = {
+        "schedule", "reschedule", "availability_query", "list_doctors",
+        "list_my_appointments", "clinic_info", "pricing_query", "clinic_hours",
+        "clinic_address", "clinic_contact", "clinic_insurances", "clinic_payment",
+    }
+    if dact != "new_intent" and intent not in passthrough_intents:
+        updates["reply"] = R.flow_abandoned()
+        updates["trace"] = _trace(state, "abandon_flow:terminal")
+    return updates
 
 
 async def continue_flow_node(state: AgentState) -> dict:
@@ -920,7 +1118,7 @@ async def continue_flow_node(state: AgentState) -> dict:
     """
     flow = state.get("active_flow")
     step = state.get("current_step")
-    fctx = state.get("flow_context") or {}
+    fctx = dict(state.get("flow_context") or {})
     selected = state.get("selected_option")
     dact = state.get("dialogue_act")
 
@@ -932,6 +1130,125 @@ async def continue_flow_node(state: AgentState) -> dict:
 
     updates: dict = {"intent": home_intent, "confidence": 1.0}
 
+    # ── SCHEDULE / AWAITING_DOCTOR ──────────────────────────────────────────
+    if flow == "SCHEDULE" and step == "AWAITING_DOCTOR":
+        offered = fctx.get("offeredDoctors", [])
+        picked: dict | None = None
+
+        if dact == "select_option" and selected is not None:
+            picked = next((o for o in offered if o.get("option") == selected), None)
+            if picked is None:
+                return {
+                    "reply": R.option_out_of_range(),
+                    "trace": _trace(state, f"continue_flow:doctor_bad_pick({selected})"),
+                }
+        elif not state.get("doctor_name_raw"):
+            # No number, no name — maybe a pronoun ("com ele", "pode ser ela").
+            # Resolve DETERMINISTICALLY against the structured offers; if the
+            # pronoun doesn't single out one candidate, ask instead of guessing.
+            pronoun_gender = _pronoun_gender_in(state.get("message", ""))
+            if pronoun_gender is not None:
+                candidates = [
+                    o for o in offered
+                    if _doctor_gender_from_name(o.get("doctorName", "")) == pronoun_gender
+                ]
+                if len(candidates) == 1:
+                    picked = candidates[0]
+                else:
+                    return {
+                        "reply": R.pronoun_ambiguous(offered),
+                        "trace": _trace(state, "continue_flow:pronoun_ambiguous"),
+                    }
+
+        if picked is not None:
+            # Advance: pin the REAL id from the persisted offer into the flow
+            # context. resolve_doctor_node recovers it from there.
+            updates["flow_context"] = {
+                **{k: v for k, v in fctx.items() if k != "offeredDoctors"},
+                "doctorId": picked["doctorId"],
+                "doctorName": picked["doctorName"],
+            }
+            updates["doctor_name_raw"] = None
+        # else: patient typed a name — resolve_doctor_node matches it strictly
+        # against the live professional list (never a fuzzy LLM pick).
+
+    # ── SCHEDULE / AWAITING_DATE — date comes via classifier's date_iso ─────
+    if flow == "SCHEDULE" and step == "AWAITING_DATE":
+        if not state.get("date_iso") and not fctx.get("requestedDate"):
+            return {
+                "reply": R.ask_date(fctx.get("doctorName") or "o médico"),
+                "trace": _trace(state, "continue_flow:date_still_missing"),
+            }
+
+    # ── SCHEDULE / AWAITING_SLOT_SELECTION ──────────────────────────────────
+    if flow == "SCHEDULE" and step == "AWAITING_SLOT_SELECTION":
+        offered = fctx.get("offeredSlots", [])
+        slot: dict | None = None
+
+        if dact == "select_option" and selected is not None:
+            slot = next((o for o in offered if o.get("option") == selected), None)
+            if slot is None:
+                return {
+                    "reply": R.option_out_of_range(),
+                    "trace": _trace(state, f"continue_flow:slot_bad_pick({selected})"),
+                }
+        elif state.get("time_brt"):
+            # Patient answered with a clock time — accept it only if it maps to
+            # one of the offered slots; otherwise re-ask against the real list.
+            slot = next(
+                (o for o in offered if _slot_time_brt(o.get("start", "")) == state["time_brt"]),
+                None,
+            )
+            if slot is None and offered:
+                return {
+                    "reply": R.offer_slots(
+                        doctor_name=fctx.get("doctorName", ""),
+                        date_iso=fctx.get("requestedDate", ""),
+                        offered=offered,
+                    ),
+                    "trace": _trace(state, "continue_flow:time_not_in_offer"),
+                }
+
+        if slot is not None:
+            # Revalidate at the operational source BEFORE reserving — the offer
+            # list is a snapshot, not a hold. If the slot vanished, refresh the
+            # offer and stay at this step (never reuse a stale list silently).
+            client = _client(state)
+            doctor_id = fctx.get("doctorId") or slot.get("doctorId")
+            slot_date_iso, slot_time_brt = _slot_date_time_brt(slot["start"])
+            fresh = await client.available_slots(slot_date_iso, professional_id=doctor_id)
+            if slot["start"] not in fresh:
+                new_offered = _offered_slots_from_iso(fresh, doctor_id)
+                if new_offered:
+                    return {
+                        "reply": R.slot_no_longer_available(offered=new_offered),
+                        "flow_context": {**fctx, "offeredSlots": new_offered},
+                        "trace": _trace(state, "continue_flow:slot_gone_refreshed"),
+                        "tool_calls": _log_tool(
+                            state, "available_slots", {"date": slot_date_iso, "count": len(fresh)}
+                        ),
+                    }
+                return {
+                    "reply": R.slot_no_longer_available(offered=None),
+                    "flow_context": {
+                        k: v for k, v in fctx.items() if k not in ("offeredSlots",)
+                    },
+                    "current_step": "AWAITING_DATE",
+                    "trace": _trace(state, "continue_flow:slot_gone_no_alts"),
+                    "tool_calls": _log_tool(
+                        state, "available_slots", {"date": slot_date_iso, "count": 0}
+                    ),
+                }
+            # Slot confirmed available — inject the STRUCTURED date/time so
+            # propose_schedule_node reserves exactly what we offered.
+            updates["date_iso"] = slot_date_iso
+            updates["time_brt"] = slot_time_brt
+            updates["flow_context"] = {**fctx, "selectedOption": slot.get("option")}
+            updates["tool_calls"] = _log_tool(
+                state, "available_slots", {"date": slot_date_iso, "revalidated": True}
+            )
+
+    # ── CANCEL / RESCHEDULE — appointment selection (unchanged behavior) ────
     if dact == "select_option" and selected is not None and step == "AWAITING_APPOINTMENT_SELECTION":
         match = next(
             (o for o in fctx.get("offeredAppointments", []) if o.get("option") == selected),
@@ -941,7 +1258,7 @@ async def continue_flow_node(state: AgentState) -> dict:
             # Pick out of range — clarify without touching flow state so the
             # patient can retry against the same list.
             return {
-                "reply": "Não entendi qual opção você escolheu. Pode responder com o número da opção? 😊",
+                "reply": R.option_out_of_range(),
                 "trace": _trace(state, f"continue_flow:bad_pick({selected})"),
             }
         updates["target_event_id"] = match["appointmentId"]
@@ -1011,6 +1328,54 @@ def _client(state: AgentState) -> BackendClient:
     return BackendClient(tenant_id=state["tenant_id"], contact_id=state["contact_id"])
 
 
+def _reservation_id_in_state(state: AgentState) -> str | None:
+    """Find a pre-reservation id anywhere in the cross-turn state."""
+    fctx = state.get("flow_context") or {}
+    if fctx.get("reservationId"):
+        return fctx["reservationId"]
+    pending = state.get("pending_action") or {}
+    return (pending.get("payload") or {}).get("reservation_id")
+
+
+_PRONOUN_MASC_RE = re.compile(r"\b(com\s+)?(ele|dele|nele)\b", re.IGNORECASE)
+_PRONOUN_FEM_RE = re.compile(r"\b(com\s+)?(ela|dela|nela)\b", re.IGNORECASE)
+
+
+def _pronoun_gender_in(message: str) -> str | None:
+    """'m' / 'f' when the message refers to a person by pronoun, else None."""
+    masc = bool(_PRONOUN_MASC_RE.search(message))
+    fem = bool(_PRONOUN_FEM_RE.search(message))
+    if masc and not fem:
+        return "m"
+    if fem and not masc:
+        return "f"
+    return None
+
+
+def _doctor_gender_from_name(name: str) -> str | None:
+    """Infer gender from the honorific ('Dr.' vs 'Dra.') — the only signal we
+    trust. Names without an honorific return None and never match a pronoun."""
+    low = name.strip().lower()
+    if low.startswith("dra.") or low.startswith("dra ") or low.startswith("doutora "):
+        return "f"
+    if low.startswith("dr.") or low.startswith("dr ") or low.startswith("doutor "):
+        return "m"
+    return None
+
+
+def _slot_date_time_brt(start_iso_utc: str) -> tuple[str, str]:
+    """ISO-UTC slot start → (YYYY-MM-DD, HH:MM) in BRT wall clock."""
+    dt = datetime.fromisoformat(start_iso_utc.replace("Z", "+00:00")).astimezone(TZ)
+    return dt.strftime("%Y-%m-%d"), dt.strftime("%H:%M")
+
+
+def _slot_time_brt(start_iso_utc: str) -> str:
+    try:
+        return _slot_date_time_brt(start_iso_utc)[1]
+    except Exception:
+        return ""
+
+
 async def _handle_schedule_conflict(
     state: AgentState, client: BackendClient, doctor: dict, date_iso: str
 ) -> dict:
@@ -1021,8 +1386,20 @@ async def _handle_schedule_conflict(
     """
     same_day = await client.available_slots(date_iso, professional_id=doctor["id"])
     if same_day:
+        # Keep the SCHEDULE flow alive at slot selection with a FRESH offer
+        # list — never let the patient pick from the stale one that still
+        # contains the now-taken slot.
+        offered_slots = _offered_slots_from_iso(same_day, doctor["id"])
         return {
             "reply": R.schedule_conflict(date_iso=date_iso, alt_slots_iso=same_day),
+            "active_flow": "SCHEDULE",
+            "current_step": "AWAITING_SLOT_SELECTION",
+            "flow_context": {
+                "doctorId": doctor["id"],
+                "doctorName": doctor["name"],
+                "requestedDate": date_iso,
+                "offeredSlots": offered_slots,
+            },
             "trace": _trace(state, "propose_schedule:conflict_same_day_alts"),
             "tool_calls": _log_tool(state, "available_slots", {"date": date_iso, "count": len(same_day)}),
         }
@@ -1030,10 +1407,19 @@ async def _handle_schedule_conflict(
     nxt_date = (nxt or {}).get("date")
     nxt_slots = (nxt or {}).get("slots") or []
     if nxt_date and nxt_slots:
+        offered_slots = _offered_slots_from_iso(nxt_slots, doctor["id"])
         return {
             "reply": R.schedule_conflict_next_date(
                 doctor_name=doctor["name"], next_date_iso=nxt_date, slots_iso=nxt_slots,
             ),
+            "active_flow": "SCHEDULE",
+            "current_step": "AWAITING_SLOT_SELECTION",
+            "flow_context": {
+                "doctorId": doctor["id"],
+                "doctorName": doctor["name"],
+                "requestedDate": nxt_date,
+                "offeredSlots": offered_slots,
+            },
             "trace": _trace(state, "propose_schedule:conflict_next_date"),
             "tool_calls": _log_tool(state, "next_available", {"date": nxt_date}),
         }
@@ -1041,5 +1427,6 @@ async def _handle_schedule_conflict(
         "reply": R.schedule_no_alternatives(doctor_name=doctor["name"]),
         "needs_handoff": True,
         "handoff_reason": "schedule_no_alternatives",
+        **_CLEAR_FLOW,
         "trace": _trace(state, "propose_schedule:no_alternatives"),
     }

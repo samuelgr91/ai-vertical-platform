@@ -8,15 +8,17 @@ config({
   path: resolve(process.cwd(), '../../.env'),
 });
 
-const databaseUrl = process.env.DATABASE_URL;
-
-if (!databaseUrl) {
-  throw new Error('DATABASE_URL não foi carregada. Verifique o caminho do .env.');
+// Resolved lazily (inside the constructor) so that merely importing a service
+// that depends on PrismaService — e.g. a unit test that swaps in a mock —
+// never crashes on a missing DATABASE_URL. Real app startup still fails fast:
+// Nest instantiates PrismaService while building the module graph.
+function buildAdapter(): PrismaPg {
+  const databaseUrl = process.env.DATABASE_URL;
+  if (!databaseUrl) {
+    throw new Error('DATABASE_URL não foi carregada. Verifique o caminho do .env.');
+  }
+  return new PrismaPg({ connectionString: databaseUrl });
 }
-
-const adapter = new PrismaPg({
-  connectionString: databaseUrl,
-});
 
 @Injectable()
 export class PrismaService
@@ -24,7 +26,7 @@ export class PrismaService
   implements OnModuleInit, OnModuleDestroy
 {
   constructor() {
-    super({ adapter });
+    super({ adapter: buildAdapter() });
   }
 
   async onModuleInit() {

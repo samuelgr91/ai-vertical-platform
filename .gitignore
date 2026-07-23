@@ -24,7 +24,8 @@ venv
 
 postgres-data
 redis-data
-storage
+# Data directory at repo root only — must NOT match apps/api/src/storage (source code)
+/storage/
 
 # Uploaded files (keep directory tracked via .gitkeep)
 apps/api/uploads/**

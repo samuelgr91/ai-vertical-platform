@@ -295,6 +295,52 @@ Responda APENAS com o JSON conforme o schema.
 """
 
 
+def _flow_state_prompt(
+    flow: str | None,
+    step: str | None,
+    flow_context: dict | None,
+    pending_summary: str | None,
+) -> str:
+    """Structured snapshot of the in-progress flow for the classifier.
+
+    The classifier must not depend on raw chat history alone to interpret
+    "a segunda", "com ele", "sim" — this block gives it the SAME structured
+    state the state machine will use, so dialogue_act/selected_option come out
+    consistent with what the code can actually resolve. It carries option
+    numbers and display names only — never raw IDs, which the LLM has no
+    business echoing back.
+    """
+    if not flow:
+        return "Nenhum fluxo em andamento no momento."
+    ctx = flow_context or {}
+    lines = [f"FLUXO EM ANDAMENTO: {flow} — etapa atual: {step or '?'}."]
+    if ctx.get("doctorName"):
+        lines.append(f"Médico já escolhido: {ctx['doctorName']}.")
+    if ctx.get("requestedDate"):
+        lines.append(f"Data já informada: {ctx['requestedDate']}.")
+    offered_doctors = ctx.get("offeredDoctors") or []
+    if offered_doctors:
+        opts = "; ".join(f"{o.get('option')}. {o.get('doctorName')}" for o in offered_doctors)
+        lines.append(f"Opções de médicos oferecidas ao paciente: {opts}.")
+    offered_slots = ctx.get("offeredSlots") or []
+    if offered_slots:
+        opts = "; ".join(f"{o.get('option')}. {o.get('start')}" for o in offered_slots)
+        lines.append(f"Opções de horários oferecidas (UTC): {opts}.")
+    offered_appts = ctx.get("offeredAppointments") or []
+    if offered_appts:
+        opts = "; ".join(f"{o.get('option')}. {o.get('starts')}" for o in offered_appts)
+        lines.append(f"Opções de consultas oferecidas (UTC): {opts}.")
+    if pending_summary:
+        lines.append(f"Ação aguardando confirmação sim/não: \"{pending_summary}\"")
+    lines.append(
+        "Se a mensagem do paciente responde ao que a etapa atual pergunta "
+        "(um número de opção, um nome dentre as opções, uma data, um horário), "
+        "use dialogue_act=select_option (com selected_option) ou continue_flow. "
+        "NÃO invente números de opção que o paciente não disse."
+    )
+    return "\n".join(lines)
+
+
 def build_classifier(api_key: str, model: str = "gpt-4o-mini") -> ChatOpenAI:
     llm = ChatOpenAI(model=model, api_key=api_key, temperature=0.0)
     return llm.with_structured_output(IntentResult)
@@ -306,9 +352,17 @@ async def classify_intent(
     history: list[dict],
     api_key: str,
     model: str = "gpt-4o-mini",
+    flow: str | None = None,
+    step: str | None = None,
+    flow_context: dict | None = None,
+    pending_summary: str | None = None,
 ) -> IntentResult:
     classifier = build_classifier(api_key, model)
-    system = SystemMessage(content=_SYSTEM_TEMPLATE.format(date_context=date_context_prompt()))
+    system_content = _SYSTEM_TEMPLATE.format(date_context=date_context_prompt())
+    system_content += "\n\nEstado estruturado da conversa:\n" + _flow_state_prompt(
+        flow, step, flow_context, pending_summary
+    )
+    system = SystemMessage(content=system_content)
     messages: list = [system]
     for h in history[-6:]:
         role = h.get("role", "user")

@@ -66,6 +66,22 @@ def _flow_gate(state: AgentState) -> str:
         intent = state.get("intent", "unknown")
         if intent in ("confirm", "decline"):
             return "route_by_intent"
+        # Explicit flow switch ("na verdade quero remarcar" while cancelling):
+        # the old flow's resources must be released and its state cleared
+        # BEFORE the new admin flow starts — two incompatible administrative
+        # flows must never coexist. abandon_flow_node does release+clear and
+        # then falls through to the intent router with this same message.
+        home_intent = {
+            "SCHEDULE": "schedule",
+            "CANCEL": "cancel",
+            "RESCHEDULE": "reschedule",
+        }.get(state.get("active_flow") or "", "")
+        if (
+            act == "new_intent"
+            and intent in ("schedule", "cancel", "reschedule")
+            and intent != home_intent
+        ):
+            return "abandon_flow"
         if act in ("select_option", "continue_flow"):
             return "continue_flow"
     return "route_by_intent"
@@ -181,7 +197,13 @@ def build_graph():
     )
     # After abandoning, the SAME message goes through the intent router so a
     # combined "esquece isso, quais horários com dr X?" is handled in one turn.
-    g.add_edge("abandon_flow", "ROUTER_PROXY")
+    # But a pure abandon ("deixa pra lá") already produced its reply inside
+    # abandon_flow_node — terminate instead of re-interpreting the message.
+    g.add_conditional_edges(
+        "abandon_flow",
+        lambda s: "END" if s.get("reply") else "route_by_intent",
+        {"END": END, "route_by_intent": "ROUTER_PROXY"},
+    )
     # continue_flow may terminate early (bad option pick → clarification reply);
     # in that case skip the router. Otherwise route into intent handling with
     # the entities it just injected.

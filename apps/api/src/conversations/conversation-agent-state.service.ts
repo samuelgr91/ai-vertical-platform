@@ -1,4 +1,5 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { EventsService } from '../events/events.service';
 import { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 
@@ -24,6 +25,26 @@ export const AGENT_STEPS = [
   'AWAITING_CONFIRMATION',
 ] as const;
 export type AgentStep = (typeof AGENT_STEPS)[number];
+
+// Which steps make sense inside each flow. A CANCEL flow never waits for a
+// doctor pick; a SCHEDULE flow never waits for an appointment pick.
+const VALID_STEPS_PER_FLOW: Record<AgentFlow, readonly AgentStep[]> = {
+  SCHEDULE: [
+    'AWAITING_DOCTOR',
+    'AWAITING_DATE',
+    'AWAITING_TIME',
+    'AWAITING_SLOT_SELECTION',
+    'AWAITING_CONFIRMATION',
+  ],
+  CANCEL: ['AWAITING_APPOINTMENT_SELECTION', 'AWAITING_CONFIRMATION'],
+  RESCHEDULE: [
+    'AWAITING_APPOINTMENT_SELECTION',
+    'AWAITING_DATE',
+    'AWAITING_TIME',
+    'AWAITING_SLOT_SELECTION',
+    'AWAITING_CONFIRMATION',
+  ],
+};
 
 // Structured slice the agent is allowed to carry across turns. Keeping the
 // shape explicit prevents nodes from smuggling clinical data into a JSON
@@ -91,7 +112,12 @@ export interface UpsertAgentStateInput {
 
 @Injectable()
 export class ConversationAgentStateService {
-  constructor(private readonly prisma: PrismaService) {}
+  private readonly logger = new Logger(ConversationAgentStateService.name);
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly eventsService: EventsService,
+  ) {}
 
   // ── Pending-action API (Point 1 — unchanged surface) ─────────────────────
 
@@ -120,14 +146,21 @@ export class ConversationAgentStateService {
     const row = await this.prisma.conversationAgentState.findUnique({ where: { conversationId } });
     if (!row) return; // idempotent no-op
 
-    const flowStillActive = row.flow !== null || row.step !== null || row.context !== null;
-    if (flowStillActive) {
+    // A flow parked at AWAITING_CONFIRMATION exists only to interpret the
+    // "sim/não" for the pending action being removed here. Without that
+    // pending, the step is semantically broken — clear the flow layer too
+    // instead of leaving flow=X/step=AWAITING_CONFIRMATION/pending=null.
+    const flowStillValid =
+      (row.flow !== null || row.step !== null || row.context !== null) &&
+      row.step !== 'AWAITING_CONFIRMATION';
+
+    if (flowStillValid) {
       await this.prisma.conversationAgentState.update({
         where: { conversationId },
         data: { pendingAction: Prisma.JsonNull, expiresAt: null },
       });
     } else {
-      // Row would be completely empty — clean up.
+      // Row would be empty or semantically invalid — clean up entirely.
       await this.prisma.conversationAgentState.delete({ where: { conversationId } });
     }
   }
@@ -147,9 +180,22 @@ export class ConversationAgentStateService {
     if (!row) return this._emptyResponse(conversationId);
 
     const pendingExpired = this._isExpired(row.expiresAt);
-    const flowExpired = this._isExpired(row.flowExpiresAt);
+    // Coherence rule (Point 2): a flow parked at AWAITING_CONFIRMATION cannot
+    // survive its pending action — the step's whole meaning is "waiting for
+    // the sim/não of that action". When the pending expires, the flow layer
+    // expires with it, otherwise the next read would resume a flow that has
+    // nothing to confirm.
+    const flowExpired =
+      this._isExpired(row.flowExpiresAt) ||
+      (pendingExpired && row.step === 'AWAITING_CONFIRMATION');
 
     if (pendingExpired || flowExpired) {
+      // Free the pre-reserved slot tied to the expired confirmation. The
+      // reservation's own TTL (aligned with expiresAt) already guarantees the
+      // slot returns to the pool; the explicit release just makes it prompt.
+      if (pendingExpired) {
+        await this._releaseReservationIfAny(tenantId, row.pendingAction);
+      }
       const wouldBeEmpty =
         (pendingExpired || row.pendingAction === null) &&
         (flowExpired || (row.flow === null && row.step === null && row.context === null));
@@ -193,6 +239,14 @@ export class ConversationAgentStateService {
   ): Promise<AgentStateResponse> {
     await this._assertConversationBelongsToTenant(tenantId, conversationId);
 
+    // Validate the state the row will END UP in (existing row + this partial
+    // update), not just the incoming fields — an individually harmless PATCH
+    // can still produce an impossible combination.
+    const existing = await this.prisma.conversationAgentState.findUnique({
+      where: { conversationId },
+    });
+    this._assertValidMergedState(existing, input);
+
     const createData: Prisma.ConversationAgentStateCreateInput = {
       conversation: { connect: { id: conversationId } },
       tenant: { connect: { id: tenantId } },
@@ -231,6 +285,134 @@ export class ConversationAgentStateService {
   }
 
   // ── internals ────────────────────────────────────────────────────────────
+
+  /**
+   * Domain invariants for the flow layer (Point 2 §3.9). Applied to the
+   * MERGED result of `existing row + partial input`. Violations are the
+   * caller's bug — reject with 400 instead of persisting an impossible state.
+   */
+  private _assertValidMergedState(
+    existing: {
+      pendingAction: Prisma.JsonValue | null;
+      expiresAt: Date | null;
+      flow: string | null;
+      step: string | null;
+      context: Prisma.JsonValue | null;
+      flowExpiresAt: Date | null;
+    } | null,
+    input: UpsertAgentStateInput,
+  ): void {
+    const merged = {
+      pendingAction:
+        input.pendingAction !== undefined
+          ? input.pendingAction
+          : ((existing?.pendingAction as unknown as PendingActionPayload | null) ?? null),
+      flow: input.flow !== undefined ? input.flow : ((existing?.flow as AgentFlow | null) ?? null),
+      step: input.step !== undefined ? input.step : ((existing?.step as AgentStep | null) ?? null),
+      context:
+        input.context !== undefined
+          ? input.context
+          : ((existing?.context as unknown as AgentFlowContext | null) ?? null),
+      flowExpiresAt:
+        input.flowExpiresAt !== undefined ? input.flowExpiresAt : (existing?.flowExpiresAt ?? null),
+    };
+
+    const fail = (reason: string): never => {
+      throw new BadRequestException(`Estado de fluxo inválido: ${reason}`);
+    };
+
+    if (merged.flow === null) {
+      if (merged.step !== null) fail('step exige um flow ativo');
+      if (merged.flowExpiresAt !== null) fail('flowExpiresAt exige um flow ativo');
+      if (merged.context !== null) fail('context exige um flow ativo');
+      return;
+    }
+
+    if (!AGENT_FLOWS.includes(merged.flow)) fail(`flow desconhecido '${merged.flow}'`);
+    if (merged.step === null) fail('flow ativo exige um step');
+    const validSteps = VALID_STEPS_PER_FLOW[merged.flow];
+    if (!validSteps.includes(merged.step!)) {
+      fail(`step '${merged.step}' não pertence ao flow '${merged.flow}'`);
+    }
+    if (merged.flowExpiresAt === null) fail('flow ativo exige flowExpiresAt');
+
+    const ctx = merged.context ?? {};
+    switch (merged.step) {
+      case 'AWAITING_DOCTOR':
+        if (!Array.isArray(ctx.offeredDoctors) || ctx.offeredDoctors.length === 0) {
+          fail('AWAITING_DOCTOR exige offeredDoctors não-vazio');
+        }
+        break;
+      case 'AWAITING_DATE':
+      case 'AWAITING_TIME':
+        if (merged.flow === 'SCHEDULE' && !ctx.doctorId) {
+          fail(`${merged.step} em SCHEDULE exige doctorId no contexto`);
+        }
+        if (merged.flow === 'RESCHEDULE' && !ctx.appointmentId) {
+          fail(`${merged.step} em RESCHEDULE exige appointmentId no contexto`);
+        }
+        break;
+      case 'AWAITING_SLOT_SELECTION':
+        if (!Array.isArray(ctx.offeredSlots) || ctx.offeredSlots.length === 0) {
+          fail('AWAITING_SLOT_SELECTION exige offeredSlots não-vazio');
+        }
+        break;
+      case 'AWAITING_APPOINTMENT_SELECTION':
+        if (!Array.isArray(ctx.offeredAppointments) || ctx.offeredAppointments.length === 0) {
+          fail('AWAITING_APPOINTMENT_SELECTION exige offeredAppointments não-vazio');
+        }
+        break;
+      case 'AWAITING_CONFIRMATION': {
+        if (!merged.pendingAction) {
+          fail('AWAITING_CONFIRMATION exige uma pendingAction');
+        }
+        const pending = merged.pendingAction as PendingActionPayload;
+        if (pending.kind === 'schedule') {
+          const reservationRef =
+            ctx.reservationId ?? (pending.payload?.reservation_id as string | undefined);
+          if (!reservationRef) {
+            fail('AWAITING_CONFIRMATION de schedule exige a referência da reserva');
+          }
+        }
+        break;
+      }
+    }
+
+    // A selected option, when recorded, must point at something we offered.
+    if (ctx.selectedOption !== undefined) {
+      const pools = [ctx.offeredDoctors, ctx.offeredSlots, ctx.offeredAppointments]
+        .filter((arr): arr is Array<{ option: number }> => Array.isArray(arr))
+        .flat();
+      if (pools.length > 0 && !pools.some((o) => o.option === ctx.selectedOption)) {
+        fail(`selectedOption ${ctx.selectedOption} não existe nas opções oferecidas`);
+      }
+    }
+  }
+
+  /**
+   * Best-effort release of the pre-reservation referenced by an (expired)
+   * schedule pending action. Errors are logged, never propagated — the
+   * reservation TTL in EventsService is the hard guarantee; this is hygiene.
+   */
+  private async _releaseReservationIfAny(
+    tenantId: string,
+    pendingAction: Prisma.JsonValue | null,
+  ): Promise<void> {
+    const pending = pendingAction as unknown as PendingActionPayload | null;
+    if (!pending || pending.kind !== 'schedule') return;
+    const reservationId = pending.payload?.reservation_id as string | undefined;
+    if (!reservationId) return;
+    try {
+      await this.eventsService.releaseReservation(tenantId, reservationId);
+    } catch (err) {
+      // NotFound/BadRequest = reservation already gone or already confirmed —
+      // nothing to free. Anything else is logged for ops but must not block
+      // the state read.
+      this.logger.warn(
+        `Falha ao liberar reserva ${reservationId} de pending expirado: ${String(err)}`,
+      );
+    }
+  }
 
   private async _assertConversationBelongsToTenant(tenantId: string, conversationId: string) {
     const conv = await this.prisma.conversation.findFirst({
