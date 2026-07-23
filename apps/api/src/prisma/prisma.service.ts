@@ -15,7 +15,9 @@ config({
 function buildAdapter(): PrismaPg {
   const databaseUrl = process.env.DATABASE_URL;
   if (!databaseUrl) {
-    throw new Error('DATABASE_URL não foi carregada. Verifique o caminho do .env.');
+    throw new Error(
+      'DATABASE_URL não foi carregada. Verifique o caminho do .env.',
+    );
   }
   return new PrismaPg({ connectionString: databaseUrl });
 }

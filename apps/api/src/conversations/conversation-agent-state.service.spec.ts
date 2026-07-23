@@ -85,8 +85,7 @@ function makePrismaMock(opts: {
     // Symbols — no plain string keys. Real user payloads always have string
     // keys, so the disambiguation is unambiguous.
     return (
-      Object.keys(v as object).length === 0 &&
-      Object.getOwnPropertySymbols(v as object).length > 0
+      Object.keys(v).length === 0 && Object.getOwnPropertySymbols(v).length > 0
     );
   };
   const materialiseJson = (v: unknown): unknown => {
@@ -96,12 +95,14 @@ function makePrismaMock(opts: {
 
   const applyUpdate = (existing: FakeRow, data: any): FakeRow => {
     const next: FakeRow = { ...existing, updatedAt: new Date() };
-    if ('pendingAction' in data) next.pendingAction = materialiseJson(data.pendingAction);
+    if ('pendingAction' in data)
+      next.pendingAction = materialiseJson(data.pendingAction);
     if ('expiresAt' in data) next.expiresAt = data.expiresAt ?? null;
     if ('flow' in data) next.flow = data.flow ?? null;
     if ('step' in data) next.step = data.step ?? null;
     if ('context' in data) next.context = materialiseJson(data.context);
-    if ('flowExpiresAt' in data) next.flowExpiresAt = data.flowExpiresAt ?? null;
+    if ('flowExpiresAt' in data)
+      next.flowExpiresAt = data.flowExpiresAt ?? null;
     return next;
   };
 
@@ -109,7 +110,8 @@ function makePrismaMock(opts: {
     const now = new Date();
     // `data` shape from service uses Prisma nested writes:
     //   { conversation: { connect: { id } }, tenant: { connect: { id } }, ... }
-    const conversationId = data.conversation?.connect?.id ?? data.conversationId;
+    const conversationId =
+      data.conversation?.connect?.id ?? data.conversationId;
     const tenantId = data.tenant?.connect?.id ?? data.tenantId;
     return {
       conversationId,
@@ -130,15 +132,21 @@ function makePrismaMock(opts: {
     conversation: {
       findFirst: jest.fn(async ({ where }: any) => {
         return (
-          opts.conversations.find((c) => c.id === where.id && c.tenantId === where.tenantId) ?? null
+          opts.conversations.find(
+            (c) => c.id === where.id && c.tenantId === where.tenantId,
+          ) ?? null
         );
       }),
     },
     conversationAgentState: {
-      findUnique: jest.fn(async ({ where }: any) => states.get(where.conversationId) ?? null),
+      findUnique: jest.fn(
+        async ({ where }: any) => states.get(where.conversationId) ?? null,
+      ),
       upsert: jest.fn(async ({ where, create, update }: any) => {
         const existing = states.get(where.conversationId);
-        const row = existing ? applyUpdate(existing, update) : applyCreate(create);
+        const row = existing
+          ? applyUpdate(existing, update)
+          : applyCreate(create);
         states.set(where.conversationId, row);
         return row;
       }),
@@ -186,7 +194,9 @@ function makePrismaMock(opts: {
 }
 
 function makeEventsMock() {
-  return { releaseReservation: jest.fn(async () => ({ id: 'x', status: 'cancelled' })) };
+  return {
+    releaseReservation: jest.fn(async () => ({ id: 'x', status: 'cancelled' })),
+  };
 }
 
 async function build(
@@ -210,7 +220,9 @@ async function build(
 
 describe('ConversationAgentStateService — pending-action layer (Point 1)', () => {
   it('returns null pending when no row exists', async () => {
-    const prisma = makePrismaMock({ conversations: [{ id: CONV_A, tenantId: TENANT_A }] });
+    const prisma = makePrismaMock({
+      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
+    });
     const svc = await build(prisma);
 
     const res = await svc.getPendingAction(TENANT_A, CONV_A);
@@ -220,7 +232,9 @@ describe('ConversationAgentStateService — pending-action layer (Point 1)', () 
   });
 
   it('upsert then get round-trips the pending action within tenant', async () => {
-    const prisma = makePrismaMock({ conversations: [{ id: CONV_A, tenantId: TENANT_A }] });
+    const prisma = makePrismaMock({
+      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
+    });
     const svc = await build(prisma);
 
     const future = new Date(Date.now() + 60_000);
@@ -232,12 +246,18 @@ describe('ConversationAgentStateService — pending-action layer (Point 1)', () 
   });
 
   it('cross-tenant access on the same conversation throws NotFound', async () => {
-    const prisma = makePrismaMock({ conversations: [{ id: CONV_A, tenantId: TENANT_A }] });
+    const prisma = makePrismaMock({
+      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
+    });
     const svc = await build(prisma);
 
     await svc.upsertPendingAction(TENANT_A, CONV_A, SAMPLE_PENDING, null);
-    await expect(svc.getPendingAction(TENANT_B, CONV_A)).rejects.toBeInstanceOf(NotFoundException);
-    await expect(svc.clearPendingAction(TENANT_B, CONV_A)).rejects.toBeInstanceOf(NotFoundException);
+    await expect(svc.getPendingAction(TENANT_B, CONV_A)).rejects.toBeInstanceOf(
+      NotFoundException,
+    );
+    await expect(
+      svc.clearPendingAction(TENANT_B, CONV_A),
+    ).rejects.toBeInstanceOf(NotFoundException);
   });
 
   it('does not leak state across conversations of the same tenant', async () => {
@@ -258,7 +278,14 @@ describe('ConversationAgentStateService — pending-action layer (Point 1)', () 
     const past = new Date(Date.now() - 10_000);
     const prisma = makePrismaMock({
       conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      states: [{ conversationId: CONV_A, tenantId: TENANT_A, pendingAction: SAMPLE_PENDING, expiresAt: past }],
+      states: [
+        {
+          conversationId: CONV_A,
+          tenantId: TENANT_A,
+          pendingAction: SAMPLE_PENDING,
+          expiresAt: past,
+        },
+      ],
     });
     const svc = await build(prisma);
 
@@ -271,14 +298,20 @@ describe('ConversationAgentStateService — pending-action layer (Point 1)', () 
   });
 
   it('clear on non-existent state is idempotent no-op', async () => {
-    const prisma = makePrismaMock({ conversations: [{ id: CONV_A, tenantId: TENANT_A }] });
+    const prisma = makePrismaMock({
+      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
+    });
     const svc = await build(prisma);
 
-    await expect(svc.clearPendingAction(TENANT_A, CONV_A)).resolves.toBeUndefined();
+    await expect(
+      svc.clearPendingAction(TENANT_A, CONV_A),
+    ).resolves.toBeUndefined();
   });
 
   it('upsert replaces prior pending action', async () => {
-    const prisma = makePrismaMock({ conversations: [{ id: CONV_A, tenantId: TENANT_A }] });
+    const prisma = makePrismaMock({
+      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
+    });
     const svc = await build(prisma);
 
     const first: PendingActionPayload = { ...SAMPLE_PENDING, summary: 'first' };
@@ -297,7 +330,9 @@ describe('ConversationAgentStateService — pending-action layer (Point 1)', () 
   });
 
   it('clear zeros pending after upsert', async () => {
-    const prisma = makePrismaMock({ conversations: [{ id: CONV_A, tenantId: TENANT_A }] });
+    const prisma = makePrismaMock({
+      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
+    });
     const svc = await build(prisma);
 
     await svc.upsertPendingAction(TENANT_A, CONV_A, SAMPLE_PENDING, null);
@@ -313,7 +348,9 @@ describe('ConversationAgentStateService — pending-action layer (Point 1)', () 
 
 describe('ConversationAgentStateService — flow layer (Point 2)', () => {
   it('getAgentState returns empty envelope when no row exists', async () => {
-    const prisma = makePrismaMock({ conversations: [{ id: CONV_A, tenantId: TENANT_A }] });
+    const prisma = makePrismaMock({
+      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
+    });
     const svc = await build(prisma);
 
     const res = await svc.getAgentState(TENANT_A, CONV_A);
@@ -326,7 +363,9 @@ describe('ConversationAgentStateService — flow layer (Point 2)', () => {
   });
 
   it('upsertAgentState round-trips flow/step/context/flowExpiresAt', async () => {
-    const prisma = makePrismaMock({ conversations: [{ id: CONV_A, tenantId: TENANT_A }] });
+    const prisma = makePrismaMock({
+      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
+    });
     const svc = await build(prisma);
 
     const flowExp = new Date(Date.now() + 30 * 60_000);
@@ -345,7 +384,9 @@ describe('ConversationAgentStateService — flow layer (Point 2)', () => {
   });
 
   it('cross-tenant access to agent-state throws NotFound (all verbs)', async () => {
-    const prisma = makePrismaMock({ conversations: [{ id: CONV_A, tenantId: TENANT_A }] });
+    const prisma = makePrismaMock({
+      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
+    });
     const svc = await build(prisma);
 
     await svc.upsertAgentState(TENANT_A, CONV_A, {
@@ -353,20 +394,31 @@ describe('ConversationAgentStateService — flow layer (Point 2)', () => {
       step: 'AWAITING_APPOINTMENT_SELECTION',
       context: {
         offeredAppointments: [
-          { option: 1, appointmentId: 'ev-1', starts: '2026-07-27T17:00:00.000Z', doctorId: 'prof-x' },
+          {
+            option: 1,
+            appointmentId: 'ev-1',
+            starts: '2026-07-27T17:00:00.000Z',
+            doctorId: 'prof-x',
+          },
         ],
       },
       flowExpiresAt: new Date(Date.now() + 30 * 60_000),
     });
-    await expect(svc.getAgentState(TENANT_B, CONV_A)).rejects.toBeInstanceOf(NotFoundException);
+    await expect(svc.getAgentState(TENANT_B, CONV_A)).rejects.toBeInstanceOf(
+      NotFoundException,
+    );
     await expect(
       svc.upsertAgentState(TENANT_B, CONV_A, { flow: 'SCHEDULE' }),
     ).rejects.toBeInstanceOf(NotFoundException);
-    await expect(svc.clearAgentState(TENANT_B, CONV_A)).rejects.toBeInstanceOf(NotFoundException);
+    await expect(svc.clearAgentState(TENANT_B, CONV_A)).rejects.toBeInstanceOf(
+      NotFoundException,
+    );
   });
 
   it('partial upsert preserves the layer it is not touching', async () => {
-    const prisma = makePrismaMock({ conversations: [{ id: CONV_A, tenantId: TENANT_A }] });
+    const prisma = makePrismaMock({
+      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
+    });
     const svc = await build(prisma);
 
     // Seed both layers.
@@ -392,12 +444,18 @@ describe('ConversationAgentStateService — flow layer (Point 2)', () => {
   it('DELETE /pending-action preserves an active flow', async () => {
     const prisma = makePrismaMock({
       conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      states: [{
-        conversationId: CONV_A, tenantId: TENANT_A,
-        pendingAction: SAMPLE_PENDING, expiresAt: new Date(Date.now() + 60_000),
-        flow: 'SCHEDULE', step: 'AWAITING_SLOT_SELECTION', context: SAMPLE_CONTEXT,
-        flowExpiresAt: new Date(Date.now() + 30 * 60_000),
-      }],
+      states: [
+        {
+          conversationId: CONV_A,
+          tenantId: TENANT_A,
+          pendingAction: SAMPLE_PENDING,
+          expiresAt: new Date(Date.now() + 60_000),
+          flow: 'SCHEDULE',
+          step: 'AWAITING_SLOT_SELECTION',
+          context: SAMPLE_CONTEXT,
+          flowExpiresAt: new Date(Date.now() + 30 * 60_000),
+        },
+      ],
     });
     const svc = await build(prisma);
 
@@ -415,15 +473,21 @@ describe('ConversationAgentStateService — flow layer (Point 2)', () => {
   it('DELETE /pending-action deletes the row when no flow is present', async () => {
     const prisma = makePrismaMock({
       conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      states: [{
-        conversationId: CONV_A, tenantId: TENANT_A,
-        pendingAction: SAMPLE_PENDING, expiresAt: new Date(Date.now() + 60_000),
-      }],
+      states: [
+        {
+          conversationId: CONV_A,
+          tenantId: TENANT_A,
+          pendingAction: SAMPLE_PENDING,
+          expiresAt: new Date(Date.now() + 60_000),
+        },
+      ],
     });
     const svc = await build(prisma);
 
     await svc.clearPendingAction(TENANT_A, CONV_A);
-    expect(prisma.conversationAgentState.delete).toHaveBeenCalledWith({ where: { conversationId: CONV_A } });
+    expect(prisma.conversationAgentState.delete).toHaveBeenCalledWith({
+      where: { conversationId: CONV_A },
+    });
     const res = await svc.getAgentState(TENANT_A, CONV_A);
     expect(res.pendingAction).toBeNull();
     expect(res.flow).toBeNull();
@@ -432,12 +496,18 @@ describe('ConversationAgentStateService — flow layer (Point 2)', () => {
   it('expired flow is cleared on read, pending-action layer is preserved', async () => {
     const prisma = makePrismaMock({
       conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      states: [{
-        conversationId: CONV_A, tenantId: TENANT_A,
-        pendingAction: SAMPLE_PENDING, expiresAt: new Date(Date.now() + 60_000),
-        flow: 'SCHEDULE', step: 'AWAITING_DOCTOR', context: { doctorName: 'Dr João' },
-        flowExpiresAt: new Date(Date.now() - 10_000),
-      }],
+      states: [
+        {
+          conversationId: CONV_A,
+          tenantId: TENANT_A,
+          pendingAction: SAMPLE_PENDING,
+          expiresAt: new Date(Date.now() + 60_000),
+          flow: 'SCHEDULE',
+          step: 'AWAITING_DOCTOR',
+          context: { doctorName: 'Dr João' },
+          flowExpiresAt: new Date(Date.now() - 10_000),
+        },
+      ],
     });
     const svc = await build(prisma);
 
@@ -454,12 +524,18 @@ describe('ConversationAgentStateService — flow layer (Point 2)', () => {
   it('expired pending is cleared on read, flow layer is preserved', async () => {
     const prisma = makePrismaMock({
       conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      states: [{
-        conversationId: CONV_A, tenantId: TENANT_A,
-        pendingAction: SAMPLE_PENDING, expiresAt: new Date(Date.now() - 10_000),
-        flow: 'SCHEDULE', step: 'AWAITING_DOCTOR', context: { doctorName: 'Dr João' },
-        flowExpiresAt: new Date(Date.now() + 30 * 60_000),
-      }],
+      states: [
+        {
+          conversationId: CONV_A,
+          tenantId: TENANT_A,
+          pendingAction: SAMPLE_PENDING,
+          expiresAt: new Date(Date.now() - 10_000),
+          flow: 'SCHEDULE',
+          step: 'AWAITING_DOCTOR',
+          context: { doctorName: 'Dr João' },
+          flowExpiresAt: new Date(Date.now() + 30 * 60_000),
+        },
+      ],
     });
     const svc = await build(prisma);
 
@@ -474,12 +550,18 @@ describe('ConversationAgentStateService — flow layer (Point 2)', () => {
   it('both layers expired → row is deleted', async () => {
     const prisma = makePrismaMock({
       conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      states: [{
-        conversationId: CONV_A, tenantId: TENANT_A,
-        pendingAction: SAMPLE_PENDING, expiresAt: new Date(Date.now() - 10_000),
-        flow: 'SCHEDULE', step: 'AWAITING_DOCTOR', context: SAMPLE_CONTEXT,
-        flowExpiresAt: new Date(Date.now() - 10_000),
-      }],
+      states: [
+        {
+          conversationId: CONV_A,
+          tenantId: TENANT_A,
+          pendingAction: SAMPLE_PENDING,
+          expiresAt: new Date(Date.now() - 10_000),
+          flow: 'SCHEDULE',
+          step: 'AWAITING_DOCTOR',
+          context: SAMPLE_CONTEXT,
+          flowExpiresAt: new Date(Date.now() - 10_000),
+        },
+      ],
     });
     const svc = await build(prisma);
 
@@ -493,20 +575,30 @@ describe('ConversationAgentStateService — flow layer (Point 2)', () => {
   });
 
   it('clearAgentState is idempotent (no throw when row absent)', async () => {
-    const prisma = makePrismaMock({ conversations: [{ id: CONV_A, tenantId: TENANT_A }] });
+    const prisma = makePrismaMock({
+      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
+    });
     const svc = await build(prisma);
-    await expect(svc.clearAgentState(TENANT_A, CONV_A)).resolves.toBeUndefined();
+    await expect(
+      svc.clearAgentState(TENANT_A, CONV_A),
+    ).resolves.toBeUndefined();
   });
 
   it('upsert with flow=null clears the flow layer but preserves pending', async () => {
     const prisma = makePrismaMock({
       conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      states: [{
-        conversationId: CONV_A, tenantId: TENANT_A,
-        pendingAction: SAMPLE_PENDING, expiresAt: new Date(Date.now() + 60_000),
-        flow: 'SCHEDULE', step: 'AWAITING_DATE', context: { doctorId: 'x' },
-        flowExpiresAt: new Date(Date.now() + 30 * 60_000),
-      }],
+      states: [
+        {
+          conversationId: CONV_A,
+          tenantId: TENANT_A,
+          pendingAction: SAMPLE_PENDING,
+          expiresAt: new Date(Date.now() + 60_000),
+          flow: 'SCHEDULE',
+          step: 'AWAITING_DATE',
+          context: { doctorId: 'x' },
+          flowExpiresAt: new Date(Date.now() + 30 * 60_000),
+        },
+      ],
     });
     const svc = await build(prisma);
 
@@ -530,7 +622,8 @@ describe('ConversationAgentStateService — flow layer (Point 2)', () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe('ConversationAgentStateService — invariants (Point 2 §3.9)', () => {
-  const freshPrisma = () => makePrismaMock({ conversations: [{ id: CONV_A, tenantId: TENANT_A }] });
+  const freshPrisma = () =>
+    makePrismaMock({ conversations: [{ id: CONV_A, tenantId: TENANT_A }] });
   const inThirty = () => new Date(Date.now() + 30 * 60_000);
 
   it('rejects step without flow', async () => {
@@ -550,7 +643,10 @@ describe('ConversationAgentStateService — invariants (Point 2 §3.9)', () => {
   it('rejects active flow without step', async () => {
     const svc = await build(freshPrisma());
     await expect(
-      svc.upsertAgentState(TENANT_A, CONV_A, { flow: 'SCHEDULE', flowExpiresAt: inThirty() }),
+      svc.upsertAgentState(TENANT_A, CONV_A, {
+        flow: 'SCHEDULE',
+        flowExpiresAt: inThirty(),
+      }),
     ).rejects.toBeInstanceOf(BadRequestException);
   });
 
@@ -560,7 +656,11 @@ describe('ConversationAgentStateService — invariants (Point 2 §3.9)', () => {
       svc.upsertAgentState(TENANT_A, CONV_A, {
         flow: 'SCHEDULE',
         step: 'AWAITING_DOCTOR',
-        context: { offeredDoctors: [{ option: 1, doctorId: 'p1', doctorName: 'Dra. Ana' }] },
+        context: {
+          offeredDoctors: [
+            { option: 1, doctorId: 'p1', doctorName: 'Dra. Ana' },
+          ],
+        },
       }),
     ).rejects.toBeInstanceOf(BadRequestException);
   });
@@ -571,7 +671,11 @@ describe('ConversationAgentStateService — invariants (Point 2 §3.9)', () => {
       svc.upsertAgentState(TENANT_A, CONV_A, {
         flow: 'CANCEL',
         step: 'AWAITING_DOCTOR',
-        context: { offeredDoctors: [{ option: 1, doctorId: 'p1', doctorName: 'Dra. Ana' }] },
+        context: {
+          offeredDoctors: [
+            { option: 1, doctorId: 'p1', doctorName: 'Dra. Ana' },
+          ],
+        },
         flowExpiresAt: inThirty(),
       }),
     ).rejects.toBeInstanceOf(BadRequestException);
@@ -629,7 +733,10 @@ describe('ConversationAgentStateService — invariants (Point 2 §3.9)', () => {
     const svc = await build(freshPrisma());
     const pendingNoReservation: PendingActionPayload = {
       kind: 'schedule',
-      payload: { professional_id: 'p1', starts_iso_utc: '2026-07-27T17:00:00.000Z' },
+      payload: {
+        professional_id: 'p1',
+        starts_iso_utc: '2026-07-27T17:00:00.000Z',
+      },
       summary: 'Posso confirmar?',
     };
     await expect(
@@ -659,13 +766,18 @@ describe('ConversationAgentStateService — invariants (Point 2 §3.9)', () => {
   it('rejects a partial update whose MERGED result is invalid (clearing pending under AWAITING_CONFIRMATION)', async () => {
     const prisma = makePrismaMock({
       conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      states: [{
-        conversationId: CONV_A, tenantId: TENANT_A,
-        pendingAction: SAMPLE_PENDING, expiresAt: new Date(Date.now() + 60_000),
-        flow: 'SCHEDULE', step: 'AWAITING_CONFIRMATION',
-        context: { doctorId: 'prof-x', reservationId: 'ev-1' },
-        flowExpiresAt: new Date(Date.now() + 30 * 60_000),
-      }],
+      states: [
+        {
+          conversationId: CONV_A,
+          tenantId: TENANT_A,
+          pendingAction: SAMPLE_PENDING,
+          expiresAt: new Date(Date.now() + 60_000),
+          flow: 'SCHEDULE',
+          step: 'AWAITING_CONFIRMATION',
+          context: { doctorId: 'prof-x', reservationId: 'ev-1' },
+          flowExpiresAt: new Date(Date.now() + 30 * 60_000),
+        },
+      ],
     });
     const svc = await build(prisma);
     await expect(
@@ -679,7 +791,9 @@ describe('ConversationAgentStateService — invariants (Point 2 §3.9)', () => {
     await svc.upsertAgentState(TENANT_A, CONV_A, {
       flow: 'SCHEDULE',
       step: 'AWAITING_DOCTOR',
-      context: { offeredDoctors: [{ option: 1, doctorId: 'p1', doctorName: 'Dra. Ana' }] },
+      context: {
+        offeredDoctors: [{ option: 1, doctorId: 'p1', doctorName: 'Dra. Ana' }],
+      },
       flowExpiresAt: inThirty(),
     });
     // AWAITING_DATE
@@ -712,13 +826,18 @@ describe('ConversationAgentStateService — expiry coherence (Point 2 §3.5)', (
   it('pending expiry at AWAITING_CONFIRMATION clears the flow layer too', async () => {
     const prisma = makePrismaMock({
       conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      states: [{
-        conversationId: CONV_A, tenantId: TENANT_A,
-        pendingAction: SAMPLE_PENDING, expiresAt: new Date(Date.now() - 10_000),
-        flow: 'SCHEDULE', step: 'AWAITING_CONFIRMATION',
-        context: { doctorId: 'prof-x', reservationId: 'ev-1' },
-        flowExpiresAt: new Date(Date.now() + 30 * 60_000), // flow TTL itself NOT expired
-      }],
+      states: [
+        {
+          conversationId: CONV_A,
+          tenantId: TENANT_A,
+          pendingAction: SAMPLE_PENDING,
+          expiresAt: new Date(Date.now() - 10_000),
+          flow: 'SCHEDULE',
+          step: 'AWAITING_CONFIRMATION',
+          context: { doctorId: 'prof-x', reservationId: 'ev-1' },
+          flowExpiresAt: new Date(Date.now() + 30 * 60_000), // flow TTL itself NOT expired
+        },
+      ],
     });
     const svc = await build(prisma);
 
@@ -735,13 +854,18 @@ describe('ConversationAgentStateService — expiry coherence (Point 2 §3.5)', (
     const events = makeEventsMock();
     const prisma = makePrismaMock({
       conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      states: [{
-        conversationId: CONV_A, tenantId: TENANT_A,
-        pendingAction: SAMPLE_PENDING, expiresAt: new Date(Date.now() - 10_000),
-        flow: 'SCHEDULE', step: 'AWAITING_CONFIRMATION',
-        context: { doctorId: 'prof-x', reservationId: 'ev-1' },
-        flowExpiresAt: new Date(Date.now() + 30 * 60_000),
-      }],
+      states: [
+        {
+          conversationId: CONV_A,
+          tenantId: TENANT_A,
+          pendingAction: SAMPLE_PENDING,
+          expiresAt: new Date(Date.now() - 10_000),
+          flow: 'SCHEDULE',
+          step: 'AWAITING_CONFIRMATION',
+          context: { doctorId: 'prof-x', reservationId: 'ev-1' },
+          flowExpiresAt: new Date(Date.now() + 30 * 60_000),
+        },
+      ],
     });
     const svc = await build(prisma, events);
 
@@ -754,13 +878,18 @@ describe('ConversationAgentStateService — expiry coherence (Point 2 §3.5)', (
     events.releaseReservation.mockRejectedValueOnce(new Error('boom'));
     const prisma = makePrismaMock({
       conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      states: [{
-        conversationId: CONV_A, tenantId: TENANT_A,
-        pendingAction: SAMPLE_PENDING, expiresAt: new Date(Date.now() - 10_000),
-        flow: 'SCHEDULE', step: 'AWAITING_CONFIRMATION',
-        context: { doctorId: 'prof-x', reservationId: 'ev-1' },
-        flowExpiresAt: new Date(Date.now() + 30 * 60_000),
-      }],
+      states: [
+        {
+          conversationId: CONV_A,
+          tenantId: TENANT_A,
+          pendingAction: SAMPLE_PENDING,
+          expiresAt: new Date(Date.now() - 10_000),
+          flow: 'SCHEDULE',
+          step: 'AWAITING_CONFIRMATION',
+          context: { doctorId: 'prof-x', reservationId: 'ev-1' },
+          flowExpiresAt: new Date(Date.now() + 30 * 60_000),
+        },
+      ],
     });
     const svc = await build(prisma, events);
 
@@ -772,13 +901,18 @@ describe('ConversationAgentStateService — expiry coherence (Point 2 §3.5)', (
   it('pending expiry at a non-confirmation step preserves the flow (independent layers)', async () => {
     const prisma = makePrismaMock({
       conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      states: [{
-        conversationId: CONV_A, tenantId: TENANT_A,
-        pendingAction: SAMPLE_PENDING, expiresAt: new Date(Date.now() - 10_000),
-        flow: 'SCHEDULE', step: 'AWAITING_DATE',
-        context: { doctorId: 'prof-x' },
-        flowExpiresAt: new Date(Date.now() + 30 * 60_000),
-      }],
+      states: [
+        {
+          conversationId: CONV_A,
+          tenantId: TENANT_A,
+          pendingAction: SAMPLE_PENDING,
+          expiresAt: new Date(Date.now() - 10_000),
+          flow: 'SCHEDULE',
+          step: 'AWAITING_DATE',
+          context: { doctorId: 'prof-x' },
+          flowExpiresAt: new Date(Date.now() + 30 * 60_000),
+        },
+      ],
     });
     const svc = await build(prisma);
 
@@ -792,13 +926,18 @@ describe('ConversationAgentStateService — expiry coherence (Point 2 §3.5)', (
   it('DELETE /pending-action wipes an AWAITING_CONFIRMATION flow instead of preserving it broken', async () => {
     const prisma = makePrismaMock({
       conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      states: [{
-        conversationId: CONV_A, tenantId: TENANT_A,
-        pendingAction: SAMPLE_PENDING, expiresAt: new Date(Date.now() + 60_000),
-        flow: 'SCHEDULE', step: 'AWAITING_CONFIRMATION',
-        context: { doctorId: 'prof-x', reservationId: 'ev-1' },
-        flowExpiresAt: new Date(Date.now() + 30 * 60_000),
-      }],
+      states: [
+        {
+          conversationId: CONV_A,
+          tenantId: TENANT_A,
+          pendingAction: SAMPLE_PENDING,
+          expiresAt: new Date(Date.now() + 60_000),
+          flow: 'SCHEDULE',
+          step: 'AWAITING_CONFIRMATION',
+          context: { doctorId: 'prof-x', reservationId: 'ev-1' },
+          flowExpiresAt: new Date(Date.now() + 30 * 60_000),
+        },
+      ],
     });
     const svc = await build(prisma);
 

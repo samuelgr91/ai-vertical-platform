@@ -10,7 +10,9 @@ function configWith(values: Record<string, string | undefined>): ConfigService {
   } as unknown as ConfigService;
 }
 
-function fakeFile(overrides: Partial<Express.Multer.File> = {}): Express.Multer.File {
+function fakeFile(
+  overrides: Partial<Express.Multer.File> = {},
+): Express.Multer.File {
   return {
     fieldname: 'file',
     originalname: 'exame.pdf',
@@ -22,7 +24,8 @@ function fakeFile(overrides: Partial<Express.Multer.File> = {}): Express.Multer.
     filename: '',
     path: '',
     stream: undefined as never,
-  } as Express.Multer.File;
+    ...overrides,
+  };
 }
 
 describe('StorageService', () => {
@@ -42,7 +45,10 @@ describe('StorageService', () => {
 
     expect(result.publicUrl).toMatch(/^\/uploads\/tenant-a\//);
     expect(result.storagePath).toMatch(/^tenant-a\/[0-9a-f]{32}\.pdf$/);
-    const saved = await fs.readFile(path.join(tmpDir, result.storagePath), 'utf-8');
+    const saved = await fs.readFile(
+      path.join(tmpDir, result.storagePath),
+      'utf-8',
+    );
     expect(saved).toBe('test');
   });
 
@@ -77,7 +83,9 @@ describe('StorageService', () => {
 
   it('deleteFile is a no-op for a missing file (idempotent)', async () => {
     const service = new StorageService(configWith({ STORAGE_PATH: tmpDir }));
-    await expect(service.deleteFile('tenant-a/nao-existe.pdf')).resolves.toBeUndefined();
+    await expect(
+      service.deleteFile('tenant-a/nao-existe.pdf'),
+    ).resolves.toBeUndefined();
   });
 
   it('falls back to local when cloudinary credentials are incomplete', async () => {

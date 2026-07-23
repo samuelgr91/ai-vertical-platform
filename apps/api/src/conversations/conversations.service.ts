@@ -4,10 +4,12 @@ import { PrismaService } from '../prisma/prisma.service';
 import { AiServiceService, RagSource } from '../ai-service/ai-service.service';
 import { CreateConversationDto } from './dto/create-conversation.dto';
 
-interface MessageMeta {
+// Type alias (not interface) on purpose: aliases carry an implicit index
+// signature, which Prisma's InputJsonValue requires for the metadata column.
+type MessageMeta = {
   agent?: string;
   sources?: { documentId: string; title: string; score: number }[];
-}
+};
 
 @Injectable()
 export class ConversationsService {
@@ -50,8 +52,10 @@ export class ConversationsService {
       const lastMsg = c.messages[0];
       return {
         id: c.id,
-        title: (meta.title as string) ?? `Conversa ${c.createdAt.toLocaleDateString('pt-BR')}`,
-        channel: c.channel as string,
+        title:
+          (meta.title as string) ??
+          `Conversa ${c.createdAt.toLocaleDateString('pt-BR')}`,
+        channel: c.channel,
         status: c.status,
         contact: c.contact ?? null,
         updatedAt: c.updatedAt.toISOString(),
@@ -65,9 +69,14 @@ export class ConversationsService {
   }
 
   async updateStatus(tenantId: string, id: string, status: string) {
-    const conv = await this.prisma.conversation.findFirst({ where: { id, tenantId } });
+    const conv = await this.prisma.conversation.findFirst({
+      where: { id, tenantId },
+    });
     if (!conv) throw new NotFoundException('Conversa não encontrada');
-    const updated = await this.prisma.conversation.update({ where: { id }, data: { status } });
+    const updated = await this.prisma.conversation.update({
+      where: { id },
+      data: { status },
+    });
     return { id: updated.id, status: updated.status };
   }
 
@@ -92,30 +101,52 @@ export class ConversationsService {
   }
 
   async getMessages(tenantId: string, conversationId: string) {
-    const conv = await this.prisma.conversation.findFirst({ where: { id: conversationId, tenantId } });
+    const conv = await this.prisma.conversation.findFirst({
+      where: { id: conversationId, tenantId },
+    });
     if (!conv) throw new NotFoundException('Conversa não encontrada');
 
     const msgs = await this.prisma.message.findMany({
       where: { conversationId },
       orderBy: { createdAt: 'asc' },
-      select: { id: true, senderType: true, content: true, createdAt: true, metadata: true },
+      select: {
+        id: true,
+        senderType: true,
+        content: true,
+        createdAt: true,
+        metadata: true,
+      },
     });
 
     return msgs.map((m) => this.toMessageResponse(m));
   }
 
-  async sendMessage(tenantId: string, conversationId: string, userId: string, content: string) {
-    const conv = await this.prisma.conversation.findFirst({ where: { id: conversationId, tenantId } });
+  async sendMessage(
+    tenantId: string,
+    conversationId: string,
+    userId: string,
+    content: string,
+  ) {
+    const conv = await this.prisma.conversation.findFirst({
+      where: { id: conversationId, tenantId },
+    });
     if (!conv) throw new NotFoundException('Conversa não encontrada');
 
     // Build history BEFORE saving current message so it is not passed twice to the agent
-    const history: { role: string; content: string }[] = conv.contactId ? await this._buildHistory(conversationId) : [];
+    const history: { role: string; content: string }[] = conv.contactId
+      ? await this._buildHistory(conversationId)
+      : [];
 
     // The internal-service auth path stamps userId='service' (a sentinel, not a
     // UUID). Don't FK-link those messages to a real user — store as anonymous.
     const userIdForMessage = userId === 'service' ? null : userId;
     await this.prisma.message.create({
-      data: { conversationId, userId: userIdForMessage, senderType: MessageSenderType.USER, content },
+      data: {
+        conversationId,
+        userId: userIdForMessage,
+        senderType: MessageSenderType.USER,
+        content,
+      },
     });
 
     let replyContent = '';
@@ -125,13 +156,20 @@ export class ConversationsService {
 
     try {
       if (conv.contactId) {
-        const reply = await this.aiService.callReceptionist(content, conv.contactId, tenantId, conversationId, history);
+        const reply = await this.aiService.callReceptionist(
+          content,
+          conv.contactId,
+          tenantId,
+          conversationId,
+          history,
+        );
         if (reply) {
           replyContent = reply.reply;
           needsHandoff = reply.needsHandoff;
           handoffReason = reply.handoffReason;
         } else {
-          replyContent = 'Não foi possível processar sua pergunta no momento. Tente novamente em instantes.';
+          replyContent =
+            'Não foi possível processar sua pergunta no momento. Tente novamente em instantes.';
         }
       } else {
         // Fallback: RAG for conversations without a linked contact
@@ -141,12 +179,17 @@ export class ConversationsService {
       }
     } catch (err: unknown) {
       this.logger.warn('AI query failed', err);
-      replyContent = 'Não foi possível processar sua pergunta no momento. Tente novamente em instantes.';
+      replyContent =
+        'Não foi possível processar sua pergunta no momento. Tente novamente em instantes.';
     }
 
     const meta: MessageMeta = {
       agent: conv.contactId ? 'Recepcionista Virtual' : 'Assistente IA',
-      sources: sources.map((s) => ({ documentId: s.document_id, title: s.title, score: s.score })),
+      sources: sources.map((s) => ({
+        documentId: s.document_id,
+        title: s.title,
+        score: s.score,
+      })),
     };
 
     const agentMsg = await this.prisma.message.create({
@@ -154,7 +197,7 @@ export class ConversationsService {
         conversationId,
         senderType: MessageSenderType.AGENT,
         content: replyContent,
-        metadata: meta as object,
+        metadata: meta,
       },
     });
 
@@ -165,16 +208,17 @@ export class ConversationsService {
       where: { id: conversationId },
       data: {
         updatedAt: new Date(),
-        ...(needsHandoff
-          ? { needsHandoff: true, handoffReason }
-          : {}),
+        ...(needsHandoff ? { needsHandoff: true, handoffReason } : {}),
       },
     });
 
     return this.toMessageResponse(agentMsg);
   }
 
-  private async _buildHistory(conversationId: string, limit = 20): Promise<{ role: string; content: string }[]> {
+  private async _buildHistory(
+    conversationId: string,
+    limit = 20,
+  ): Promise<{ role: string; content: string }[]> {
     const msgs = await this.prisma.message.findMany({
       where: { conversationId },
       orderBy: { createdAt: 'asc' },
@@ -195,7 +239,8 @@ export class ConversationsService {
     createdAt: Date;
   }) {
     const meta = (m.metadata ?? {}) as MessageMeta;
-    const role: 'user' | 'assistant' = m.senderType === MessageSenderType.USER ? 'user' : 'assistant';
+    const role: 'user' | 'assistant' =
+      m.senderType === MessageSenderType.USER ? 'user' : 'assistant';
 
     return {
       id: m.id,
@@ -203,7 +248,11 @@ export class ConversationsService {
       content: m.content,
       createdAt: m.createdAt.toISOString(),
       agent: meta.agent,
-      sources: meta.sources?.map((s) => ({ documentId: s.documentId, title: s.title })) ?? [],
+      sources:
+        meta.sources?.map((s) => ({
+          documentId: s.documentId,
+          title: s.title,
+        })) ?? [],
     };
   }
 }

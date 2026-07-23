@@ -5,7 +5,6 @@ import {
   IsDateString,
   IsIn,
   IsInt,
-  IsObject,
   IsOptional,
   IsString,
   Max,
@@ -14,7 +13,12 @@ import {
   ValidateNested,
 } from 'class-validator';
 
-import { AGENT_FLOWS, AGENT_STEPS, AgentFlow, AgentStep } from '../conversation-agent-state.service';
+import {
+  AGENT_FLOWS,
+  AGENT_STEPS,
+  AgentFlow,
+  AgentStep,
+} from '../conversation-agent-state.service';
 import { PendingActionDto } from './upsert-pending-action.dto';
 
 // Individual option shapes for validation of context.offered* arrays.
@@ -59,17 +63,23 @@ export class AgentFlowContextDto {
 
   @IsOptional() @IsString() @MaxLength(64) appointmentId?: string;
 
-  @IsOptional() @IsArray() @ArrayMaxSize(20)
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(20)
   @ValidateNested({ each: true })
   @Type(() => OfferedDoctorDto)
   offeredDoctors?: OfferedDoctorDto[];
 
-  @IsOptional() @IsArray() @ArrayMaxSize(20)
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(20)
   @ValidateNested({ each: true })
   @Type(() => OfferedAppointmentDto)
   offeredAppointments?: OfferedAppointmentDto[];
 
-  @IsOptional() @IsArray() @ArrayMaxSize(20)
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(20)
   @ValidateNested({ each: true })
   @Type(() => OfferedSlotDto)
   offeredSlots?: OfferedSlotDto[];

@@ -74,32 +74,37 @@ Every node in the agent graph is inspectable — no hidden context, no LLM free-
 
 ## Quick start
 
-> Requires **Node 20+**, **pnpm 9+**, **Python 3.11+**, **Docker** (Postgres + Redis), and an **OpenAI API key**.
+> Requires **Node 22+**, **pnpm 10.15** (via `corepack enable`), **Python 3.11+**, **Docker** (Postgres + Redis), and an **OpenAI API key**.
 
 ```bash
-# 1. Clone with submodules (apps/web is a git submodule)
-git clone --recurse-submodules https://github.com/samuelgr91/ai-vertical-platform.git
+# 1. Clone (single monorepo — no submodules)
+git clone https://github.com/samuelgr91/ai-vertical-platform.git
 cd ai-vertical-platform
 
-# 2. Install JS deps
-pnpm install
+# 2. Install JS deps (lockfile is authoritative)
+pnpm install --frozen-lockfile
 
 # 3. Configure env (copy templates and fill in your values)
 cp .env.example .env
 cp apps/api/.env.example apps/api/.env
 cp apps/ai-service/.env.example apps/ai-service/.env
 
-# 4. Start infra (Postgres + pgvector, Redis, ai-service)
+# 4. Start infra (Postgres + pgvector on :5433, Redis, ai-service on :8000)
 docker compose up -d
 
-# 5. Run DB migrations + seed
+# 5. Generate the Prisma client, apply migrations, seed
+pnpm --filter api prisma:generate
 pnpm --filter api prisma:migrate
 pnpm --filter api prisma:seed
 
 # 6. Start backend + frontend
-pnpm --filter api start:dev   # http://localhost:3000
+pnpm --filter api start:dev   # http://localhost:3000/api
 pnpm --filter web dev          # http://localhost:5173
 ```
+
+> The generated Prisma client (`apps/api/src/generated/prisma`) is **not**
+> versioned — `prisma:generate` is mandatory on a clean clone before
+> building or starting the API.
 
 Per-app details:
 - [`apps/api/README.md`](apps/api/README.md)
@@ -107,15 +112,27 @@ Per-app details:
 
 ## Testing
 
+Three tiers — the first two run without any live service and are what CI
+(`.github/workflows/ci.yml`) executes:
+
 ```bash
-# Backend (Jest)
+# 1. Backend unit tests (Jest — Prisma mocked, no DB needed)
 pnpm --filter api test
 
-# Agent E2E suite (requires running stack)
-cd apps/ai-service && python tests/test_agent_e2e.py
+# 2. Agent unit + integration tests (pytest — Core API faked in-memory,
+#    LLM classifier scripted; includes the Point-2 progressive-flow suite)
+cd apps/ai-service && python -m pytest
+
+# 3. Live E2E suites (require: docker compose up -d, the API running on
+#    :3000, seeded fixtures and a real OPENAI_API_KEY in .env)
+cd apps/ai-service
+python tests/test_agent_e2e.py                  # 45 adversarial scenarios
+python tests/test_pending_action_persistence.py # 8 persistence scenarios
+python tests/test_reservation_and_dedup.py      # 4 reservation scenarios
+python tests/test_handoff_persistence.py        # 4 handoff scenarios
 ```
 
-The agent E2E suite runs **38 adversarial scenarios** — jailbreaks, double-bookings, pronoun resolution, multi-appointment disambiguation, conflicts between propose and confirm, urgent-symptom routing — see [`apps/ai-service/tests/test_agent_e2e.py`](apps/ai-service/tests/test_agent_e2e.py).
+The agent E2E suite runs **45 adversarial scenarios** — jailbreaks, double-bookings, pronoun resolution, multi-appointment disambiguation, conflicts between propose and confirm, urgent-symptom routing, and the Point-2 multi-turn flow persistence (option picks, abandon, expiry) — see [`apps/ai-service/tests/test_agent_e2e.py`](apps/ai-service/tests/test_agent_e2e.py).
 
 ## Security
 

@@ -1,4 +1,9 @@
-import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
 import { EventsService } from '../events/events.service';
 import { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -57,7 +62,11 @@ export interface AgentFlowContext {
   requestedTime?: string; // HH:MM (24h BRT)
   requestedPeriod?: 'manhã' | 'tarde' | 'noite' | 'qualquer';
   appointmentId?: string;
-  offeredDoctors?: Array<{ option: number; doctorId: string; doctorName: string }>;
+  offeredDoctors?: Array<{
+    option: number;
+    doctorId: string;
+    doctorName: string;
+  }>;
   offeredAppointments?: Array<{
     option: number;
     appointmentId: string;
@@ -121,7 +130,10 @@ export class ConversationAgentStateService {
 
   // ── Pending-action API (Point 1 — unchanged surface) ─────────────────────
 
-  async getPendingAction(tenantId: string, conversationId: string): Promise<AgentStateResponse> {
+  async getPendingAction(
+    tenantId: string,
+    conversationId: string,
+  ): Promise<AgentStateResponse> {
     return this.getAgentState(tenantId, conversationId);
   }
 
@@ -131,7 +143,10 @@ export class ConversationAgentStateService {
     pendingAction: PendingActionPayload,
     expiresAt: Date | null,
   ): Promise<AgentStateResponse> {
-    return this.upsertAgentState(tenantId, conversationId, { pendingAction, expiresAt });
+    return this.upsertAgentState(tenantId, conversationId, {
+      pendingAction,
+      expiresAt,
+    });
   }
 
   /**
@@ -140,10 +155,15 @@ export class ConversationAgentStateService {
    * ends up with no pending AND no flow, delete it entirely so the table
    * doesn't accumulate empty rows.
    */
-  async clearPendingAction(tenantId: string, conversationId: string): Promise<void> {
+  async clearPendingAction(
+    tenantId: string,
+    conversationId: string,
+  ): Promise<void> {
     await this._assertConversationBelongsToTenant(tenantId, conversationId);
 
-    const row = await this.prisma.conversationAgentState.findUnique({ where: { conversationId } });
+    const row = await this.prisma.conversationAgentState.findUnique({
+      where: { conversationId },
+    });
     if (!row) return; // idempotent no-op
 
     // A flow parked at AWAITING_CONFIRMATION exists only to interpret the
@@ -161,7 +181,9 @@ export class ConversationAgentStateService {
       });
     } else {
       // Row would be empty or semantically invalid — clean up entirely.
-      await this.prisma.conversationAgentState.delete({ where: { conversationId } });
+      await this.prisma.conversationAgentState.delete({
+        where: { conversationId },
+      });
     }
   }
 
@@ -173,10 +195,15 @@ export class ConversationAgentStateService {
    * "expirou, quer recomeçar?" reply instead of interpreting the current
    * message under a stale context.
    */
-  async getAgentState(tenantId: string, conversationId: string): Promise<AgentStateResponse> {
+  async getAgentState(
+    tenantId: string,
+    conversationId: string,
+  ): Promise<AgentStateResponse> {
     await this._assertConversationBelongsToTenant(tenantId, conversationId);
 
-    const row = await this.prisma.conversationAgentState.findUnique({ where: { conversationId } });
+    const row = await this.prisma.conversationAgentState.findUnique({
+      where: { conversationId },
+    });
     if (!row) return this._emptyResponse(conversationId);
 
     const pendingExpired = this._isExpired(row.expiresAt);
@@ -198,17 +225,27 @@ export class ConversationAgentStateService {
       }
       const wouldBeEmpty =
         (pendingExpired || row.pendingAction === null) &&
-        (flowExpired || (row.flow === null && row.step === null && row.context === null));
+        (flowExpired ||
+          (row.flow === null && row.step === null && row.context === null));
 
       if (wouldBeEmpty) {
-        await this.prisma.conversationAgentState.delete({ where: { conversationId } });
+        await this.prisma.conversationAgentState.delete({
+          where: { conversationId },
+        });
       } else {
         await this.prisma.conversationAgentState.update({
           where: { conversationId },
           data: {
-            ...(pendingExpired ? { pendingAction: Prisma.JsonNull, expiresAt: null } : {}),
+            ...(pendingExpired
+              ? { pendingAction: Prisma.JsonNull, expiresAt: null }
+              : {}),
             ...(flowExpired
-              ? { flow: null, step: null, context: Prisma.JsonNull, flowExpiresAt: null }
+              ? {
+                  flow: null,
+                  step: null,
+                  context: Prisma.JsonNull,
+                  flowExpiresAt: null,
+                }
               : {}),
           },
         });
@@ -218,7 +255,9 @@ export class ConversationAgentStateService {
         {
           ...row,
           ...(pendingExpired ? { pendingAction: null, expiresAt: null } : {}),
-          ...(flowExpired ? { flow: null, step: null, context: null, flowExpiresAt: null } : {}),
+          ...(flowExpired
+            ? { flow: null, step: null, context: null, flowExpiresAt: null }
+            : {}),
         },
         { flow: flowExpired, pending: pendingExpired },
       );
@@ -259,12 +298,15 @@ export class ConversationAgentStateService {
     };
 
     const updateData: Prisma.ConversationAgentStateUpdateInput = {};
-    if (input.pendingAction !== undefined) updateData.pendingAction = this._jsonForWrite(input.pendingAction);
+    if (input.pendingAction !== undefined)
+      updateData.pendingAction = this._jsonForWrite(input.pendingAction);
     if (input.expiresAt !== undefined) updateData.expiresAt = input.expiresAt;
     if (input.flow !== undefined) updateData.flow = input.flow;
     if (input.step !== undefined) updateData.step = input.step;
-    if (input.context !== undefined) updateData.context = this._jsonForWrite(input.context);
-    if (input.flowExpiresAt !== undefined) updateData.flowExpiresAt = input.flowExpiresAt;
+    if (input.context !== undefined)
+      updateData.context = this._jsonForWrite(input.context);
+    if (input.flowExpiresAt !== undefined)
+      updateData.flowExpiresAt = input.flowExpiresAt;
 
     const row = await this.prisma.conversationAgentState.upsert({
       where: { conversationId },
@@ -279,9 +321,14 @@ export class ConversationAgentStateService {
    * patient abandoned the interaction, or an operation succeeded and both
    * layers should be reset. Idempotent.
    */
-  async clearAgentState(tenantId: string, conversationId: string): Promise<void> {
+  async clearAgentState(
+    tenantId: string,
+    conversationId: string,
+  ): Promise<void> {
     await this._assertConversationBelongsToTenant(tenantId, conversationId);
-    await this.prisma.conversationAgentState.deleteMany({ where: { conversationId } });
+    await this.prisma.conversationAgentState.deleteMany({
+      where: { conversationId },
+    });
   }
 
   // ── internals ────────────────────────────────────────────────────────────
@@ -306,15 +353,24 @@ export class ConversationAgentStateService {
       pendingAction:
         input.pendingAction !== undefined
           ? input.pendingAction
-          : ((existing?.pendingAction as unknown as PendingActionPayload | null) ?? null),
-      flow: input.flow !== undefined ? input.flow : ((existing?.flow as AgentFlow | null) ?? null),
-      step: input.step !== undefined ? input.step : ((existing?.step as AgentStep | null) ?? null),
+          : ((existing?.pendingAction as unknown as PendingActionPayload | null) ??
+            null),
+      flow:
+        input.flow !== undefined
+          ? input.flow
+          : ((existing?.flow as AgentFlow | null) ?? null),
+      step:
+        input.step !== undefined
+          ? input.step
+          : ((existing?.step as AgentStep | null) ?? null),
       context:
         input.context !== undefined
           ? input.context
           : ((existing?.context as unknown as AgentFlowContext | null) ?? null),
       flowExpiresAt:
-        input.flowExpiresAt !== undefined ? input.flowExpiresAt : (existing?.flowExpiresAt ?? null),
+        input.flowExpiresAt !== undefined
+          ? input.flowExpiresAt
+          : (existing?.flowExpiresAt ?? null),
     };
 
     const fail = (reason: string): never => {
@@ -323,12 +379,14 @@ export class ConversationAgentStateService {
 
     if (merged.flow === null) {
       if (merged.step !== null) fail('step exige um flow ativo');
-      if (merged.flowExpiresAt !== null) fail('flowExpiresAt exige um flow ativo');
+      if (merged.flowExpiresAt !== null)
+        fail('flowExpiresAt exige um flow ativo');
       if (merged.context !== null) fail('context exige um flow ativo');
       return;
     }
 
-    if (!AGENT_FLOWS.includes(merged.flow)) fail(`flow desconhecido '${merged.flow}'`);
+    if (!AGENT_FLOWS.includes(merged.flow))
+      fail(`flow desconhecido '${merged.flow}'`);
     if (merged.step === null) fail('flow ativo exige um step');
     const validSteps = VALID_STEPS_PER_FLOW[merged.flow];
     if (!validSteps.includes(merged.step!)) {
@@ -339,7 +397,10 @@ export class ConversationAgentStateService {
     const ctx = merged.context ?? {};
     switch (merged.step) {
       case 'AWAITING_DOCTOR':
-        if (!Array.isArray(ctx.offeredDoctors) || ctx.offeredDoctors.length === 0) {
+        if (
+          !Array.isArray(ctx.offeredDoctors) ||
+          ctx.offeredDoctors.length === 0
+        ) {
           fail('AWAITING_DOCTOR exige offeredDoctors não-vazio');
         }
         break;
@@ -358,8 +419,13 @@ export class ConversationAgentStateService {
         }
         break;
       case 'AWAITING_APPOINTMENT_SELECTION':
-        if (!Array.isArray(ctx.offeredAppointments) || ctx.offeredAppointments.length === 0) {
-          fail('AWAITING_APPOINTMENT_SELECTION exige offeredAppointments não-vazio');
+        if (
+          !Array.isArray(ctx.offeredAppointments) ||
+          ctx.offeredAppointments.length === 0
+        ) {
+          fail(
+            'AWAITING_APPOINTMENT_SELECTION exige offeredAppointments não-vazio',
+          );
         }
         break;
       case 'AWAITING_CONFIRMATION': {
@@ -369,9 +435,12 @@ export class ConversationAgentStateService {
         const pending = merged.pendingAction as PendingActionPayload;
         if (pending.kind === 'schedule') {
           const reservationRef =
-            ctx.reservationId ?? (pending.payload?.reservation_id as string | undefined);
+            ctx.reservationId ??
+            (pending.payload?.reservation_id as string | undefined);
           if (!reservationRef) {
-            fail('AWAITING_CONFIRMATION de schedule exige a referência da reserva');
+            fail(
+              'AWAITING_CONFIRMATION de schedule exige a referência da reserva',
+            );
           }
         }
         break;
@@ -380,11 +449,18 @@ export class ConversationAgentStateService {
 
     // A selected option, when recorded, must point at something we offered.
     if (ctx.selectedOption !== undefined) {
-      const pools = [ctx.offeredDoctors, ctx.offeredSlots, ctx.offeredAppointments]
-        .filter((arr): arr is Array<{ option: number }> => Array.isArray(arr))
-        .flat();
-      if (pools.length > 0 && !pools.some((o) => o.option === ctx.selectedOption)) {
-        fail(`selectedOption ${ctx.selectedOption} não existe nas opções oferecidas`);
+      const pools: Array<{ option: number }> = [
+        ...(ctx.offeredDoctors ?? []),
+        ...(ctx.offeredSlots ?? []),
+        ...(ctx.offeredAppointments ?? []),
+      ];
+      if (
+        pools.length > 0 &&
+        !pools.some((o) => o.option === ctx.selectedOption)
+      ) {
+        fail(
+          `selectedOption ${ctx.selectedOption} não existe nas opções oferecidas`,
+        );
       }
     }
   }
@@ -414,7 +490,10 @@ export class ConversationAgentStateService {
     }
   }
 
-  private async _assertConversationBelongsToTenant(tenantId: string, conversationId: string) {
+  private async _assertConversationBelongsToTenant(
+    tenantId: string,
+    conversationId: string,
+  ) {
     const conv = await this.prisma.conversation.findFirst({
       where: { id: conversationId, tenantId },
       select: { id: true },
@@ -431,9 +510,11 @@ export class ConversationAgentStateService {
    * (Prisma.JsonNull). We map: undefined→omit (handled by caller), null→JsonNull,
    * object→object.
    */
-  private _jsonForWrite(value: unknown): Prisma.InputJsonValue | typeof Prisma.JsonNull {
+  private _jsonForWrite(
+    value: unknown,
+  ): Prisma.InputJsonValue | typeof Prisma.JsonNull {
     if (value === null || value === undefined) return Prisma.JsonNull;
-    return value as Prisma.InputJsonValue;
+    return value;
   }
 
   private _emptyResponse(conversationId: string): AgentStateResponse {
@@ -467,7 +548,8 @@ export class ConversationAgentStateService {
   ): AgentStateResponse {
     return {
       conversationId: row.conversationId,
-      pendingAction: (row.pendingAction as unknown as PendingActionPayload | null) ?? null,
+      pendingAction:
+        (row.pendingAction as unknown as PendingActionPayload | null) ?? null,
       expiresAt: row.expiresAt ? row.expiresAt.toISOString() : null,
       flow: (row.flow as AgentFlow | null) ?? null,
       step: (row.step as AgentStep | null) ?? null,
