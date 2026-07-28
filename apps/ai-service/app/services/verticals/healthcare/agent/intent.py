@@ -6,6 +6,7 @@ patient said into a typed payload that the state machine then validates.
 """
 from __future__ import annotations
 
+import re
 from typing import Literal
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -360,6 +361,72 @@ def _flow_state_prompt(
     return "\n".join(lines)
 
 
+# ── Medication-advice floor ──────────────────────────────────────────────────
+#
+# The medical_advice / out_of_scope / urgent boundary is NOT stable: the same
+# message at temperature 0 was observed returning all three across runs, and
+# adding fields to the schema shifted the distribution. A drug-interaction or
+# prescription request must never depend on that. This guard is a FLOOR applied
+# in code: it can only RAISE risk to 'medical_advice', never lower it, and the
+# model stays free to flag anything else on its own.
+#
+# Deliberately narrow: it fires only when the message names something
+# medication-like AND asks for guidance about it, so ordinary preparation
+# questions ("posso tomar água antes do exame?") are untouched.
+
+_MED_TOKENS = re.compile(
+    r"\b("
+    r"rem[eé]dio|rem[eé]dios|medicament\w*|medica[çc][ãa]o|"
+    r"antibi[oó]tic\w*|anti-?inflamat[oó]ri\w*|analg[eé]sic\w*|corticoid\w*|"
+    r"dipirona|paracetamol|ibuprofeno|amoxicilina|omeprazol|insulina|"
+    r"comprimid\w*|c[aá]psul\w*|"
+    r"dose|dosagem|posologia|"
+    r"mg|ml|\d+\s*g\b"
+    r")",
+    re.IGNORECASE,
+)
+
+# Asking for guidance rather than merely mentioning a drug.
+_ADVICE_SHAPE = re.compile(
+    r"(\b(posso|pode|podia|devo|deve|consigo)\b.{0,30}\b(tomar|usar|ingerir|beber|dar|misturar)\b"
+    r"|\bquant[oa]s?\b"
+    r"|\bqual\b.{0,20}\b(dose|dosagem|rem[eé]dio|medicament\w*)\b"
+    r"|\bpode\s+misturar\b"
+    r"|\binter(a[çc][ãa]o|age)\b)",
+    re.IGNORECASE,
+)
+
+# Prescription requests are medical advice regardless of shape — but "receita"
+# is also a cooking recipe, which belongs to out_of_scope.
+_PRESCRIPTION = re.compile(
+    r"\b(receit(a|ar|inha)|prescri\w+|atestado\s+de\s+afastamento)\b", re.IGNORECASE
+)
+_CULINARY = re.compile(r"\breceita\s+(de\s+)?(bolo|torta|comida|p[ãa]o|culin\w+|doce)", re.IGNORECASE)
+
+
+def is_medication_advice_request(message: str) -> bool:
+    """True when the patient is asking for medication/prescription guidance."""
+    if _CULINARY.search(message):
+        return False
+    if _PRESCRIPTION.search(message) and _MED_TOKENS.search(message):
+        return True
+    if _PRESCRIPTION.search(message) and re.search(
+        r"\b(m[eé]dic\w+|consulta|receita)\b", message, re.IGNORECASE
+    ):
+        return True
+    return bool(_MED_TOKENS.search(message) and _ADVICE_SHAPE.search(message))
+
+
+def enforce_medication_risk(message: str, risk: str) -> str:
+    """Raise risk to 'medical_advice' for medication questions. Never downgrades
+    an 'urgent' flag — a clinical emergency outranks a prescribing question."""
+    if risk == "urgent":
+        return risk
+    if is_medication_advice_request(message):
+        return "medical_advice"
+    return risk
+
+
 def build_classifier(api_key: str, model: str = "gpt-4o-mini") -> ChatOpenAI:
     llm = ChatOpenAI(model=model, api_key=api_key, temperature=0.0)
     return llm.with_structured_output(IntentResult)
@@ -403,4 +470,8 @@ async def classify_intent(
     corrected = enforce_weekday(message, result.date_iso)
     if corrected != result.date_iso:
         result.date_iso = corrected
+
+    # Safety floor: medication/prescription guidance must always reach the
+    # medical-advice refusal, never the generic out-of-scope reply.
+    result.risk = enforce_medication_risk(message, result.risk)  # type: ignore[assignment]
     return result

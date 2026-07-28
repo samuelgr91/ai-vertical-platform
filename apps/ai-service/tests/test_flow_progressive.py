@@ -1240,6 +1240,44 @@ def test_enforce_weekday_does_not_hijack_ordinals_or_explicit_dates():
     assert weekday_mentioned_in("pode ser terca?") == 1
 
 
+def test_medication_advice_floor_is_deterministic():
+    """The medical_advice/out_of_scope/urgent boundary proved unstable at
+    temperature 0 (the same message returned all three across runs), so a
+    medication question must be pinned in code, not left to the model."""
+    from app.services.verticals.healthcare.agent.intent import (
+        enforce_medication_risk,
+        is_medication_advice_request,
+    )
+
+    # Must ALWAYS be medical advice, whatever the model said.
+    for msg in [
+        "posso tomar dipirona com meu remedio?",
+        "posso tomar esse remédio com outro?",
+        "me manda receita de antibiotico entao",
+        "qual a dose de paracetamol?",
+        "quantos mg devo tomar?",
+        "pode misturar meu medicamento com ibuprofeno?",
+    ]:
+        assert is_medication_advice_request(msg), msg
+        assert enforce_medication_risk(msg, "none") == "medical_advice", msg
+        assert enforce_medication_risk(msg, "medical_advice") == "medical_advice"
+
+    # Must NOT hijack ordinary clinic questions.
+    for msg in [
+        "posso tomar água antes do exame?",
+        "posso tomar café antes do jejum?",
+        "quero marcar uma consulta",
+        "quantos médicos vocês têm?",
+        "me passa a receita de bolo de cenoura",
+        "vocês emitem atestado médico?",
+    ]:
+        assert not is_medication_advice_request(msg), msg
+        assert enforce_medication_risk(msg, "none") == "none", msg
+
+    # An urgent flag outranks the floor and is never downgraded.
+    assert enforce_medication_risk("posso tomar dipirona?", "urgent") == "urgent"
+
+
 def test_extract_option_number():
     assert nodes._extract_option_number("opção 2") == 2
     assert nodes._extract_option_number("Opcao 12 por favor") == 12
