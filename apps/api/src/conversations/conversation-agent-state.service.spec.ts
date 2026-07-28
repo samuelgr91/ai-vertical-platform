@@ -948,3 +948,194 @@ describe('ConversationAgentStateService — expiry coherence (Point 2 §3.5)', (
     expect(res.step).toBeNull();
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Point 2 §3.6 — compensation when releasing the pre-reservation FAILS.
+//
+// The reservation id lives only inside pendingAction.payload. If we wipe the
+// row while the release failed, that handle is gone forever. These tests pin
+// the contract: an unexpected release failure PRESERVES the reference and
+// retries later; an "already gone / already settled" failure does not.
+//
+// The companion guarantee — that an unreleased reservation still stops
+// blocking the slot on its own — is asserted in events.service.spec.ts
+// ("expired reservations never permanently block a slot").
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('ConversationAgentStateService — release failure compensation', () => {
+  const expiredRow = () => ({
+    conversationId: CONV_A,
+    tenantId: TENANT_A,
+    pendingAction: SAMPLE_PENDING, // payload.reservation_id === 'ev-1'
+    expiresAt: new Date(Date.now() - 10_000),
+    flow: 'SCHEDULE',
+    step: 'AWAITING_CONFIRMATION',
+    context: { doctorId: 'prof-x', reservationId: 'ev-1' },
+    flowExpiresAt: new Date(Date.now() + 30 * 60_000),
+  });
+
+  it('keeps the reservation reference in the DB when the release fails unexpectedly', async () => {
+    const events = makeEventsMock();
+    events.releaseReservation.mockRejectedValueOnce(new Error('db down'));
+    const prisma = makePrismaMock({
+      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
+      states: [expiredRow()],
+    });
+    const svc = await build(prisma, events);
+
+    const res = await svc.getAgentState(TENANT_A, CONV_A);
+
+    // Patient-facing behaviour is unchanged: the pending is reported as gone.
+    expect(res.pendingAction).toBeNull();
+    expect(res.expired.pending).toBe(true);
+    expect(res.flow).toBeNull();
+
+    // But the row survives and still carries the reservation id to compensate.
+    const kept = prisma._states.get(CONV_A);
+    expect(kept).toBeDefined();
+    expect(
+      (kept!.pendingAction as PendingActionPayload).payload.reservation_id,
+    ).toBe('ev-1');
+    // The dead flow layer is cleared even so — no zombie step survives.
+    expect(kept!.flow).toBeNull();
+    expect(kept!.step).toBeNull();
+    expect(prisma.conversationAgentState.delete).not.toHaveBeenCalled();
+  });
+
+  it('retries the release on the next read and only then drops the row', async () => {
+    const events = makeEventsMock();
+    events.releaseReservation.mockRejectedValueOnce(new Error('db down'));
+    const prisma = makePrismaMock({
+      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
+      states: [expiredRow()],
+    });
+    const svc = await build(prisma, events);
+
+    await svc.getAgentState(TENANT_A, CONV_A); // 1st: fails, reference kept
+    expect(prisma._states.get(CONV_A)).toBeDefined();
+
+    const res2 = await svc.getAgentState(TENANT_A, CONV_A); // 2nd: succeeds
+    expect(events.releaseReservation).toHaveBeenCalledTimes(2);
+    expect(events.releaseReservation).toHaveBeenLastCalledWith(
+      TENANT_A,
+      'ev-1',
+    );
+    expect(res2.pendingAction).toBeNull();
+    // Compensation done → nothing left to keep.
+    expect(prisma._states.get(CONV_A)).toBeUndefined();
+  });
+
+  it('treats NotFound as settled (reservation already gone) and clears the row', async () => {
+    const events = makeEventsMock();
+    events.releaseReservation.mockRejectedValueOnce(
+      new NotFoundException('Reserva não encontrada'),
+    );
+    const prisma = makePrismaMock({
+      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
+      states: [expiredRow()],
+    });
+    const svc = await build(prisma, events);
+
+    await svc.getAgentState(TENANT_A, CONV_A);
+    expect(prisma._states.get(CONV_A)).toBeUndefined();
+  });
+
+  it('treats BadRequest as settled (already confirmed/cancelled) and clears the row', async () => {
+    const events = makeEventsMock();
+    events.releaseReservation.mockRejectedValueOnce(
+      new BadRequestException(
+        "Não é possível liberar evento em estado 'scheduled'.",
+      ),
+    );
+    const prisma = makePrismaMock({
+      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
+      states: [expiredRow()],
+    });
+    const svc = await build(prisma, events);
+
+    await svc.getAgentState(TENANT_A, CONV_A);
+    expect(prisma._states.get(CONV_A)).toBeUndefined();
+  });
+
+  it('clearAgentState retries the release for an expired pending before deleting', async () => {
+    const events = makeEventsMock();
+    const prisma = makePrismaMock({
+      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
+      states: [expiredRow()],
+    });
+    const svc = await build(prisma, events);
+
+    await svc.clearAgentState(TENANT_A, CONV_A);
+
+    expect(events.releaseReservation).toHaveBeenCalledWith(TENANT_A, 'ev-1');
+    expect(prisma._states.get(CONV_A)).toBeUndefined();
+  });
+
+  it('clearAgentState does NOT delete the row when the retried release fails', async () => {
+    const events = makeEventsMock();
+    events.releaseReservation.mockRejectedValueOnce(new Error('db down'));
+    const prisma = makePrismaMock({
+      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
+      states: [expiredRow()],
+    });
+    const svc = await build(prisma, events);
+
+    await svc.clearAgentState(TENANT_A, CONV_A);
+
+    const kept = prisma._states.get(CONV_A);
+    expect(kept).toBeDefined();
+    expect(
+      (kept!.pendingAction as PendingActionPayload).payload.reservation_id,
+    ).toBe('ev-1');
+    expect(kept!.flow).toBeNull();
+  });
+
+  it('clearAgentState leaves a still-valid pending alone (no release, normal wipe)', async () => {
+    const events = makeEventsMock();
+    const prisma = makePrismaMock({
+      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
+      states: [
+        {
+          ...expiredRow(),
+          expiresAt: new Date(Date.now() + 60_000), // NOT expired
+        },
+      ],
+    });
+    const svc = await build(prisma, events);
+
+    await svc.clearAgentState(TENANT_A, CONV_A);
+
+    // confirm/decline own the release for a live pending — clearing must not
+    // second-guess them.
+    expect(events.releaseReservation).not.toHaveBeenCalled();
+    expect(prisma._states.get(CONV_A)).toBeUndefined();
+  });
+
+  it('a cancel/reschedule pending has no reservation to compensate (row cleared)', async () => {
+    const events = makeEventsMock();
+    const prisma = makePrismaMock({
+      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
+      states: [
+        {
+          conversationId: CONV_A,
+          tenantId: TENANT_A,
+          pendingAction: {
+            kind: 'cancel',
+            payload: { event_id: 'ev-9' },
+            summary: 'x',
+          },
+          expiresAt: new Date(Date.now() - 10_000),
+          flow: 'CANCEL',
+          step: 'AWAITING_CONFIRMATION',
+          context: { appointmentId: 'ev-9' },
+          flowExpiresAt: new Date(Date.now() + 30 * 60_000),
+        },
+      ],
+    });
+    const svc = await build(prisma, events);
+
+    await svc.getAgentState(TENANT_A, CONV_A);
+    expect(events.releaseReservation).not.toHaveBeenCalled();
+    expect(prisma._states.get(CONV_A)).toBeUndefined();
+  });
+});

@@ -219,12 +219,23 @@ export class ConversationAgentStateService {
     if (pendingExpired || flowExpired) {
       // Free the pre-reserved slot tied to the expired confirmation. The
       // reservation's own TTL (aligned with expiresAt) already guarantees the
-      // slot returns to the pool; the explicit release just makes it prompt.
-      if (pendingExpired) {
-        await this._releaseReservationIfAny(tenantId, row.pendingAction);
-      }
+      // slot stops blocking availability; the explicit release just makes it
+      // prompt AND removes the dead row.
+      //
+      // If the release fails for an unexpected reason we must NOT erase the
+      // pending action: `payload.reservation_id` is the only handle left to
+      // compensate with. We keep it in the DB (a "compensation pending" row),
+      // mask it as expired in the response so the patient-facing behaviour is
+      // unchanged, and retry the release on every subsequent read until it
+      // succeeds. See _releaseReservationIfAny for the outcome semantics.
+      const releaseOutcome = pendingExpired
+        ? await this._releaseReservationIfAny(tenantId, row.pendingAction)
+        : 'not-needed';
+      const keepPendingForCompensation = releaseOutcome === 'failed';
+
+      const clearPendingInDb = pendingExpired && !keepPendingForCompensation;
       const wouldBeEmpty =
-        (pendingExpired || row.pendingAction === null) &&
+        (clearPendingInDb || row.pendingAction === null) &&
         (flowExpired ||
           (row.flow === null && row.step === null && row.context === null));
 
@@ -236,7 +247,7 @@ export class ConversationAgentStateService {
         await this.prisma.conversationAgentState.update({
           where: { conversationId },
           data: {
-            ...(pendingExpired
+            ...(clearPendingInDb
               ? { pendingAction: Prisma.JsonNull, expiresAt: null }
               : {}),
             ...(flowExpired
@@ -251,6 +262,8 @@ export class ConversationAgentStateService {
         });
       }
 
+      // The response always masks an expired pending as absent — the agent
+      // must never act on it, whether or not the compensation succeeded.
       return this._toResponse(
         {
           ...row,
@@ -320,12 +333,46 @@ export class ConversationAgentStateService {
    * Full wipe — used when the agent decides "start over": handoff completed,
    * patient abandoned the interaction, or an operation succeeded and both
    * layers should be reset. Idempotent.
+   *
+   * One exception: a row holding an EXPIRED schedule confirmation still owns
+   * the only reference to its pre-reservation. Deleting it blindly would strand
+   * that reservation with no handle to compensate, so we first retry the
+   * release; only when that settles (released or nothing-to-free) do we delete.
+   * Non-expired pendings are untouched here — confirm/decline own their own
+   * release path, and clearing them is the agent's explicit decision.
    */
   async clearAgentState(
     tenantId: string,
     conversationId: string,
   ): Promise<void> {
     await this._assertConversationBelongsToTenant(tenantId, conversationId);
+
+    const row = await this.prisma.conversationAgentState.findUnique({
+      where: { conversationId },
+    });
+    if (!row) return; // idempotent no-op
+
+    if (this._isExpired(row.expiresAt) && row.pendingAction !== null) {
+      const outcome = await this._releaseReservationIfAny(
+        tenantId,
+        row.pendingAction,
+      );
+      if (outcome === 'failed') {
+        // Keep the reference; drop only the flow layer so no stale step
+        // survives. The next read retries the release.
+        await this.prisma.conversationAgentState.update({
+          where: { conversationId },
+          data: {
+            flow: null,
+            step: null,
+            context: Prisma.JsonNull,
+            flowExpiresAt: null,
+          },
+        });
+        return;
+      }
+    }
+
     await this.prisma.conversationAgentState.deleteMany({
       where: { conversationId },
     });
@@ -467,26 +514,44 @@ export class ConversationAgentStateService {
 
   /**
    * Best-effort release of the pre-reservation referenced by an (expired)
-   * schedule pending action. Errors are logged, never propagated — the
-   * reservation TTL in EventsService is the hard guarantee; this is hygiene.
+   * schedule pending action.
+   *
+   * Outcomes:
+   *   'not-needed' — nothing to free: not a schedule pending, no reservation
+   *                  reference, or the reservation is already gone/cancelled/
+   *                  confirmed (NotFound / BadRequest from EventsService).
+   *   'released'   — the slot was actively returned to the pool.
+   *   'failed'     — an UNEXPECTED error (infra/DB). The caller must NOT drop
+   *                  the reservation reference: it is the only handle left for
+   *                  compensation, and we retry on the next read.
    */
   private async _releaseReservationIfAny(
     tenantId: string,
     pendingAction: Prisma.JsonValue | null,
-  ): Promise<void> {
+  ): Promise<'released' | 'not-needed' | 'failed'> {
     const pending = pendingAction as unknown as PendingActionPayload | null;
-    if (!pending || pending.kind !== 'schedule') return;
+    if (!pending || pending.kind !== 'schedule') return 'not-needed';
     const reservationId = pending.payload?.reservation_id as string | undefined;
-    if (!reservationId) return;
+    if (!reservationId) return 'not-needed';
     try {
       await this.eventsService.releaseReservation(tenantId, reservationId);
+      return 'released';
     } catch (err) {
-      // NotFound/BadRequest = reservation already gone or already confirmed —
-      // nothing to free. Anything else is logged for ops but must not block
-      // the state read.
-      this.logger.warn(
-        `Falha ao liberar reserva ${reservationId} de pending expirado: ${String(err)}`,
+      // NotFound = row already gone; BadRequest = not in 'reserved' state
+      // (already cancelled or already confirmed). Both mean "nothing left to
+      // free" — the compensation is complete by definition.
+      if (
+        err instanceof NotFoundException ||
+        err instanceof BadRequestException
+      ) {
+        return 'not-needed';
+      }
+      // Infra failure. Log AND signal, so the caller keeps the reference.
+      this.logger.error(
+        `Falha inesperada ao liberar reserva ${reservationId} de pending expirado; ` +
+          `mantendo a referência para nova tentativa: ${String(err)}`,
       );
+      return 'failed';
     }
   }
 

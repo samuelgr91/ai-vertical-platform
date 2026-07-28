@@ -26,6 +26,9 @@ on:
 env:
   # Dummy — prisma generate/validate never connect, they only require the var.
   DATABASE_URL: "postgresql://ci:ci@localhost:5432/ci"
+  # corepack must install the exact pnpm from `packageManager` without stopping
+  # to ask; the prompt is interactive and would hang/fail the runner.
+  COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
 
 jobs:
   api:
@@ -38,8 +41,10 @@ jobs:
         with:
           node-version: 22
 
-      - name: Enable corepack (pnpm from packageManager field)
-        run: corepack enable
+      - name: Enable corepack (pnpm pinned by the packageManager field)
+        run: |
+          corepack enable
+          pnpm --version   # must print the packageManager version (10.15.0)
 
       - name: Install (frozen lockfile)
         run: pnpm install --frozen-lockfile
@@ -74,7 +79,9 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt pytest
+          # requirements.txt is fully pinned; pytest is pinned here for the
+          # same reason — an unpinned major could change collection behaviour.
+          pip install -r requirements.txt "pytest==9.1.0"
 
       - name: Graph compiles
         run: python -c "from app.services.verticals.healthcare.agent.graph import build_graph; build_graph(); print('graph OK')"
