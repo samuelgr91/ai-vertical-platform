@@ -69,7 +69,15 @@ class World:
         }
         self.events: dict[str, dict] = {}
         self.agent_states: dict[str, dict] = {}
+        # conversation -> {idempotencyKey: storedEnvelope}. Mirrors the
+        # ConversationAgentStateMutation table.
+        self.mutations: dict[str, dict[str, dict]] = {}
         self.conversations: dict[str, str] = {CONV_1: TENANT_A, CONV_2: TENANT_A}
+        # Turn counter lives here, not on the harness: request ids come from
+        # Message rows, which are globally unique and survive a service
+        # restart. Resetting it per instance would make a post-restart turn
+        # reuse an old key and (correctly) replay instead of advancing.
+        self.turn_seq = 0
         self.fail: dict[str, int] = {}  # method name → forced HTTP status
         self.released: list[str] = []  # reservation ids explicitly released
         self._seq = 0
@@ -264,6 +272,64 @@ class FakeBackend:
         return ApiResponse(status=200, data={"id": event_id})
 
     # ── agent-state envelope (mirrors the NestJS semantics) ─────────────
+    #
+    # Point 3: the fake now models the same concurrency contract as the real
+    # Core API — a monotonic `version`, compare-and-set on writes, a durable
+    # idempotency ledger, and a tombstone row that is never deleted. Without
+    # that, these integration tests would exercise a contract nobody ships.
+
+    def _envelope_of(self, conversation_id: str, row: dict, expired: dict) -> dict:
+        return {
+            "conversationId": conversation_id,
+            **{k: row.get(k) for k in
+               ("pendingAction", "expiresAt", "flow", "step", "context", "flowExpiresAt")},
+            "version": row.get("version", 0),
+            "updatedAt": _future_iso(0),
+            "expired": expired,
+        }
+
+    def _apply_mutation(
+        self,
+        conversation_id: str,
+        expected_version: int,
+        idempotency_key: str,
+        build_next: Any,
+    ) -> ApiResponse:
+        """Shared CAS + idempotency path for both write endpoints."""
+        ledger = self.world.mutations.setdefault(conversation_id, {})
+        if idempotency_key in ledger:
+            # Replay: same result, version untouched.
+            return ApiResponse(status=200, data=ledger[idempotency_key])
+
+        row = self.world.agent_states.get(conversation_id)
+        current_version = row.get("version", 0) if row else 0
+        if current_version != expected_version:
+            return ApiResponse(
+                status=409,
+                data={
+                    "code": "STATE_VERSION_CONFLICT",
+                    "expectedVersion": expected_version,
+                    "currentVersion": current_version,
+                },
+                text="conflito de versão",
+            )
+
+        base = row or {
+            "pendingAction": None, "expiresAt": None, "flow": None,
+            "step": None, "context": None, "flowExpiresAt": None, "version": 0,
+        }
+        nxt = build_next(base)
+        err = _validate_envelope(nxt)
+        if err:
+            # A rejected mutation must not bump the version.
+            return ApiResponse(status=400, data={"code": "INVALID_STATE"}, text=err)
+
+        nxt["version"] = current_version + 1
+        self.world.agent_states[conversation_id] = nxt
+        envelope = self._envelope_of(conversation_id, nxt, {"flow": False, "pending": False})
+        ledger[idempotency_key] = envelope
+        return ApiResponse(status=200, data=envelope)
+
     async def get_agent_state(self, conversation_id: str) -> ApiResponse:
         forced = self._forced("get_agent_state")
         if forced:
@@ -271,13 +337,13 @@ class FakeBackend:
         if not self._conv_ok(conversation_id):
             return ApiResponse(status=404, data=None, text="Conversa não encontrada")
         row = self.world.agent_states.get(conversation_id)
-        empty = {
-            "conversationId": conversation_id, "pendingAction": None, "expiresAt": None,
-            "flow": None, "step": None, "context": None, "flowExpiresAt": None,
-            "version": 1, "updatedAt": _future_iso(0), "expired": {"flow": False, "pending": False},
-        }
         if not row:
-            return ApiResponse(status=200, data=empty)
+            return ApiResponse(status=200, data={
+                "conversationId": conversation_id, "pendingAction": None, "expiresAt": None,
+                "flow": None, "step": None, "context": None, "flowExpiresAt": None,
+                "version": 0, "updatedAt": _future_iso(0),
+                "expired": {"flow": False, "pending": False},
+            })
 
         now = datetime.now(timezone.utc)
         pend_exp = bool(row.get("expiresAt")) and datetime.fromisoformat(row["expiresAt"]) <= now
@@ -293,6 +359,7 @@ class FakeBackend:
                 self.world.events[rid]["status"] = "cancelled"
                 self.world.released.append(rid)
         if pend_exp or flow_exp:
+            # Expiry cleanup is itself a versioned mutation.
             if pend_exp:
                 row["pendingAction"] = None
                 row["expiresAt"] = None
@@ -301,41 +368,45 @@ class FakeBackend:
                 row["step"] = None
                 row["context"] = None
                 row["flowExpiresAt"] = None
-            if not row.get("pendingAction") and not row.get("flow"):
-                self.world.agent_states.pop(conversation_id, None)
-            return ApiResponse(status=200, data={
-                **empty, **{k: row.get(k) for k in ("pendingAction", "expiresAt", "flow", "step", "context", "flowExpiresAt")},
-                "expired": {"flow": flow_exp, "pending": pend_exp},
-            })
-        return ApiResponse(status=200, data={
-            **empty, **{k: row.get(k) for k in ("pendingAction", "expiresAt", "flow", "step", "context", "flowExpiresAt")},
-        })
+            row["version"] = row.get("version", 0) + 1
+            # The row SURVIVES even when empty (tombstone).
+            self.world.agent_states[conversation_id] = row
+            return ApiResponse(status=200, data=self._envelope_of(
+                conversation_id, row, {"flow": flow_exp, "pending": pend_exp}))
+        return ApiResponse(status=200, data=self._envelope_of(
+            conversation_id, row, {"flow": False, "pending": False}))
 
-    async def put_agent_state(self, conversation_id: str, *, pending_action=None, expires_at_iso=None,
+    async def put_agent_state(self, conversation_id: str, *, expected_version: int,
+                              idempotency_key: str, pending_action=None, expires_at_iso=None,
                               flow=None, step=None, context=None, flow_expires_at_iso=None) -> ApiResponse:
         forced = self._forced("put_agent_state")
         if forced:
             return forced
         if not self._conv_ok(conversation_id):
             return ApiResponse(status=404, data=None, text="Conversa não encontrada")
-        env = {
-            "pendingAction": pending_action, "expiresAt": expires_at_iso,
-            "flow": flow, "step": step, "context": context, "flowExpiresAt": flow_expires_at_iso,
-        }
-        err = _validate_envelope(env)
-        if err:
-            return ApiResponse(status=400, data=None, text=f"Estado de fluxo inválido: {err}")
-        self.world.agent_states[conversation_id] = env
-        return ApiResponse(status=200, data={**env, "conversationId": conversation_id})
+        return self._apply_mutation(
+            conversation_id, expected_version, idempotency_key,
+            lambda _base: {
+                "pendingAction": pending_action, "expiresAt": expires_at_iso,
+                "flow": flow, "step": step, "context": context,
+                "flowExpiresAt": flow_expires_at_iso,
+            },
+        )
 
-    async def clear_agent_state(self, conversation_id: str) -> ApiResponse:
+    async def clear_agent_state(self, conversation_id: str, *, expected_version: int,
+                                idempotency_key: str) -> ApiResponse:
         forced = self._forced("clear_agent_state")
         if forced:
             return forced
         if not self._conv_ok(conversation_id):
             return ApiResponse(status=404, data=None, text="Conversa não encontrada")
-        self.world.agent_states.pop(conversation_id, None)
-        return ApiResponse(status=204, data=None)
+        return self._apply_mutation(
+            conversation_id, expected_version, idempotency_key,
+            lambda _base: {
+                "pendingAction": None, "expiresAt": None, "flow": None,
+                "step": None, "context": None, "flowExpiresAt": None,
+            },
+        )
 
 
 # ── Scripted classifier ──────────────────────────────────────────────────────
@@ -359,7 +430,7 @@ class Harness:
         self.classifier_calls: list[dict] = []
 
     async def turn(self, message: str, result: IntentResult, *, conversation_id: str = CONV_1,
-                   tenant_id: str = TENANT_A) -> service.Result:
+                   tenant_id: str = TENANT_A, request_id: str | None = None) -> service.Result:
         calls = self.classifier_calls
 
         async def fake_classify(**kwargs):
@@ -368,15 +439,22 @@ class Harness:
 
         world = self.world
 
-        def make_backend(*, tenant_id: str, contact_id: str, timeout: float = 15.0):
+        def make_backend(*, tenant_id: str, contact_id: str, timeout: float = 15.0,
+                         lock_token: str | None = None):
             return FakeBackend(tenant_id=tenant_id, contact_id=contact_id, world=world)
 
         with patch.object(nodes, "classify_intent", fake_classify), \
              patch.object(nodes, "BackendClient", make_backend), \
              patch.object(service, "BackendClient", make_backend):
+            # Each turn gets its own stable request id, exactly like the
+            # Message row id the Core API propagates. Stable within a turn
+            # (so a retry replays), distinct across turns (so keys of
+            # different turns never collide).
+            self.world.turn_seq += 1
             return await service.run_receptionist(
                 message=message, contact_id=CONTACT, tenant_id=tenant_id,
                 conversation_id=conversation_id, api_key="test-key", history=[],
+                request_id=request_id or f"req-{conversation_id}-{self.world.turn_seq}",
             )
 
 
@@ -385,7 +463,26 @@ def run(coro):
 
 
 def state_of(world: World, conv: str = CONV_1) -> dict | None:
+    """The stored row, or None when nothing was ever written.
+
+    Point 3: a *cleared* conversation keeps a tombstone row (all layers null,
+    version preserved), so `state_of(...) is None` no longer means "cleared".
+    Use `is_cleared()` for that.
+    """
     return world.agent_states.get(conv)
+
+
+def is_cleared(world: World, conv: str = CONV_1) -> bool:
+    """True when no flow and no pending action survive for this conversation."""
+    row = world.agent_states.get(conv)
+    if row is None:
+        return True
+    return not row.get("pendingAction") and not row.get("flow") and not row.get("step")
+
+
+def version_of(world: World, conv: str = CONV_1) -> int:
+    row = world.agent_states.get(conv)
+    return row.get("version", 0) if row else 0
 
 
 # ── Shared scenario steps ────────────────────────────────────────────────────
@@ -592,7 +689,7 @@ def test_13_30_full_progressive_flow_confirms_and_clears():
         assert confirmed[0]["startsAt"] == SLOTS[1]
         assert confirmed[0]["professionalId"] == DOC_JOAO["id"]
         # Completed state must be wiped (no zombie flow).
-        assert state_of(world) is None
+        assert is_cleared(world)
     run(scenario())
 
 
@@ -612,7 +709,7 @@ def test_14_decline_releases_reservation():
         assert "não vou agendar" in r.reply.lower()
         assert world.events[rid]["status"] == "cancelled"
         assert rid in world.released
-        assert state_of(world) is None
+        assert is_cleared(world)
     run(scenario())
 
 
@@ -631,7 +728,7 @@ def test_15_abandon_mid_flow_releases_and_clears():
         r = await h.turn("deixa pra lá", IR(intent="decline", dialogue_act="abandon_flow"))
         assert "cancelei o processo" in r.reply.lower()
         assert world.events[rid]["status"] == "cancelled"
-        assert state_of(world) is None
+        assert is_cleared(world)
         # Nothing was scheduled.
         assert not any(e["status"] == "scheduled" for e in world.events.values())
     run(scenario())
@@ -691,7 +788,7 @@ def test_17_urgency_mid_flow_interrupts_and_releases():
         assert "192" in r.reply or "SAMU" in r.reply
         assert r.needs_handoff and r.handoff_reason == "urgency"
         assert world.events[rid]["status"] == "cancelled"
-        assert state_of(world) is None  # administrative state wiped
+        assert is_cleared(world)  # administrative state wiped
     run(scenario())
 
 
@@ -714,7 +811,7 @@ def test_18_confirmation_expiry_releases_and_notifies():
         assert "expirou" in r.reply.lower()
         assert "✅" not in r.reply  # nothing confirmed from a dead pending
         assert world.events[rid]["status"] == "cancelled"
-        assert state_of(world) is None  # no flow=SCHEDULE/AWAITING_CONFIRMATION zombie
+        assert is_cleared(world)  # no flow=SCHEDULE/AWAITING_CONFIRMATION zombie
     run(scenario())
 
 
@@ -915,7 +1012,7 @@ def test_25_confirm_error_statuses(status, expect_handoff, expect_reason, forbid
         if expect_reason:
             assert r.handoff_reason == expect_reason
         # Flow/pending cleared → no zombie confirmation.
-        assert state_of(world) is None
+        assert is_cleared(world)
     run(scenario())
 
 
@@ -940,7 +1037,7 @@ def test_26_cancel_multiple_pick_then_confirm():
         assert "✅" in r3.reply and "cancelada" in r3.reply.lower()
         assert world.events[idb]["status"] == "cancelled"
         assert world.events[ida]["status"] == "scheduled"  # the other one survives
-        assert state_of(world) is None
+        assert is_cleared(world)
     run(scenario())
 
 
@@ -964,7 +1061,7 @@ def test_27_reschedule_multiple_pick_date_confirm():
         assert "reagendada" in r3.reply.lower()
         assert world.events[ida]["startsAt"] == f"{DATE}T18:00:00.000Z"  # 15:00 BRT
         assert world.events[idb]["startsAt"] == f"{DATE}T13:00:00.000Z"  # untouched
-        assert state_of(world) is None
+        assert is_cleared(world)
     run(scenario())
 
 
@@ -984,7 +1081,7 @@ def test_28_point1_single_shot_schedule_still_works():
         assert st["pendingAction"]["kind"] == "schedule"
         r2 = await _confirm(h)
         assert "✅" in r2.reply
-        assert state_of(world) is None
+        assert is_cleared(world)
     run(scenario())
 
 

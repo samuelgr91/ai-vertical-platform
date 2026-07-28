@@ -29,11 +29,63 @@ class ApiResponse:
     def ok(self) -> bool:
         return 200 <= self.status < 300
 
+    # ── Point 3 — structured outcomes ────────────────────────────────────
+    #
+    # These must never be collapsed into "no state". A conflict, a lost lock
+    # or an unavailable coordinator each demand a different reaction, and
+    # treating any of them as "nothing is stored" is exactly how a stale turn
+    # would overwrite fresh state.
+
+    @property
+    def code(self) -> str | None:
+        """The Core API's structured error code, when present."""
+        if isinstance(self.data, dict):
+            value = self.data.get("code")
+            if isinstance(value, str):
+                return value
+        return None
+
+    @property
+    def is_version_conflict(self) -> bool:
+        return self.status == 409 and self.code == "STATE_VERSION_CONFLICT"
+
+    @property
+    def is_idempotency_reuse(self) -> bool:
+        return self.status == 409 and self.code == "IDEMPOTENCY_KEY_REUSED"
+
+    @property
+    def is_lock_lost(self) -> bool:
+        return self.status == 423 or self.code == "CONVERSATION_LOCK_LOST"
+
+    @property
+    def is_lock_unavailable(self) -> bool:
+        return self.status == 503 or self.code == "CONVERSATION_LOCK_UNAVAILABLE"
+
+    @property
+    def is_precondition_required(self) -> bool:
+        return self.status == 428
+
+    @property
+    def current_version(self) -> int | None:
+        """Version the server says is current — only on a version conflict."""
+        if isinstance(self.data, dict):
+            value = self.data.get("currentVersion")
+            if isinstance(value, int):
+                return value
+        return None
+
 
 class BackendClient:
     """Wraps httpx with internal-token auth and the active tenant header."""
 
-    def __init__(self, *, tenant_id: str, contact_id: str, timeout: float = 15.0):
+    def __init__(
+        self,
+        *,
+        tenant_id: str,
+        contact_id: str,
+        timeout: float = 15.0,
+        lock_token: str | None = None,
+    ):
         s = get_settings()
         self._base = s.CORE_API_URL
         self._headers = {
@@ -44,6 +96,9 @@ class BackendClient:
         self._timeout = timeout
         self._tenant_id = tenant_id
         self._contact_id = contact_id
+        # Point 3: proof that this run still owns the conversation. Forwarded
+        # on every mutation so a superseded execution cannot write.
+        self._lock_token = lock_token
 
     # ── Generic verbs ────────────────────────────────────────────────────
     async def get(self, path: str, **params: Any) -> ApiResponse:
@@ -160,14 +215,29 @@ class BackendClient:
         *,
         pending_action: dict,
         expires_at_iso: str | None,
+        expected_version: int,
+        idempotency_key: str,
     ) -> ApiResponse:
-        body: dict = {"pendingAction": pending_action}
+        body: dict = {
+            "pendingAction": pending_action,
+            **self._envelope(expected_version, idempotency_key),
+        }
         if expires_at_iso is not None:
             body["expiresAt"] = expires_at_iso
         return await self._put(f"/conversations/{conversation_id}/pending-action", body)
 
-    async def clear_pending_action(self, conversation_id: str) -> ApiResponse:
-        return await self.delete(f"/conversations/{conversation_id}/pending-action")
+    async def clear_pending_action(
+        self,
+        conversation_id: str,
+        *,
+        expected_version: int,
+        idempotency_key: str,
+    ) -> ApiResponse:
+        # POST .../clear, not DELETE: the concurrency envelope travels in a body.
+        return await self.post(
+            f"/conversations/{conversation_id}/pending-action/clear",
+            self._envelope(expected_version, idempotency_key),
+        )
 
     # ── Full agent-state envelope (Point 2) ─────────────────────────────────
     #
@@ -193,6 +263,8 @@ class BackendClient:
         self,
         conversation_id: str,
         *,
+        expected_version: int,
+        idempotency_key: str,
         pending_action: dict | None = _UNSET,
         expires_at_iso: str | None = _UNSET,
         flow: str | None = _UNSET,
@@ -203,8 +275,11 @@ class BackendClient:
         """Partial upsert. Fields left as _UNSET are omitted from the body,
         so the server preserves the existing value. Pass `None` to explicitly
         clear a field. This matches the semantics of the NestJS DTO.
+
+        `expected_version` and `idempotency_key` are mandatory (Point 3): the
+        server compare-and-sets on the version and replays a repeated key.
         """
-        body: dict = {}
+        body: dict = self._envelope(expected_version, idempotency_key)
         if pending_action is not _UNSET:
             body["pendingAction"] = pending_action
         if expires_at_iso is not _UNSET:
@@ -219,9 +294,34 @@ class BackendClient:
             body["flowExpiresAt"] = flow_expires_at_iso
         return await self._put(f"/conversations/{conversation_id}/agent-state", body)
 
-    async def clear_agent_state(self, conversation_id: str) -> ApiResponse:
-        """Full wipe (both layers). Idempotent server-side."""
-        return await self.delete(f"/conversations/{conversation_id}/agent-state")
+    async def clear_agent_state(
+        self,
+        conversation_id: str,
+        *,
+        expected_version: int,
+        idempotency_key: str,
+    ) -> ApiResponse:
+        """Full wipe of both layers.
+
+        The row survives as a tombstone so `version` keeps growing — that is
+        what makes a stale expectedVersion impossible to resurrect.
+        """
+        return await self.post(
+            f"/conversations/{conversation_id}/agent-state/clear",
+            self._envelope(expected_version, idempotency_key),
+        )
+
+    def _envelope(self, expected_version: int, idempotency_key: str) -> dict:
+        """Concurrency preconditions carried by every mutation."""
+        body: dict = {
+            "expectedVersion": expected_version,
+            "idempotencyKey": idempotency_key,
+        }
+        # Only sent when this run actually holds the conversation lock; the
+        # server rejects a token that is no longer the current owner.
+        if self._lock_token:
+            body["lockToken"] = self._lock_token
+        return body
 
     async def _put(self, path: str, json: dict) -> ApiResponse:
         async with httpx.AsyncClient() as c:

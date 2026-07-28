@@ -9,6 +9,8 @@ import {
   ValidateNested,
 } from 'class-validator';
 
+import { MutationEnvelopeDto } from './mutation-envelope.dto';
+
 export class PendingActionDto {
   @IsString()
   @IsIn(['schedule', 'cancel', 'reschedule'])
@@ -22,7 +24,11 @@ export class PendingActionDto {
   summary!: string;
 }
 
-export class UpsertPendingActionDto {
+/**
+ * Point 3: extends the concurrency envelope, so expectedVersion and
+ * idempotencyKey are mandatory here exactly like on every other mutation.
+ */
+export class UpsertPendingActionDto extends MutationEnvelopeDto {
   @ValidateNested()
   @Type(() => PendingActionDto)
   pendingAction!: PendingActionDto;

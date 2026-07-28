@@ -45,6 +45,7 @@
     "cloudinary": "^2.10.0",
     "form-data": "^4.0.5",
     "googleapis": "^173.0.0",
+    "ioredis": "^5.11.1",
     "nodemailer": "^8.0.10",
     "passport": "^0.7.0",
     "passport-jwt": "^4.0.1",

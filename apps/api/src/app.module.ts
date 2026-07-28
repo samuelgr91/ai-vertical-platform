@@ -4,6 +4,7 @@ import { ScheduleModule } from '@nestjs/schedule';
 import { APP_GUARD } from '@nestjs/core';
 import { AiServiceModule } from './ai-service/ai-service.module';
 import { AuthModule } from './auth/auth.module';
+import { RedisModule } from './redis/redis.module';
 import { StorageModule } from './storage/storage.module';
 import { JwtAuthGuard } from './auth/guards/jwt-auth.guard';
 import { CasesModule } from './cases/cases.module';
@@ -42,6 +43,8 @@ import { EducationSchedulerModule } from './education/education-scheduler.module
     }),
     PrismaModule,
     StorageModule,
+    // Global: one Redis connection + the per-conversation lock (Point 3).
+    RedisModule,
     AuthModule,
     AiServiceModule,
     HealthModule,

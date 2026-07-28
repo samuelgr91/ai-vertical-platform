@@ -19,6 +19,7 @@ import {
   AgentFlow,
   AgentStep,
 } from '../conversation-agent-state.service';
+import { MutationEnvelopeDto } from './mutation-envelope.dto';
 import { PendingActionDto } from './upsert-pending-action.dto';
 
 // Individual option shapes for validation of context.offered* arrays.
@@ -93,8 +94,11 @@ export class AgentFlowContextDto {
  * Partial upsert. Fields absent from the body are left untouched in the DB;
  * explicit `null` clears the field. `pendingAction` uses the same shape the
  * Point 1 /pending-action endpoint already validates.
+ *
+ * Point 3: extends the concurrency envelope — expectedVersion and
+ * idempotencyKey are required, so no caller can write without CAS.
  */
-export class UpsertAgentStateDto {
+export class UpsertAgentStateDto extends MutationEnvelopeDto {
   @IsOptional()
   @ValidateNested()
   @Type(() => PendingActionDto)

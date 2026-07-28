@@ -2,6 +2,7 @@ import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { MessageSenderType } from '../generated/prisma/enums';
 import { PrismaService } from '../prisma/prisma.service';
 import { AiServiceService, RagSource } from '../ai-service/ai-service.service';
+import { ConversationAgentRunnerService } from './conversation-agent-runner.service';
 import { CreateConversationDto } from './dto/create-conversation.dto';
 
 // Type alias (not interface) on purpose: aliases carry an implicit index
@@ -18,6 +19,7 @@ export class ConversationsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly aiService: AiServiceService,
+    private readonly agentRunner: ConversationAgentRunnerService,
   ) {}
 
   async listThreads(tenantId: string) {
@@ -140,13 +142,17 @@ export class ConversationsService {
     // The internal-service auth path stamps userId='service' (a sentinel, not a
     // UUID). Don't FK-link those messages to a real user — store as anonymous.
     const userIdForMessage = userId === 'service' ? null : userId;
-    await this.prisma.message.create({
+    // The stored id is this turn's request_id (Point 3): the AI service
+    // derives its idempotency keys from it, so a retry of the same turn
+    // replays instead of re-executing.
+    const inboundMessage = await this.prisma.message.create({
       data: {
         conversationId,
         userId: userIdForMessage,
         senderType: MessageSenderType.USER,
         content,
       },
+      select: { id: true },
     });
 
     let replyContent = '';
@@ -156,17 +162,24 @@ export class ConversationsService {
 
     try {
       if (conv.contactId) {
-        const reply = await this.aiService.callReceptionist(
-          content,
-          conv.contactId,
+        // Point 3 — same locked path as the WhatsApp webhook, so a dashboard
+        // reply and an inbound message can never mutate this conversation's
+        // state at the same time.
+        const outcome = await this.agentRunner.run({
           tenantId,
           conversationId,
+          contactId: conv.contactId,
+          message: content,
           history,
-        );
-        if (reply) {
-          replyContent = reply.reply;
-          needsHandoff = reply.needsHandoff;
-          handoffReason = reply.handoffReason;
+          requestId: inboundMessage.id,
+        });
+        if (outcome.status === 'lock_unavailable') {
+          replyContent =
+            'Esta conversa está sendo processada neste momento. Tente novamente em instantes.';
+        } else if (outcome.reply) {
+          replyContent = outcome.reply.reply;
+          needsHandoff = outcome.reply.needsHandoff;
+          handoffReason = outcome.reply.handoffReason;
         } else {
           replyContent =
             'Não foi possível processar sua pergunta no momento. Tente novamente em instantes.';

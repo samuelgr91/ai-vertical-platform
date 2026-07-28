@@ -130,11 +130,27 @@ export class AiServiceService {
     tenantId: string,
     conversationId: string,
     history: { role: string; content: string }[] = [],
+    // Point 3 — request_id makes every state mutation idempotent across
+    // retries; lock_token lets the Core API reject writes from an execution
+    // whose lock has already been taken over.
+    concurrency?: { requestId: string; lockToken?: string | null },
   ): Promise<ReceptionistReply | null> {
     try {
       const { data } = await this.http.axiosRef.post(
         `${this.baseUrl}/recepcionista/run`,
-        { message, contact_id: contactId, tenant_id: tenantId, conversation_id: conversationId, history },
+        {
+          message,
+          contact_id: contactId,
+          tenant_id: tenantId,
+          conversation_id: conversationId,
+          history,
+          ...(concurrency
+            ? {
+                request_id: concurrency.requestId,
+                lock_token: concurrency.lockToken ?? null,
+              }
+            : {}),
+        },
         { timeout: 60_000 },
       );
       const payload = data as { reply?: string; needs_handoff?: boolean; handoff_reason?: string | null };

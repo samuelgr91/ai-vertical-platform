@@ -143,6 +143,41 @@ def _persistence_failure_result(model: str, tool_calls: list[dict]) -> Result:
     )
 
 
+def _mutation_key(request_id: str, mutation: str) -> str:
+    """Stable idempotency key for one logical mutation of one request.
+
+    Point 3 — the Core API stores the result under this key, so a retry of the
+    SAME inbound request replays instead of executing twice. Two properties
+    matter: it must not change between attempts (hence request_id, which is
+    the Message row id, never a fresh uuid), and two different mutations of
+    the same turn must never collide (hence the suffix).
+    """
+    return f"{request_id}:{mutation}"
+
+
+def _conflict_result(model: str, tool_calls: list[dict]) -> Result:
+    """Someone else advanced this conversation while we were deciding.
+
+    We deliberately do NOT retry the same patch against the new version: the
+    state may have moved on semantically, and replaying a confirmation on top
+    of it could double-book. Nothing is claimed as done.
+    """
+    return Result(
+        reply=(
+            "Sua conversa foi atualizada em outro atendimento agora há pouco. "
+            "Pode me dizer novamente o que precisa, por favor?"
+        ),
+        tool_calls=[
+            ToolCall(name=tc.get("name", ""), input={k: v for k, v in tc.items() if k != "name"})
+            for tc in tool_calls
+        ],
+        model=model,
+        tokens_used=0,
+        needs_handoff=True,
+        handoff_reason="state_version_conflict",
+    )
+
+
 async def run_receptionist(
     *,
     message: str,
@@ -152,6 +187,8 @@ async def run_receptionist(
     api_key: str,
     history: list[dict] | None = None,
     model: str = "gpt-4o-mini",
+    request_id: str | None = None,
+    lock_token: str | None = None,
 ) -> Result:
     # conversation_id is the identity of the cross-turn flow. Without it the
     # agent cannot honour a pending confirmation or an incomplete flow across
@@ -168,7 +205,14 @@ async def run_receptionist(
             handoff_reason="missing_conversation_id",
         )
 
-    client = BackendClient(tenant_id=tenant_id, contact_id=contact_id)
+    # Falling back to the conversation id keeps direct callers working, but it
+    # is strictly worse: two turns of the same conversation would share keys.
+    # The Core API always supplies the Message id.
+    effective_request_id = request_id or f"{conversation_id}:no-request-id"
+
+    client = BackendClient(
+        tenant_id=tenant_id, contact_id=contact_id, lock_token=lock_token
+    )
 
     # ── Load: full envelope (pending + flow layers, plus expiry flags) ──────
     try:
@@ -189,6 +233,13 @@ async def run_receptionist(
     expired_flags = envelope.get("expired") or {}
     pending_expired = bool(expired_flags.get("pending"))
     flow_expired = bool(expired_flags.get("flow"))
+    # The version we read is what we will compare-and-set against when we
+    # persist. Any other writer touching this conversation in between makes
+    # our write fail rather than silently overwrite theirs. Note the read
+    # itself may have bumped it (server-side expiry cleanup is a mutation).
+    observed_version = envelope.get("version")
+    if not isinstance(observed_version, int):
+        observed_version = 0
 
     state: AgentState = initial_state(
         message=message,
@@ -243,20 +294,32 @@ async def run_receptionist(
 
     cleanup_failed = False
     try:
-        # If nothing to persist on either layer, wipe the row so the next turn
-        # loads a clean envelope (avoids a lingering expiry stamp on a NULL
-        # payload). Any non-2xx here is a real problem: state-absent is 204 by
-        # contract, so 404 means wrong tenant/conversation, 401/403 means auth
-        # breakage — none of them may pass silently (§3.6).
+        # Whether we clear or write, the mutation carries the version we
+        # observed plus a key stable across retries of THIS request.
         if not new_pending and not new_flow:
-            clear = await client.clear_agent_state(conversation_id)
+            # Clearing leaves a tombstone row server-side so the version keeps
+            # climbing. Any non-2xx is a real problem: 404 means wrong
+            # tenant/conversation, 401/403 auth breakage, 409 a concurrent
+            # writer — none of them may pass silently (§3.6).
+            clear = await client.clear_agent_state(
+                conversation_id,
+                expected_version=observed_version,
+                idempotency_key=_mutation_key(effective_request_id, "clear-state"),
+            )
             if not clear.ok:
+                if clear.is_version_conflict or clear.is_lock_lost:
+                    # Never report "done" after losing the race: if we had
+                    # just confirmed an operation the reply below would be a
+                    # lie, and if we hadn't there is nothing to report.
+                    return _conflict_result(model, tool_calls_raw)
                 if not operation_confirmed:
                     return _persistence_failure_result(model, tool_calls=tool_calls_raw)
                 cleanup_failed = True
         else:
             put = await client.put_agent_state(
                 conversation_id,
+                expected_version=observed_version,
+                idempotency_key=_mutation_key(effective_request_id, "persist-state"),
                 pending_action=new_pending,
                 expires_at_iso=pending_expires_iso,
                 flow=new_flow,
@@ -269,6 +332,11 @@ async def run_receptionist(
                 # reservation we're about to abandon and refuse to prompt.
                 if pending_is_fresh:
                     await _try_release_fresh_reservation(client, new_pending)  # type: ignore[arg-type]
+                if put.is_version_conflict or put.is_lock_lost:
+                    # Do NOT retry with put.current_version: the state moved on
+                    # semantically and re-applying this patch could confirm
+                    # something the patient never saw.
+                    return _conflict_result(model, tool_calls_raw)
                 return _persistence_failure_result(model, tool_calls=tool_calls_raw)
     except Exception:
         if pending_is_fresh:

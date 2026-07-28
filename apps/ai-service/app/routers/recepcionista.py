@@ -25,6 +25,15 @@ class RecepcionistaRequest(BaseModel):
     conversation_id: str = Field(..., min_length=1)
     history: list[HistoryMessage] = []
     model: str = "gpt-4o-mini"
+    # Point 3 — stable id of the inbound request (the Core API sends the
+    # Message row id). Every state mutation derives its idempotency key from
+    # it, so a redelivery replays instead of executing twice. A fresh id per
+    # attempt would defeat idempotency, which is why the caller must not
+    # generate one per retry.
+    request_id: str | None = None
+    # Token proving this run owns the conversation lock. Forwarded to the Core
+    # API on each mutation; a superseded token is refused there.
+    lock_token: str | None = None
 
 
 @router.post("/run")
@@ -41,6 +50,8 @@ async def recepcionista_run(req: RecepcionistaRequest):
             api_key=settings.OPENAI_API_KEY,
             history=[h.model_dump() for h in req.history],
             model=req.model,
+            request_id=req.request_id,
+            lock_token=req.lock_token,
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc

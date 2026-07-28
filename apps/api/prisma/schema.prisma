@@ -104,6 +104,7 @@ model Tenant {
   studentProfiles StudentProfile[]
   studioProjects  StudioProject[]
   conversationAgentStates ConversationAgentState[]
+  agentStateMutations     ConversationAgentStateMutation[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -377,8 +378,9 @@ model Conversation {
 
   tenant     Tenant                  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   contact    Contact?                @relation(fields: [contactId], references: [id], onDelete: SetNull)
-  messages   Message[]
-  agentState ConversationAgentState?
+  messages            Message[]
+  agentState          ConversationAgentState?
+  agentStateMutations ConversationAgentStateMutation[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -405,12 +407,17 @@ model Conversation {
 //     default 30 min).
 //
 // These lifecycles are deliberately separate: clearing one must not silently
-// drop the other. DELETE /pending-action preserves an active flow; expiring
-// a flow does not auto-cancel a still-valid pendingAction (though in practice
-// they usually terminate together).
+// drop the other. Clearing the pending action preserves an active flow;
+// expiring a flow does not auto-cancel a still-valid pendingAction (though in
+// practice they usually terminate together).
 //
-// version reserved for point 3 (optimistic concurrency); this iteration
-// always writes 1.
+// Point 3 — `version` is the optimistic-concurrency token. Every successful
+// mutation bumps it by exactly one; writes are compare-and-set on the value
+// the caller observed. The row is NEVER deleted while the conversation lives:
+// once created it stays as a tombstone with all layers null, so the version
+// keeps growing monotonically. Deleting an empty row and letting a later
+// create restart at 1 would resurrect stale expectedVersion values (the ABA
+// problem). Only the conversation cascade removes it.
 model ConversationAgentState {
   conversationId String   @id @db.Uuid
   tenantId       String   @db.Uuid
@@ -435,10 +442,56 @@ model ConversationAgentState {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
+  mutations ConversationAgentStateMutation[]
+
   @@index([tenantId])
   @@index([expiresAt])
   @@index([flowExpiresAt])
   @@map("conversation_agent_states")
+}
+
+// Point 3 — durable idempotency ledger for agent-state mutations.
+//
+// Every mutation carries a caller-supplied key derived from the inbound
+// request id (see the AI service). The winning transaction writes its result
+// here in the SAME transaction that bumps `version`, so a retry after a
+// NestJS restart still replays from Postgres instead of re-executing.
+//
+//   same key + same requestHash  → replay `responseSnapshot`, version untouched
+//   same key + different payload → 409 IDEMPOTENCY_KEY_REUSED, nothing changes
+//
+// `requestHash` is a deterministic digest of the operation plus the
+// semantically relevant payload. It never contains secrets, and the snapshot
+// stores only the state envelope the caller would have received.
+model ConversationAgentStateMutation {
+  id             String @id @default(uuid()) @db.Uuid
+  tenantId       String @db.Uuid
+  conversationId String @db.Uuid
+
+  idempotencyKey String @db.VarChar(200)
+  operation      String @db.VarChar(48)
+  requestHash    String @db.VarChar(64)
+
+  // Version the state ended on, and the exact envelope returned to the caller.
+  resultVersion    Int
+  responseSnapshot Json
+
+  createdAt DateTime @default(now())
+  // Retention horizon; rows past it may be pruned without affecting
+  // correctness, since a replay that old is no longer meaningful.
+  expiresAt DateTime
+
+  conversation Conversation           @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  agentState   ConversationAgentState @relation(fields: [conversationId], references: [conversationId], onDelete: Cascade, map: "cas_mutations_state_fkey")
+  tenant       Tenant                 @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  // One result per key, scoped to tenant + conversation. This unique index is
+  // also the concurrency gate: two identical simultaneous requests race here
+  // and the loser replays the winner's row.
+  @@unique([tenantId, conversationId, idempotencyKey], map: "cas_mutations_tenant_conv_key")
+  @@index([conversationId])
+  @@index([expiresAt])
+  @@map("conversation_agent_state_mutations")
 }
 
 model Message {

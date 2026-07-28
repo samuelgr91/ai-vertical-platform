@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { HttpService } from '@nestjs/axios';
+import { ConversationAgentRunnerService } from '../conversations/conversation-agent-runner.service';
 import { ConversationChannel, MessageSenderType } from '../generated/prisma/enums';
 import { PrismaService } from '../prisma/prisma.service';
 import type { TenantMeta } from '../tenants/tenants.service';
@@ -38,6 +39,7 @@ export class WebhooksService {
     private readonly prisma: PrismaService,
     private readonly httpService: HttpService,
     private readonly config: ConfigService,
+    private readonly agentRunner: ConversationAgentRunnerService,
   ) {}
 
   async verifyWhatsAppChallenge(
@@ -166,15 +168,22 @@ export class WebhooksService {
 
       if (!messageText) return; // nothing to process
 
+      // The stored Message id becomes the request_id propagated to the AI
+      // service (Point 3). It is stable across redeliveries of this same
+      // message — externalId dedup above already stops true duplicates — so
+      // the idempotency keys derived from it stay stable too.
+      let inboundMessageId: string;
       try {
-        await this.prisma.message.create({
+        const created = await this.prisma.message.create({
           data: {
             conversationId: conversation.id,
             senderType: MessageSenderType.CONTACT,
             content: messageText,
             externalId: externalId ?? null,
           },
+          select: { id: true },
         });
+        inboundMessageId = created.id;
       } catch (err: unknown) {
         const code = (err as { code?: string })?.code;
         if (code === 'P2002') {
@@ -201,6 +210,7 @@ export class WebhooksService {
           messageText,
           conversation.id,
           history,
+          inboundMessageId,
         );
         if (agentResult?.reply) {
           await this.prisma.message.create({
@@ -252,10 +262,11 @@ export class WebhooksService {
     message: string,
     conversationId: string,
     history: unknown[],
+    requestId: string,
   ): Promise<AgentRouteResult | null> {
     switch (vertical) {
       case 'HEALTHCARE':
-        return this._callReceptionistAgent(tenantId, contactId, message, conversationId, history as { role: string; content: string }[]);
+        return this._callReceptionistAgent(tenantId, contactId, message, conversationId, history as { role: string; content: string }[], requestId);
       case 'EDUCATION':
         return this._callEducationAgent(tenantId, contactId, message, conversationId, history as { role: string; content: string }[]);
       default:
@@ -286,27 +297,42 @@ export class WebhooksService {
     }
   }
 
+  /**
+   * Point 3 — delegates to the shared runner so this entry point and the
+   * dashboard one cannot run the same conversation concurrently. The runner
+   * owns the Redis lock and forwards request_id + lock_token.
+   */
   private async _callReceptionistAgent(
     tenantId: string,
     contactId: string,
     message: string,
     conversationId: string,
     history: { role: string; content: string }[] = [],
+    requestId?: string,
   ): Promise<AgentRouteResult | null> {
-    const aiUrl = this.config.get<string>('AI_SERVICE_URL', 'http://localhost:8000');
     try {
-      const { data } = await this.httpService.axiosRef.post(
-        `${aiUrl}/recepcionista/run`,
-        { message, contact_id: contactId, tenant_id: tenantId, conversation_id: conversationId, history },
-        { timeout: 60_000 },
-      );
-      const payload = data as { reply?: string; needs_handoff?: boolean; handoff_reason?: string | null };
-      const reply = payload.reply ?? null;
-      if (!reply) return null;
+      const outcome = await this.agentRunner.run({
+        tenantId,
+        conversationId,
+        contactId,
+        message,
+        history,
+        requestId: requestId ?? conversationId,
+      });
+      if (outcome.status === 'lock_unavailable') {
+        // Another execution owns this conversation. Staying silent is the
+        // safe outcome — replying without the lock could double-book.
+        this.logger.warn(
+          `Conversa ${conversationId} ocupada por outra execução — sem resposta neste turno`,
+        );
+        return null;
+      }
+      const reply = outcome.reply;
+      if (!reply?.reply) return null;
       return {
-        reply,
-        needsHandoff: payload.needs_handoff === true,
-        handoffReason: payload.handoff_reason ?? null,
+        reply: reply.reply,
+        needsHandoff: reply.needsHandoff === true,
+        handoffReason: reply.handoffReason ?? null,
       };
     } catch (err: unknown) {
       this.logger.warn(`Receptionist agent call failed: ${String(err)}`);

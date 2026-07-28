@@ -14,10 +14,12 @@ import {
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import {
   ConversationAgentStateService,
+  MutationOptions,
   UpsertAgentStateInput,
 } from './conversation-agent-state.service';
 import { ConversationsService } from './conversations.service';
 import { CreateConversationDto } from './dto/create-conversation.dto';
+import { MutationEnvelopeDto } from './dto/mutation-envelope.dto';
 import { SendMessageDto } from './dto/send-message.dto';
 import { UpsertAgentStateDto } from './dto/upsert-agent-state.dto';
 import { UpsertPendingActionDto } from './dto/upsert-pending-action.dto';
@@ -99,22 +101,33 @@ export class ConversationsController {
       id,
       dto.pendingAction,
       expiresAt,
+      envelopeOf(dto),
     );
   }
 
-  @Delete(':id/pending-action')
-  @HttpCode(HttpStatus.NO_CONTENT)
-  async clearPendingAction(
+  /**
+   * Point 3 — clearing is a mutation like any other, so it needs
+   * expectedVersion + idempotencyKey. DELETE cannot carry them reliably, so
+   * the old DELETE routes are gone: there is no path left that mutates state
+   * without compare-and-set.
+   */
+  @Post(':id/pending-action/clear')
+  clearPendingAction(
     @Param('id') id: string,
+    @Body() dto: MutationEnvelopeDto,
     @Request() req: AuthRequest,
   ) {
-    await this.agentStateService.clearPendingAction(req.user.tenantId, id);
+    return this.agentStateService.clearPendingAction(
+      req.user.tenantId,
+      id,
+      envelopeOf(dto),
+    );
   }
 
-  // ── Full agent-state envelope (Point 2) ────────────────────────────────
-  // Same tenant guard + internal-token auth as /pending-action. GET returns
-  // the whole envelope (pending + flow layers + expired flags); PUT does a
-  // partial upsert; DELETE wipes both layers idempotently.
+  // ── Full agent-state envelope (Points 2 + 3) ───────────────────────────
+  // GET returns the whole envelope (pending + flow layers, `version` and the
+  // expired flags). PUT does a partial upsert and POST .../clear wipes both
+  // layers — both compare-and-set on `version` and are idempotent by key.
 
   @Get(':id/agent-state')
   getAgentState(@Param('id') id: string, @Request() req: AuthRequest) {
@@ -142,12 +155,29 @@ export class ConversationsController {
       req.user.tenantId,
       id,
       input,
+      envelopeOf(dto),
     );
   }
 
-  @Delete(':id/agent-state')
-  @HttpCode(HttpStatus.NO_CONTENT)
-  async clearAgentState(@Param('id') id: string, @Request() req: AuthRequest) {
-    await this.agentStateService.clearAgentState(req.user.tenantId, id);
+  @Post(':id/agent-state/clear')
+  clearAgentState(
+    @Param('id') id: string,
+    @Body() dto: MutationEnvelopeDto,
+    @Request() req: AuthRequest,
+  ) {
+    return this.agentStateService.clearAgentState(
+      req.user.tenantId,
+      id,
+      envelopeOf(dto),
+    );
   }
+}
+
+/** Narrows any mutation DTO down to the concurrency preconditions. */
+function envelopeOf(dto: MutationEnvelopeDto): MutationOptions {
+  return {
+    expectedVersion: dto.expectedVersion,
+    idempotencyKey: dto.idempotencyKey,
+    lockToken: dto.lockToken ?? null,
+  };
 }
