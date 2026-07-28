@@ -110,20 +110,65 @@ Per-app details:
 - [`apps/api/README.md`](apps/api/README.md)
 - [`apps/ai-service/README.md`](apps/ai-service/README.md)
 
+## Conversation state: concurrency contract
+
+Cross-turn agent state lives in one row per conversation, and **PostgreSQL is
+the source of truth**. Redis coordinates parallel executions but correctness
+never depends on it — if the lock lapses or Redis is down, the compare-and-set
+on `version` still prevents lost updates.
+
+Every mutating call carries two preconditions:
+
+```jsonc
+{
+  "expectedVersion": 7,        // the version you read; 0 means "no row yet"
+  "idempotencyKey": "<msg-id>:persist-state",
+  "lockToken": "…"             // when the caller holds the conversation lock
+}
+```
+
+| Route | Effect |
+| --- | --- |
+| `GET  /conversations/:id/agent-state` | reads the envelope (incl. `version`) |
+| `PUT  /conversations/:id/agent-state` | partial upsert, compare-and-set |
+| `POST /conversations/:id/agent-state/clear` | wipes both layers |
+| `PUT  /conversations/:id/pending-action` | upsert of the pending layer |
+| `POST /conversations/:id/pending-action/clear` | clears the pending layer |
+
+There is deliberately **no route that mutates state without a version check**
+(the old `DELETE` endpoints were removed for that reason). Errors are
+structured: `STATE_VERSION_CONFLICT` (409, with `expectedVersion` and
+`currentVersion`), `IDEMPOTENCY_KEY_REUSED` (409), `CONVERSATION_LOCK_LOST`
+(423), `PRECONDITION_REQUIRED` (428), `CONVERSATION_LOCK_UNAVAILABLE` (503).
+
+Two properties worth knowing:
+
+- **Replays are durable.** A repeated `idempotencyKey` with the same payload
+  returns the stored result without re-executing or bumping the version — and
+  it keeps working after a restart, because the ledger is a Postgres table.
+- **Cleared ≠ deleted.** An emptied conversation keeps a tombstone row so
+  `version` never restarts; otherwise a stale `expectedVersion` could look
+  valid again (the ABA problem).
+
 ## Testing
 
-Three tiers — the first two run without any live service and are what CI
-(`.github/workflows/ci.yml`) executes:
+Four tiers — the first two need no live service:
 
 ```bash
 # 1. Backend unit tests (Jest — Prisma mocked, no DB needed)
 pnpm --filter api test
 
 # 2. Agent unit + integration tests (pytest — Core API faked in-memory,
-#    LLM classifier scripted; includes the Point-2 progressive-flow suite)
+#    LLM classifier scripted; includes the progressive-flow suite)
 cd apps/ai-service && python -m pytest
 
-# 3. Live E2E suites (require: docker compose up -d, the API running on
+# 3. Concurrency integration (REAL Postgres + REAL Redis, no external calls).
+#    Proves optimistic locking, idempotency and the lock — mocks cannot.
+docker compose up -d postgres redis
+pnpm --filter api prisma:migrate
+pnpm --filter api test:integration
+
+# 4. Live E2E suites (require: docker compose up -d, the API running on
 #    :3000, seeded fixtures and a real OPENAI_API_KEY in .env)
 cd apps/ai-service
 python tests/test_agent_e2e.py                  # 45 adversarial scenarios
@@ -131,6 +176,8 @@ python tests/test_pending_action_persistence.py # 8 persistence scenarios
 python tests/test_reservation_and_dedup.py      # 4 reservation scenarios
 python tests/test_handoff_persistence.py        # 4 handoff scenarios
 ```
+
+CI runs tiers 1–3; tier 4 stays local because it needs a real OpenAI key.
 
 The agent E2E suite runs **45 adversarial scenarios** — jailbreaks, double-bookings, pronoun resolution, multi-appointment disambiguation, conflicts between propose and confirm, urgent-symptom routing, and the Point-2 multi-turn flow persistence (option picks, abandon, expiry) — see [`apps/ai-service/tests/test_agent_e2e.py`](apps/ai-service/tests/test_agent_e2e.py).
 
