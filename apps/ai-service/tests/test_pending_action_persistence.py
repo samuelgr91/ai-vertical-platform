@@ -58,17 +58,65 @@ async def _version_of(client: httpx.AsyncClient, conv_id: str) -> int:
     return int(r.json().get("version") or 0)
 
 
-SAMPLE_PENDING = {
-    "kind": "schedule",
-    "payload": {
-        "professional_id": "prof-1",
-        "professional_name": "Dra. Camila",
-        "starts_iso_utc": "2026-07-25T13:00:00.000Z",
-        "reservation_id": str(uuid.uuid4()),
-        "reserved_until": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
-    },
-    "summary": "Posso confirmar quinta às 10h com Dra. Camila?",
-}
+async def _reserve_real_slot(client: httpx.AsyncClient) -> dict:
+    """Create a genuine pre-reservation for the fixture contact.
+
+    The Core API now validates the ids inside pendingAction.payload — they are
+    what apply_pending actually executes on the next turn — so a random uuid is
+    correctly refused. Building the payload from a REAL reservation keeps this
+    suite exercising the persistence layer instead of a shape the backend would
+    never accept.
+    """
+    profs = await client.get(f"{API}/professionals", headers=_headers())
+    profs.raise_for_status()
+    professional = profs.json()[0]
+
+    today = datetime.now(timezone.utc).date()
+    for offset in range(1, 15):
+        day = (today + timedelta(days=offset)).isoformat()
+        slots = await client.get(
+            f"{API}/events/available-slots",
+            headers=_headers(),
+            params={"date": day, "professionalId": professional["id"]},
+        )
+        if slots.status_code != 200 or not slots.json():
+            continue
+        starts_at = slots.json()[0]
+        r = await client.post(
+            f"{API}/events/reserve",
+            headers=_headers(),
+            json={
+                "title": "Consulta",
+                "type": "consulta",
+                "startsAt": starts_at,
+                "contactId": CONTACT_ID,
+                "professionalId": professional["id"],
+            },
+        )
+        if r.status_code == 201:
+            body = r.json()
+            return {
+                "kind": "schedule",
+                "payload": {
+                    "professional_id": professional["id"],
+                    "professional_name": professional.get("name"),
+                    "starts_iso_utc": starts_at,
+                    "reservation_id": body["id"],
+                    "reserved_until": body.get("reservedUntil"),
+                },
+                "summary": "Posso confirmar esse horário?",
+            }
+    raise RuntimeError("nenhum horário livre encontrado para criar a reserva de teste")
+
+
+async def _release_reservation(client: httpx.AsyncClient, pending: dict) -> None:
+    reservation_id = (pending.get("payload") or {}).get("reservation_id")
+    if not reservation_id:
+        return
+    try:
+        await client.post(f"{API}/events/{reservation_id}/release", headers=_headers(), json={})
+    except Exception:
+        pass
 
 
 async def _new_conversation(client: httpx.AsyncClient) -> str:
@@ -115,12 +163,13 @@ async def test_get_missing_returns_null(client: httpx.AsyncClient) -> tuple[bool
 async def test_upsert_get_roundtrip(client: httpx.AsyncClient) -> tuple[bool, str]:
     conv_id = await _new_conversation(client)
     try:
+        pending = await _reserve_real_slot(client)
         expires = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
         put = await client.put(
             f"{API}/conversations/{conv_id}/pending-action",
             headers=_headers(),
             json={
-                "pendingAction": SAMPLE_PENDING,
+                "pendingAction": pending,
                 "expiresAt": expires,
                 **_envelope(0, f"rt-{uuid.uuid4()}"),
             },
@@ -132,7 +181,7 @@ async def test_upsert_get_roundtrip(client: httpx.AsyncClient) -> tuple[bool, st
         if get.status_code != 200:
             return False, f"GET expected 200, got {get.status_code}"
         body = get.json()
-        if body.get("pendingAction") != SAMPLE_PENDING:
+        if body.get("pendingAction") != pending:
             return False, f"round-trip mismatch: {body.get('pendingAction')}"
         if not body.get("expiresAt"):
             return False, "expected expiresAt to be echoed back"
@@ -144,8 +193,12 @@ async def test_upsert_get_roundtrip(client: httpx.AsyncClient) -> tuple[bool, st
 async def test_upsert_replaces_prior(client: httpx.AsyncClient) -> tuple[bool, str]:
     conv_id = await _new_conversation(client)
     try:
-        first = {**SAMPLE_PENDING, "summary": "first"}
-        second = {**SAMPLE_PENDING, "kind": "cancel", "payload": {"event_id": "ev-9"}, "summary": "second"}
+        pending = await _reserve_real_slot(client)
+        first = {**pending, "summary": "first"}
+        # Only the summary changes: the ids inside the payload are validated
+        # against the tenant AND the contact now, so a made-up event id would
+        # (correctly) be refused.
+        second = {**pending, "summary": "second"}
         await client.put(
             f"{API}/conversations/{conv_id}/pending-action",
             headers=_headers(),
@@ -172,7 +225,7 @@ async def test_clear_then_get_is_null(client: httpx.AsyncClient) -> tuple[bool, 
         await client.put(
             f"{API}/conversations/{conv_id}/pending-action",
             headers=_headers(),
-            json={"pendingAction": SAMPLE_PENDING, **_envelope(0, f"seed-{uuid.uuid4()}")},
+            json={"pendingAction": await _reserve_real_slot(client), **_envelope(0, f"seed-{uuid.uuid4()}")},
         )
         key = f"clear-{uuid.uuid4()}"
         d = await client.post(
@@ -223,7 +276,7 @@ async def test_expired_action_treated_as_absent(client: httpx.AsyncClient) -> tu
             f"{API}/conversations/{conv_id}/pending-action",
             headers=_headers(),
             json={
-                "pendingAction": SAMPLE_PENDING,
+                "pendingAction": await _reserve_real_slot(client),
                 "expiresAt": past,
                 **_envelope(0, f"exp-{uuid.uuid4()}"),
             },
