@@ -39,10 +39,12 @@ DoctorResolution = Literal["exact", "ambiguous", "none", "by_specialty", "not_re
 # conversation-agent-state.service.ts). Kept as Literals so mypy catches
 # typos before we PUT them to the API.
 Flow = Literal["SCHEDULE", "CANCEL", "RESCHEDULE"]
+# No AWAITING_TIME: with a date in hand the agent offers concrete slots
+# (AWAITING_SLOT_SELECTION) rather than asking for a free-form time, so the
+# step was never written. Mirrors AGENT_STEPS in the NestJS service.
 Step = Literal[
     "AWAITING_DOCTOR",
     "AWAITING_DATE",
-    "AWAITING_TIME",
     "AWAITING_SLOT_SELECTION",
     "AWAITING_APPOINTMENT_SELECTION",
     "AWAITING_CONFIRMATION",

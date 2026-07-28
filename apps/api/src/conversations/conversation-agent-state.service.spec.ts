@@ -53,7 +53,18 @@ interface FakeRow {
 function makePrismaMock(opts: {
   conversations: { id: string; tenantId: string }[];
   states?: Partial<FakeRow>[];
+  /** Ids that belong to ANOTHER tenant — the §3.9 cross-tenant guard must
+   *  reject any context carrying them. Everything else resolves as ours. */
+  foreignIds?: string[];
 }) {
+  const foreign = new Set(opts.foreignIds ?? []);
+  // Both lookups answer "which of these ids are mine?" — mirroring
+  // `findMany({ where: { id: { in }, tenantId }, select: { id } })`.
+  const findMineByIds = jest.fn(async ({ where }: any) =>
+    ((where?.id?.in as string[]) ?? [])
+      .filter((id) => !foreign.has(id))
+      .map((id) => ({ id })),
+  );
   const states = new Map<string, FakeRow>();
   for (const s of opts.states ?? []) {
     states.set(s.conversationId as string, {
@@ -174,6 +185,9 @@ function makePrismaMock(opts: {
         return { count: existed ? 1 : 0 };
       }),
     },
+    // §3.9 cross-tenant guard lookups.
+    professional: { findMany: findMineByIds },
+    event: { findMany: findMineByIds },
     _states: states,
   };
 
@@ -1137,5 +1151,129 @@ describe('ConversationAgentStateService — release failure compensation', () =>
     await svc.getAgentState(TENANT_A, CONV_A);
     expect(events.releaseReservation).not.toHaveBeenCalled();
     expect(prisma._states.get(CONV_A)).toBeUndefined();
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Point 2 §3.9 — "IDs do contexto precisam pertencer ao tenant/conversa
+// corretos". Structure validation is not enough: a doctorId/appointmentId from
+// another clinic parked in the context would be translated into a real
+// operation by the next option pick.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('ConversationAgentStateService — context ids must belong to the tenant (§3.9)', () => {
+  const inThirty = () => new Date(Date.now() + 30 * 60_000);
+
+  it('rejects offeredDoctors holding a doctor from another tenant', async () => {
+    const prisma = makePrismaMock({
+      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
+      foreignIds: ['doc-from-other-clinic'],
+    });
+    const svc = await build(prisma);
+
+    await expect(
+      svc.upsertAgentState(TENANT_A, CONV_A, {
+        flow: 'SCHEDULE',
+        step: 'AWAITING_DOCTOR',
+        context: {
+          offeredDoctors: [
+            { option: 1, doctorId: 'prof-x', doctorName: 'Dra. Camila' },
+            { option: 2, doctorId: 'doc-from-other-clinic', doctorName: 'Dr. Intruso' },
+          ],
+        },
+        flowExpiresAt: inThirty(),
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    // Nothing was persisted.
+    expect(prisma._states.get(CONV_A)).toBeUndefined();
+  });
+
+  it('rejects a pinned doctorId from another tenant', async () => {
+    const prisma = makePrismaMock({
+      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
+      foreignIds: ['doc-from-other-clinic'],
+    });
+    const svc = await build(prisma);
+
+    await expect(
+      svc.upsertAgentState(TENANT_A, CONV_A, {
+        flow: 'SCHEDULE',
+        step: 'AWAITING_DATE',
+        context: { doctorId: 'doc-from-other-clinic', doctorName: 'Dr. Intruso' },
+        flowExpiresAt: inThirty(),
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('rejects offeredAppointments holding another tenant appointment', async () => {
+    const prisma = makePrismaMock({
+      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
+      foreignIds: ['ev-from-other-clinic'],
+    });
+    const svc = await build(prisma);
+
+    await expect(
+      svc.upsertAgentState(TENANT_A, CONV_A, {
+        flow: 'CANCEL',
+        step: 'AWAITING_APPOINTMENT_SELECTION',
+        context: {
+          offeredAppointments: [
+            {
+              option: 1,
+              appointmentId: 'ev-from-other-clinic',
+              starts: '2026-08-04T14:00:00.000Z',
+              doctorId: 'prof-x',
+            },
+          ],
+        },
+        flowExpiresAt: inThirty(),
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('rejects a reservationId belonging to another tenant', async () => {
+    const prisma = makePrismaMock({
+      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
+      foreignIds: ['ev-foreign-reservation'],
+    });
+    const svc = await build(prisma);
+
+    await expect(
+      svc.upsertAgentState(TENANT_A, CONV_A, {
+        flow: 'SCHEDULE',
+        step: 'AWAITING_CONFIRMATION',
+        pendingAction: SAMPLE_PENDING,
+        expiresAt: new Date(Date.now() + 60_000),
+        context: { doctorId: 'prof-x', reservationId: 'ev-foreign-reservation' },
+        flowExpiresAt: inThirty(),
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('accepts a context whose ids all belong to the tenant', async () => {
+    const prisma = makePrismaMock({
+      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
+    });
+    const svc = await build(prisma);
+
+    const res = await svc.upsertAgentState(TENANT_A, CONV_A, {
+      flow: 'SCHEDULE',
+      step: 'AWAITING_SLOT_SELECTION',
+      context: SAMPLE_CONTEXT,
+      flowExpiresAt: inThirty(),
+    });
+    expect(res.step).toBe('AWAITING_SLOT_SELECTION');
+    expect(prisma.professional.findMany).toHaveBeenCalled();
+  });
+
+  it('skips the lookups entirely when the context carries no ids', async () => {
+    const prisma = makePrismaMock({
+      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
+    });
+    const svc = await build(prisma);
+
+    await svc.upsertPendingAction(TENANT_A, CONV_A, SAMPLE_PENDING, null);
+    expect(prisma.professional.findMany).not.toHaveBeenCalled();
+    expect(prisma.event.findMany).not.toHaveBeenCalled();
   });
 });

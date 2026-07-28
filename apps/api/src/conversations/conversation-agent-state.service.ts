@@ -21,10 +21,13 @@ export interface PendingActionPayload {
 export const AGENT_FLOWS = ['SCHEDULE', 'CANCEL', 'RESCHEDULE'] as const;
 export type AgentFlow = (typeof AGENT_FLOWS)[number];
 
+// AWAITING_TIME deliberately does not exist: once a date is known the agent
+// offers concrete slots (AWAITING_SLOT_SELECTION) instead of asking for a
+// free-form time, so no node ever produced it. Keeping an accepted-but-never-
+// written step only widens what the backend must consider valid.
 export const AGENT_STEPS = [
   'AWAITING_DOCTOR',
   'AWAITING_DATE',
-  'AWAITING_TIME',
   'AWAITING_SLOT_SELECTION',
   'AWAITING_APPOINTMENT_SELECTION',
   'AWAITING_CONFIRMATION',
@@ -37,7 +40,6 @@ const VALID_STEPS_PER_FLOW: Record<AgentFlow, readonly AgentStep[]> = {
   SCHEDULE: [
     'AWAITING_DOCTOR',
     'AWAITING_DATE',
-    'AWAITING_TIME',
     'AWAITING_SLOT_SELECTION',
     'AWAITING_CONFIRMATION',
   ],
@@ -45,7 +47,6 @@ const VALID_STEPS_PER_FLOW: Record<AgentFlow, readonly AgentStep[]> = {
   RESCHEDULE: [
     'AWAITING_APPOINTMENT_SELECTION',
     'AWAITING_DATE',
-    'AWAITING_TIME',
     'AWAITING_SLOT_SELECTION',
     'AWAITING_CONFIRMATION',
   ],
@@ -298,6 +299,13 @@ export class ConversationAgentStateService {
       where: { conversationId },
     });
     this._assertValidMergedState(existing, input);
+    // Structure alone is not enough (§3.9): every entity id we are about to
+    // persist must belong to THIS tenant. Without it a caller could park
+    // another clinic's doctor/appointment id in the context and have the next
+    // turn resolve an option to it.
+    if (input.context !== undefined && input.context !== null) {
+      await this._assertContextIdsBelongToTenant(tenantId, input.context);
+    }
 
     const createData: Prisma.ConversationAgentStateCreateInput = {
       conversation: { connect: { id: conversationId } },
@@ -452,7 +460,6 @@ export class ConversationAgentStateService {
         }
         break;
       case 'AWAITING_DATE':
-      case 'AWAITING_TIME':
         if (merged.flow === 'SCHEDULE' && !ctx.doctorId) {
           fail(`${merged.step} em SCHEDULE exige doctorId no contexto`);
         }
@@ -507,6 +514,68 @@ export class ConversationAgentStateService {
       ) {
         fail(
           `selectedOption ${ctx.selectedOption} não existe nas opções oferecidas`,
+        );
+      }
+    }
+  }
+
+  /**
+   * §3.9 — cross-tenant guard for the ids carried in the flow context.
+   *
+   * The conversation is already tenant-checked, but the context is where the
+   * agent stores the entities a later turn will resolve options against. A
+   * doctorId or appointmentId from another clinic must never be persisted:
+   * the next "opção 2" would translate it into a real operation.
+   *
+   * Two batched lookups (professionals, events), only for ids actually
+   * present, so the common path stays cheap.
+   */
+  private async _assertContextIdsBelongToTenant(
+    tenantId: string,
+    context: AgentFlowContext,
+  ): Promise<void> {
+    const professionalIds = new Set<string>();
+    const eventIds = new Set<string>();
+
+    if (context.doctorId) professionalIds.add(context.doctorId);
+    for (const o of context.offeredDoctors ?? []) {
+      if (o?.doctorId) professionalIds.add(o.doctorId);
+    }
+    for (const o of context.offeredSlots ?? []) {
+      if (o?.doctorId) professionalIds.add(o.doctorId);
+    }
+    for (const o of context.offeredAppointments ?? []) {
+      if (o?.doctorId) professionalIds.add(o.doctorId);
+      if (o?.appointmentId) eventIds.add(o.appointmentId);
+    }
+    if (context.appointmentId) eventIds.add(context.appointmentId);
+    // The pre-reservation is an Event row too — it must be ours as well.
+    if (context.reservationId) eventIds.add(context.reservationId);
+
+    if (professionalIds.size > 0) {
+      const found = await this.prisma.professional.findMany({
+        where: { id: { in: [...professionalIds] }, tenantId },
+        select: { id: true },
+      });
+      const ours = new Set(found.map((p) => p.id));
+      const foreign = [...professionalIds].filter((id) => !ours.has(id));
+      if (foreign.length > 0) {
+        throw new BadRequestException(
+          `Estado de fluxo inválido: profissional(is) fora do tenant: ${foreign.join(', ')}`,
+        );
+      }
+    }
+
+    if (eventIds.size > 0) {
+      const found = await this.prisma.event.findMany({
+        where: { id: { in: [...eventIds] }, tenantId },
+        select: { id: true },
+      });
+      const ours = new Set(found.map((e) => e.id));
+      const foreign = [...eventIds].filter((id) => !ours.has(id));
+      if (foreign.length > 0) {
+        throw new BadRequestException(
+          `Estado de fluxo inválido: consulta(s)/reserva(s) fora do tenant: ${foreign.join(', ')}`,
         );
       }
     }
