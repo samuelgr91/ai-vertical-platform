@@ -319,6 +319,19 @@ export class WebhooksService {
         history,
         requestId: requestId ?? conversationId,
       });
+      if (outcome.status === 'lock_lost') {
+        // The AI result may describe an operation completed by a worker that
+        // no longer owned the conversation. Never send that result as success.
+        this.logger.warn(
+          `Conversa ${conversationId} perdeu o lock durante a execução — resposta descartada`,
+        );
+        return {
+          reply:
+            'Não consegui concluir sua solicitação com segurança. A equipe vai verificar o atendimento.',
+          needsHandoff: true,
+          handoffReason: 'conversation_lock_lost',
+        };
+      }
       if (outcome.status === 'lock_unavailable') {
         // Another execution owns this conversation. Staying silent is the
         // safe outcome — replying without the lock could double-book.

@@ -18,7 +18,8 @@ export interface AgentRunRequest {
 
 export type AgentRunOutcome =
   | { status: 'ok'; reply: ReceptionistReply | null }
-  | { status: 'lock_unavailable' };
+  | { status: 'lock_unavailable' }
+  | { status: 'lock_lost' };
 
 /**
  * Point 3 — the single place a healthcare agent run happens.
@@ -58,8 +59,14 @@ export class ConversationAgentRunnerService {
     );
 
     if (!outcome.acquired) {
-      // Never proceed unlocked: a parallel run for this conversation is
-      // already mutating the same state.
+      if (outcome.reason === 'lost') {
+        this.logger.warn(
+          `Lock da conversa ${req.conversationId} foi perdido — resposta do agente descartada`,
+        );
+        return { status: 'lock_lost' };
+      }
+      // Never proceed unlocked: Redis is unavailable or another execution
+      // already owns this conversation.
       this.logger.warn(
         `Lock indisponível para a conversa ${req.conversationId} — execução recusada`,
       );

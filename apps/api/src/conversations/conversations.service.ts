@@ -173,7 +173,12 @@ export class ConversationsService {
           history,
           requestId: inboundMessage.id,
         });
-        if (outcome.status === 'lock_unavailable') {
+        if (outcome.status === 'lock_lost') {
+          replyContent =
+            'Não consegui concluir esta solicitação com segurança. A equipe precisa verificar o atendimento.';
+          needsHandoff = true;
+          handoffReason = 'conversation_lock_lost';
+        } else if (outcome.status === 'lock_unavailable') {
           replyContent =
             'Esta conversa está sendo processada neste momento. Tente novamente em instantes.';
         } else if (outcome.reply) {

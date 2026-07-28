@@ -113,9 +113,11 @@ Per-app details:
 ## Conversation state: concurrency contract
 
 Cross-turn agent state lives in one row per conversation, and **PostgreSQL is
-the source of truth**. Redis coordinates parallel executions but correctness
-never depends on it — if the lock lapses or Redis is down, the compare-and-set
-on `version` still prevents lost updates.
+the source of truth**. Redis coordinates parallel executions. Acquisition and
+ownership checks fail closed: if Redis is unavailable or the lease lapses, the
+turn is refused/discarded instead of continuing without proven ownership. The
+compare-and-set on `version` remains a second line of defence against lost
+updates.
 
 Every mutating call carries two preconditions:
 

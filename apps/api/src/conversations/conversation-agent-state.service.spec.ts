@@ -103,6 +103,8 @@ function makePrismaMock(opts_: {
   foreignIds?: string[];
   /** eventId -> owning contactId. Absent means "owned by CONTACT_A". */
   eventOwners?: Record<string, string>;
+  /** eventId -> lifecycle status. ev-1 is the shared reservation fixture. */
+  eventStatuses?: Record<string, string>;
   /** Fails the next ledger insert once, simulating a twin winning the key. */
   ledgerCollisionOnce?: boolean;
 }) {
@@ -263,7 +265,12 @@ function makePrismaMock(opts_: {
               const owner = opts_.eventOwners?.[id] ?? CONTACT_A;
               return owner === where.contactId;
             })
-            .map((id) => ({ id })),
+            .map((id) => ({
+              id,
+              status:
+                opts_.eventStatuses?.[id] ??
+                (id === 'ev-1' ? 'reserved' : 'scheduled'),
+            })),
         ),
       ),
     },
@@ -828,12 +835,104 @@ describe('ConversationAgentStateService — context ids belong to tenant AND con
     expect(prisma._states.get(CONV_A)).toBeUndefined();
   });
 
-  it('skips the lookups entirely when the context carries no ids', async () => {
+  it('skips the lookups entirely when neither state layer carries ids', async () => {
     const prisma = makePrismaMock({ conversations: [convA()] });
     const svc = await build(prisma);
-    await svc.upsertPendingAction(TENANT_A, CONV_A, SAMPLE_PENDING, null, opts(0));
+    await svc.upsertPendingAction(
+      TENANT_A,
+      CONV_A,
+      { kind: 'cancel', payload: {}, summary: 'Confirmar?' },
+      null,
+      opts(0),
+    );
     expect(prisma.professional.findMany).not.toHaveBeenCalled();
     expect(prisma.event.findMany).not.toHaveBeenCalled();
+  });
+
+  it("rejects another patient's appointment carried only by pendingAction", async () => {
+    const prisma = makePrismaMock({
+      conversations: [convA()],
+      eventOwners: { 'ev-pending-alheio': CONTACT_B },
+    });
+    const svc = await build(prisma);
+
+    await expect(
+      svc.upsertPendingAction(
+        TENANT_A,
+        CONV_A,
+        {
+          kind: 'cancel',
+          payload: { event_id: 'ev-pending-alheio' },
+          summary: 'Posso cancelar?',
+        },
+        null,
+        opts(0),
+      ),
+    ).rejects.toBeInstanceOf(InvalidStateError);
+    expect(prisma._states.get(CONV_A)).toBeUndefined();
+  });
+
+  it("rejects another patient's reservation carried only by pendingAction", async () => {
+    const prisma = makePrismaMock({
+      conversations: [convA()],
+      eventOwners: { 'ev-reserva-pending-alheia': CONTACT_B },
+      eventStatuses: { 'ev-reserva-pending-alheia': 'reserved' },
+    });
+    const svc = await build(prisma);
+
+    await expect(
+      svc.upsertPendingAction(
+        TENANT_A,
+        CONV_A,
+        {
+          kind: 'schedule',
+          payload: { reservation_id: 'ev-reserva-pending-alheia' },
+          summary: 'Posso confirmar?',
+        },
+        null,
+        opts(0),
+      ),
+    ).rejects.toBeInstanceOf(InvalidStateError);
+    expect(prisma._states.get(CONV_A)).toBeUndefined();
+  });
+
+  it('rejects an appointment or reservation in an incompatible lifecycle state', async () => {
+    const prisma = makePrismaMock({
+      conversations: [convA()],
+      eventStatuses: {
+        'ev-cancelado': 'cancelled',
+        'ev-ja-agendado': 'scheduled',
+      },
+    });
+    const svc = await build(prisma);
+
+    await expect(
+      svc.upsertPendingAction(
+        TENANT_A,
+        CONV_A,
+        {
+          kind: 'cancel',
+          payload: { event_id: 'ev-cancelado' },
+          summary: 'Posso cancelar?',
+        },
+        null,
+        opts(0),
+      ),
+    ).rejects.toBeInstanceOf(InvalidStateError);
+
+    await expect(
+      svc.upsertPendingAction(
+        TENANT_A,
+        CONV_A,
+        {
+          kind: 'schedule',
+          payload: { reservation_id: 'ev-ja-agendado' },
+          summary: 'Posso confirmar?',
+        },
+        null,
+        opts(0),
+      ),
+    ).rejects.toBeInstanceOf(InvalidStateError);
   });
 });
 

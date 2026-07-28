@@ -23,6 +23,10 @@ export interface LockHandle {
   ttlMs: number;
 }
 
+export type LockRunOutcome<T> =
+  | { acquired: false; reason: 'unavailable' | 'lost' }
+  | { acquired: true; result: T };
+
 // Release only when the value is still ours — a plain DEL would happily drop
 // the lock a newer execution acquired after our TTL lapsed.
 const RELEASE_SCRIPT = `
@@ -148,51 +152,71 @@ export class ConversationLockService {
   /**
    * Is this token the conversation's current owner?
    *
-   * Used by the state service before accepting a mutation. When Redis is down
-   * we return true — coordination is unavailable, but refusing every write
-   * would take the system offline, and the version CAS still prevents lost
-   * updates. That trade-off is deliberate and tested.
+   * Used by the state service before accepting a mutation. This check is
+   * deliberately fail-closed: an absent key means the lease expired, and an
+   * unavailable Redis means ownership cannot be proven. CAS still protects
+   * the database, but it cannot prove that a stale worker still owns the
+   * conversation before a newer worker performs its first write.
    */
   async isHeld(
     tenantId: string,
     conversationId: string,
     token: string,
   ): Promise<boolean> {
-    if (!this.redis.isAvailable()) return true;
+    if (!this.redis.isAvailable()) return false;
     try {
       const current = await this.redis
         .getClient()
         .get(this.buildKey(tenantId, conversationId));
-      return current === null || current === token;
+      return current === token;
     } catch {
-      return true;
+      return false;
     }
   }
 
-  /** Runs `fn` under the lock, renewing at half-TTL until it settles. */
+  /**
+   * Runs `fn` under the lock, renewing at half-TTL until it settles.
+   *
+   * A lost renewal is part of the result, not just a log entry. The caller
+   * must discard the worker's reply because it can no longer prove that the
+   * whole turn ran under one lease.
+   */
   async withLock<T>(
     tenantId: string,
     conversationId: string,
     fn: (handle: LockHandle) => Promise<T>,
-  ): Promise<{ acquired: false } | { acquired: true; result: T }> {
+  ): Promise<LockRunOutcome<T>> {
     const handle = await this.acquire(tenantId, conversationId);
-    if (!handle) return { acquired: false };
+    if (!handle) return { acquired: false, reason: 'unavailable' };
 
+    let lost = false;
+    let renewalInFlight: Promise<void> = Promise.resolve();
     const timer = setInterval(() => {
-      void this.renew(handle).then((ok) => {
-        if (!ok) {
-          this.logger.warn(
-            `Lock de ${conversationId} perdido durante a execução — writes serão recusados`,
-          );
-        }
+      renewalInFlight = renewalInFlight.then(async () => {
+        if (lost) return;
+        const ok = await this.renew(handle);
+        if (ok) return;
+        lost = true;
+        this.logger.warn(
+          `Lock de ${conversationId} perdido durante a execução — resultado será descartado`,
+        );
       });
     }, Math.max(Math.floor(handle.ttlMs / 2), 1_000));
 
     try {
       const result = await fn(handle);
+      clearInterval(timer);
+      await renewalInFlight;
+
+      // Also verify at the end. This catches a short lease that expired before
+      // the first renewal tick or a Redis outage that began during `fn`.
+      if (lost || !(await this.isHeld(tenantId, conversationId, handle.token))) {
+        return { acquired: false, reason: 'lost' };
+      }
       return { acquired: true, result };
     } finally {
       clearInterval(timer);
+      await renewalInFlight;
       await this.release(handle);
     }
   }

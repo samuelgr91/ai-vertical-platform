@@ -514,11 +514,12 @@ export class ConversationAgentStateService {
 
         const next = buildNextState(currentState);
         if (!skipInvariants) this._assertValidState(next);
-        await this._assertContextIdsAreOurs(
+        await this._assertStateIdsAreOurs(
           tx,
           tenantId,
           contactId,
           next.context as AgentFlowContext | null,
+          next.pendingAction as unknown as PendingActionPayload | null,
         );
 
         // (c) Compare-and-set.
@@ -717,7 +718,7 @@ export class ConversationAgentStateService {
   }
 
   /**
-   * Ownership guard for every id carried in the context.
+   * Ownership guard for every executable id carried by either state layer.
    *
    * Professionals and offered slots only need to belong to the TENANT — a
    * doctor is shared by the whole clinic. Appointments and reservations are
@@ -726,32 +727,50 @@ export class ConversationAgentStateService {
    * reference another patient's appointment, which the next option pick would
    * happily cancel or move.
    *
-   * Two batched queries, never one per item.
+   * The pending payload matters as much as context: it is what the next turn
+   * actually sends to the event endpoints. Two batched queries, never one per
+   * item.
    */
-  private async _assertContextIdsAreOurs(
+  private async _assertStateIdsAreOurs(
     tx: Prisma.TransactionClient,
     tenantId: string,
     conversationContactId: string | null,
     context: AgentFlowContext | null,
+    pendingAction: PendingActionPayload | null,
   ): Promise<void> {
-    if (!context) return;
-
     const professionalIds = new Set<string>();
-    const eventIds = new Set<string>();
+    const appointmentIds = new Set<string>();
+    const reservationIds = new Set<string>();
 
-    if (context.doctorId) professionalIds.add(context.doctorId);
-    for (const o of context.offeredDoctors ?? []) {
+    if (context?.doctorId) professionalIds.add(context.doctorId);
+    for (const o of context?.offeredDoctors ?? []) {
       if (o?.doctorId) professionalIds.add(o.doctorId);
     }
-    for (const o of context.offeredSlots ?? []) {
+    for (const o of context?.offeredSlots ?? []) {
       if (o?.doctorId) professionalIds.add(o.doctorId);
     }
-    for (const o of context.offeredAppointments ?? []) {
+    for (const o of context?.offeredAppointments ?? []) {
       if (o?.doctorId) professionalIds.add(o.doctorId);
-      if (o?.appointmentId) eventIds.add(o.appointmentId);
+      if (o?.appointmentId) appointmentIds.add(o.appointmentId);
     }
-    if (context.appointmentId) eventIds.add(context.appointmentId);
-    if (context.reservationId) eventIds.add(context.reservationId);
+    if (context?.appointmentId) appointmentIds.add(context.appointmentId);
+    if (context?.reservationId) reservationIds.add(context.reservationId);
+
+    // pendingAction is the value apply_pending_node actually executes on the
+    // next turn. Validating only the mirrored context still allowed a crafted
+    // payload to cancel/move another patient's event or confirm their
+    // reservation inside the same tenant.
+    const pendingPayload = pendingAction?.payload ?? {};
+    if (pendingAction?.kind === 'schedule') {
+      const id = pendingPayload.reservation_id;
+      if (typeof id === 'string' && id) reservationIds.add(id);
+    } else if (
+      pendingAction?.kind === 'cancel' ||
+      pendingAction?.kind === 'reschedule'
+    ) {
+      const id = pendingPayload.event_id ?? pendingPayload.appointment_id;
+      if (typeof id === 'string' && id) appointmentIds.add(id);
+    }
 
     if (professionalIds.size > 0) {
       const found = await tx.professional.findMany({
@@ -767,6 +786,7 @@ export class ConversationAgentStateService {
       }
     }
 
+    const eventIds = new Set([...appointmentIds, ...reservationIds]);
     if (eventIds.size > 0) {
       // A conversation with no contact cannot legitimately reference any
       // patient-specific event.
@@ -781,13 +801,31 @@ export class ConversationAgentStateService {
           tenantId,
           contactId: conversationContactId,
         },
-        select: { id: true },
+        select: { id: true, status: true },
       });
       const ours = new Set(found.map((e) => e.id));
       const foreign = [...eventIds].filter((id) => !ours.has(id));
       if (foreign.length > 0) {
         throw new InvalidStateError(
           `consulta(s)/reserva(s) que não pertencem a este paciente: ${foreign.join(', ')}`,
+        );
+      }
+
+      const byId = new Map(found.map((event) => [event.id, event.status]));
+      const invalidAppointments = [...appointmentIds].filter(
+        (id) => byId.get(id) !== 'scheduled',
+      );
+      if (invalidAppointments.length > 0) {
+        throw new InvalidStateError(
+          `consulta(s) em estado incompatível: ${invalidAppointments.join(', ')}`,
+        );
+      }
+      const invalidReservations = [...reservationIds].filter(
+        (id) => byId.get(id) !== 'reserved',
+      );
+      if (invalidReservations.length > 0) {
+        throw new InvalidStateError(
+          `reserva(s) em estado incompatível: ${invalidReservations.join(', ')}`,
         );
       }
     }

@@ -192,9 +192,16 @@ describe('ConversationLockService', () => {
     expect(await service.isHeld(TENANT, CONV, fresh!.token)).toBe(true);
   });
 
-  it('isHeld stays permissive when Redis is down (Postgres CAS still guards)', async () => {
+  it('isHeld fails closed when Redis is down', async () => {
     const { service } = build({ available: false });
-    expect(await service.isHeld(TENANT, CONV, 'qualquer')).toBe(true);
+    expect(await service.isHeld(TENANT, CONV, 'qualquer')).toBe(false);
+  });
+
+  it('isHeld rejects an expired token even before a new owner acquires', async () => {
+    const { service, fake } = build();
+    const handle = await service.acquire(TENANT, CONV);
+    fake.expire(handle!.key);
+    expect(await service.isHeld(TENANT, CONV, handle!.token)).toBe(false);
   });
 
   it('withLock releases even when the body throws', async () => {
@@ -217,5 +224,15 @@ describe('ConversationLockService', () => {
     });
     expect(outcome.acquired).toBe(false);
     expect(body).not.toHaveBeenCalled();
+  });
+
+  it('withLock discards the result when ownership is lost during the body', async () => {
+    const { service, fake } = build();
+    const outcome = await service.withLock(TENANT, CONV, async (handle) => {
+      fake.expire(handle.key);
+      return 'resultado-que-nao-pode-ser-usado';
+    });
+
+    expect(outcome).toEqual({ acquired: false, reason: 'lost' });
   });
 });

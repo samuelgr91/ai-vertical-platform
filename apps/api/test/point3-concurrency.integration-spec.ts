@@ -79,12 +79,6 @@ function opts(
   return { expectedVersion, idempotencyKey, lockToken: lockToken ?? null };
 }
 
-const PENDING: PendingActionPayload = {
-  kind: 'cancel',
-  payload: { event_id: 'ev-irrelevante' },
-  summary: 'Posso cancelar?',
-};
-
 describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
   let clientA: PrismaClient;
   let clientB: PrismaClient;
@@ -96,6 +90,7 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
   let tenantId: string;
   let contactId: string;
   let conversationId: string;
+  let pending: PendingActionPayload;
 
   beforeAll(async () => {
     if (!DATABASE_URL) throw new Error('DATABASE_URL required for integration tests');
@@ -136,6 +131,20 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
       data: { tenantId, contactId, channel: 'WEB' },
     });
     conversationId = conv.id;
+    const event = await clientA.event.create({
+      data: {
+        tenantId,
+        contactId,
+        title: 'Consulta do paciente',
+        startsAt: new Date(Date.now() + 86_400_000),
+        status: 'scheduled',
+      },
+    });
+    pending = {
+      kind: 'cancel',
+      payload: { event_id: event.id },
+      summary: 'Posso cancelar?',
+    };
   });
 
   afterEach(async () => {
@@ -149,7 +158,7 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
     const created = await svcA.upsertPendingAction(
       tenantId,
       conversationId,
-      PENDING,
+      pending,
       null,
       opts(0),
     );
@@ -163,7 +172,7 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
 
   it('refuses a create when the caller claims a version it cannot have', async () => {
     await expect(
-      svcA.upsertPendingAction(tenantId, conversationId, PENDING, null, opts(5)),
+      svcA.upsertPendingAction(tenantId, conversationId, pending, null, opts(5)),
     ).rejects.toBeInstanceOf(StateVersionConflictError);
     const row = await clientA.conversationAgentState.findUnique({
       where: { conversationId },
@@ -172,7 +181,7 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
   });
 
   it('TWO INSTANCES racing the same version: exactly one wins, version advances once', async () => {
-    await svcA.upsertPendingAction(tenantId, conversationId, PENDING, null, opts(0));
+    await svcA.upsertPendingAction(tenantId, conversationId, pending, null, opts(0));
 
     // Both read version 1 and both try to write it — launched together so they
     // genuinely contend inside Postgres.
@@ -180,14 +189,14 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
       svcA.upsertPendingAction(
         tenantId,
         conversationId,
-        { ...PENDING, summary: 'instância A' },
+        { ...pending, summary: 'instância A' },
         null,
         opts(1),
       ),
       svcB.upsertPendingAction(
         tenantId,
         conversationId,
-        { ...PENDING, summary: 'instância B' },
+        { ...pending, summary: 'instância B' },
         null,
         opts(1),
       ),
@@ -219,11 +228,11 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
   });
 
   it('a stale write never lands, even long after the fact', async () => {
-    await svcA.upsertPendingAction(tenantId, conversationId, PENDING, null, opts(0));
+    await svcA.upsertPendingAction(tenantId, conversationId, pending, null, opts(0));
     await svcA.upsertPendingAction(
       tenantId,
       conversationId,
-      { ...PENDING, summary: 'v2' },
+      { ...pending, summary: 'v2' },
       null,
       opts(1),
     );
@@ -232,7 +241,7 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
       svcB.upsertPendingAction(
         tenantId,
         conversationId,
-        { ...PENDING, summary: 'atrasado' },
+        { ...pending, summary: 'atrasado' },
         null,
         opts(1),
       ),
@@ -246,7 +255,7 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
   });
 
   it('clearing keeps a tombstone so the version never restarts (ABA)', async () => {
-    await svcA.upsertPendingAction(tenantId, conversationId, PENDING, null, opts(0));
+    await svcA.upsertPendingAction(tenantId, conversationId, pending, null, opts(0));
     const cleared = await svcA.clearAgentState(tenantId, conversationId, opts(1));
     expect(cleared.version).toBe(2);
 
@@ -260,13 +269,13 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
 
     // An old request believing the row is absent cannot resurrect itself.
     await expect(
-      svcB.upsertPendingAction(tenantId, conversationId, PENDING, null, opts(0)),
+      svcB.upsertPendingAction(tenantId, conversationId, pending, null, opts(0)),
     ).rejects.toBeInstanceOf(StateVersionConflictError);
 
     const recreated = await svcA.upsertPendingAction(
       tenantId,
       conversationId,
-      PENDING,
+      pending,
       null,
       opts(2),
     );
@@ -274,7 +283,7 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
   });
 
   it('a rejected mutation leaves no partial write and no version bump', async () => {
-    await svcA.upsertPendingAction(tenantId, conversationId, PENDING, null, opts(0));
+    await svcA.upsertPendingAction(tenantId, conversationId, pending, null, opts(0));
     await expect(
       svcA.upsertAgentState(
         tenantId,
@@ -303,7 +312,7 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
       data: {
         conversationId,
         tenantId,
-        pendingAction: PENDING as never,
+        pendingAction: pending as never,
         expiresAt: new Date(Date.now() - 60_000),
         version: 1,
       },
@@ -333,14 +342,14 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
     const first = await svcA.upsertPendingAction(
       tenantId,
       conversationId,
-      PENDING,
+      pending,
       null,
       opts(0, key),
     );
     const replay = await svcA.upsertPendingAction(
       tenantId,
       conversationId,
-      PENDING,
+      pending,
       null,
       opts(0, key),
     );
@@ -361,7 +370,7 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
     const first = await svcA.upsertPendingAction(
       tenantId,
       conversationId,
-      PENDING,
+      pending,
       null,
       opts(0, key),
     );
@@ -374,7 +383,7 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
       const replay = await svcFresh.upsertPendingAction(
         tenantId,
         conversationId,
-        PENDING,
+        pending,
         null,
         opts(0, key),
       );
@@ -391,8 +400,8 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
   it('TWO IDENTICAL CONCURRENT requests execute once and both get the same answer', async () => {
     const key = 'req-99:persist-state';
     const [a, b] = await Promise.all([
-      svcA.upsertPendingAction(tenantId, conversationId, PENDING, null, opts(0, key)),
-      svcB.upsertPendingAction(tenantId, conversationId, PENDING, null, opts(0, key)),
+      svcA.upsertPendingAction(tenantId, conversationId, pending, null, opts(0, key)),
+      svcB.upsertPendingAction(tenantId, conversationId, pending, null, opts(0, key)),
     ]);
 
     // Same result for both callers…
@@ -415,7 +424,7 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
     await svcA.upsertPendingAction(
       tenantId,
       conversationId,
-      PENDING,
+      pending,
       null,
       opts(0, key),
     );
@@ -423,7 +432,7 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
       svcA.upsertPendingAction(
         tenantId,
         conversationId,
-        { ...PENDING, summary: 'outro payload' },
+        { ...pending, summary: 'outro payload' },
         null,
         opts(0, key),
       ),
@@ -432,13 +441,13 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
     const row = await clientA.conversationAgentState.findUnique({
       where: { conversationId },
     });
-    expect((row?.pendingAction as any).summary).toBe(PENDING.summary);
+    expect((row?.pendingAction as any).summary).toBe(pending.summary);
     expect(row?.version).toBe(1);
   });
 
   it('keys are isolated between conversations and between tenants', async () => {
     const key = 'chave-compartilhada';
-    await svcA.upsertPendingAction(tenantId, conversationId, PENDING, null, opts(0, key));
+    await svcA.upsertPendingAction(tenantId, conversationId, pending, null, opts(0, key));
 
     // Another conversation, same tenant, same key → really executes.
     const conv2 = await clientA.conversation.create({
@@ -447,7 +456,7 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
     const other = await svcA.upsertPendingAction(
       tenantId,
       conv2.id,
-      PENDING,
+      pending,
       null,
       opts(0, key),
     );
@@ -466,10 +475,22 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
       const conv3 = await clientA.conversation.create({
         data: { tenantId: tenant2.id, contactId: contact2.id, channel: 'WEB' },
       });
+      const event2 = await clientA.event.create({
+        data: {
+          tenantId: tenant2.id,
+          contactId: contact2.id,
+          title: 'Consulta do outro tenant',
+          startsAt: new Date(Date.now() + 86_400_000),
+          status: 'scheduled',
+        },
+      });
       const third = await svcA.upsertPendingAction(
         tenant2.id,
         conv3.id,
-        PENDING,
+        {
+          ...pending,
+          payload: { event_id: event2.id },
+        },
         null,
         opts(0, key),
       );
@@ -518,34 +539,36 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
     await locks.release(next!);
   });
 
-  it('a mutation carrying a superseded lock token is refused by the Core API', async () => {
+  it('a mutation carrying an expired token is refused before or after takeover', async () => {
     const old = await locks.acquire(tenantId, conversationId, { ttlMs: 300 });
     await new Promise((r) => setTimeout(r, 450)); // let it lapse
+
+    // No new owner yet: an absent Redis key means the old lease expired, not
+    // that the stale worker may continue.
+    await expect(
+      svcA.upsertPendingAction(
+        tenantId,
+        conversationId,
+        pending,
+        null,
+        opts(0, `k-${randomUUID()}`, old!.token),
+      ),
+    ).rejects.toMatchObject({ status: 423 });
+
+    // Nothing was written.
+    const row = await clientA.conversationAgentState.findUnique({
+      where: { conversationId },
+    });
+    expect(row).toBeNull();
+
     const fresh = await locks.acquire(tenantId, conversationId, { waitMs: 500 });
     expect(fresh).not.toBeNull();
-
     try {
-      await expect(
-        svcA.upsertPendingAction(
-          tenantId,
-          conversationId,
-          PENDING,
-          null,
-          opts(0, `k-${randomUUID()}`, old!.token),
-        ),
-      ).rejects.toMatchObject({ status: 423 });
-
-      // Nothing was written.
-      const row = await clientA.conversationAgentState.findUnique({
-        where: { conversationId },
-      });
-      expect(row).toBeNull();
-
       // The current owner still writes normally.
       const ok = await svcA.upsertPendingAction(
         tenantId,
         conversationId,
-        PENDING,
+        pending,
         null,
         opts(0, `k-${randomUUID()}`, fresh!.token),
       );
@@ -558,14 +581,14 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
   it('even without any lock, Postgres still prevents a lost update', async () => {
     // Deliberately no lock tokens: this is the guarantee that survives a total
     // Redis outage.
-    await svcA.upsertPendingAction(tenantId, conversationId, PENDING, null, opts(0));
+    await svcA.upsertPendingAction(tenantId, conversationId, pending, null, opts(0));
 
     const results = await Promise.allSettled(
       Array.from({ length: 5 }, (_, i) =>
         (i % 2 === 0 ? svcA : svcB).upsertPendingAction(
           tenantId,
           conversationId,
-          { ...PENDING, summary: `concorrente ${i}` },
+          { ...pending, summary: `concorrente ${i}` },
           null,
           opts(1),
         ),
