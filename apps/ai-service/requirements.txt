@@ -3,6 +3,11 @@ uvicorn[standard]==0.32.1
 pydantic-settings==2.6.1
 python-dotenv==1.0.1
 httpx==0.27.2
+# IANA time zone database. agent/dates.py does ZoneInfo("America/Sao_Paulo") at
+# import time; without this package that only works on hosts that ship a system
+# tzdb (Linux). A clean install on Windows raises ZoneInfoNotFoundError, so the
+# dependency must be explicit rather than inherited from the environment.
+tzdata==2026.2
 openai>=1.68.2,<2.0.0
 tiktoken==0.8.0
 # RAG (Phase 9)
