@@ -1075,6 +1075,171 @@ def test_e2e_p2_04_mixed_message_option_without_selected_option():
     run(scenario())
 
 
+def test_e2e_p2_04_reschedule_to_a_closed_day_is_never_promised():
+    """Root cause of the P2-04 E2E failure (3/3 rounds): the classifier resolved
+    'terça' to a SUNDAY and propose_reschedule asked 'Posso confirmar?' without
+    checking availability — the PATCH then failed with 400 and the patient got a
+    generic error after being promised the change.
+
+    The system must never promise a slot the operational source does not offer.
+    """
+    async def scenario():
+        world = World()
+        ida, idb = _seed_two_appointments(world)
+        # The clinic has NO slots on this date (closed day).
+        closed_day = "2026-08-02"
+        world.slots[(DOC_JOAO["id"], closed_day)] = []
+        h = Harness(world)
+
+        await h.turn("quero remarcar", IR(intent="reschedule"))
+        r2 = await h.turn(
+            "opção 1 para terca as 11h",
+            IR(intent="reschedule", dialogue_act="select_option", selected_option=1,
+               date_iso=closed_day, time_brt="11:00"),
+        )
+
+        # Never promises the change...
+        assert "posso confirmar" not in r2.reply.lower()
+        assert "não tenho esse horário" in r2.reply.lower()
+        # ...and no pendingAction was created, so a later "sim" cannot fire it.
+        st = state_of(world)
+        assert st["pendingAction"] is None
+        assert st["step"] == "AWAITING_DATE"      # back to asking for a date
+        assert st["context"]["appointmentId"] == ida  # pick is preserved
+        # Nothing moved.
+        assert world.events[ida]["startsAt"] == f"{DATE}T12:00:00.000Z"
+    run(scenario())
+
+
+def test_reschedule_to_an_unavailable_time_offers_the_real_slots():
+    """Same guard, but the day HAS free slots: re-offer them as numbered
+    options and let the patient pick — resolvable deterministically next turn."""
+    async def scenario():
+        world = World()
+        ida, _idb = _seed_two_appointments(world)
+        h = Harness(world)
+
+        await h.turn("quero remarcar", IR(intent="reschedule"))
+        r2 = await h.turn(
+            "opção 1 para quinta as 07h",  # 07:00 BRT is outside the offered grid
+            IR(intent="reschedule", dialogue_act="select_option", selected_option=1,
+               date_iso=DATE, time_brt="07:00"),
+        )
+        assert "posso confirmar" not in r2.reply.lower()
+        st = state_of(world)
+        assert st["step"] == "AWAITING_SLOT_SELECTION"
+        # Only the genuinely FREE slots are offered: SLOTS[0] (12:00Z) is taken
+        # by this patient's own 14h appointment, so options are 17:00Z/18:00Z.
+        assert [o["start"] for o in st["context"]["offeredSlots"]] == SLOTS[1:]
+        assert st["pendingAction"] is None
+
+        # The patient picks a REAL option → now it may be promised and applied.
+        r3 = await h.turn(
+            "a segunda",
+            IR(intent="reschedule", dialogue_act="select_option", selected_option=2),
+        )
+        assert "posso confirmar" in r3.reply.lower()
+        r4 = await _confirm(h)
+        assert "reagendada" in r4.reply.lower()
+        assert world.events[ida]["startsAt"] == SLOTS[2]  # option 2 == 18:00Z
+    run(scenario())
+
+
+def test_reschedule_to_an_available_slot_still_works():
+    """Control: the guard must not block a legitimate reschedule."""
+    async def scenario():
+        world = World()
+        ida, _idb = _seed_two_appointments(world)
+        h = Harness(world)
+        await h.turn("quero remarcar", IR(intent="reschedule"))
+        r2 = await h.turn(
+            "opção 1 para quinta as 15h",
+            IR(intent="reschedule", dialogue_act="select_option", selected_option=1,
+               date_iso=DATE, time_brt="15:00"),
+        )
+        assert "posso confirmar" in r2.reply.lower()
+        r3 = await _confirm(h)
+        assert "reagendada" in r3.reply.lower()
+        assert world.events[ida]["startsAt"] == f"{DATE}T18:00:00.000Z"
+    run(scenario())
+
+
+def test_date_context_lists_accent_free_weekday_spellings():
+    """Patients type 'terca', not 'terça'. The resolved-dates table must carry
+    the unaccented spelling on the SAME row, otherwise the model fails to match
+    and picks a neighbouring date — the incident that made a reschedule get
+    proposed for a Sunday (clinic closed)."""
+    from datetime import datetime
+    from app.services.verticals.healthcare.agent.dates import TZ, date_context_prompt
+
+    # A Tuesday, so a bare "terça" must mean the NEXT Tuesday, not today.
+    tuesday = datetime(2026, 7, 28, 11, 43, tzinfo=TZ)
+    table = date_context_prompt(tuesday)
+
+    row = next(l for l in table.splitlines() if l.strip().startswith("terça-feira"))
+    assert "terca" in row                 # accent-free spelling present
+    assert row.strip().endswith("2026-08-04")  # next Tuesday, never today
+    assert "2026-07-28" not in row
+
+    # Every weekday row must be unambiguous: exactly one date each.
+    for name, expected in [
+        ("quarta-feira", "2026-07-29"),
+        ("quinta-feira", "2026-07-30"),
+        ("sexta-feira", "2026-07-31"),
+        ("sábado", "2026-08-01"),
+        ("domingo", "2026-08-02"),
+        ("segunda-feira", "2026-08-03"),
+    ]:
+        r = next(l for l in table.splitlines() if l.strip().startswith(name))
+        assert r.strip().endswith(expected), f"{name} -> {r}"
+
+    # And the rule that removes the today-vs-next-week ambiguity is stated.
+    assert "PRÓXIMA ocorrência futura" in table
+
+
+def test_enforce_weekday_overrides_llm_arithmetic():
+    """§3.3 — code owns calendar arithmetic. Reproduces the real incident: with
+    textual history in view the classifier returned a SUNDAY for 'terca'."""
+    from datetime import datetime
+    from app.services.verticals.healthcare.agent.dates import TZ, enforce_weekday
+
+    tuesday_now = datetime(2026, 7, 28, 11, 43, tzinfo=TZ)
+
+    # The exact bug: model said 2026-08-02 (Sunday) for "terca".
+    assert enforce_weekday("opção 1 para terca as 11h", "2026-08-02", tuesday_now) == "2026-08-04"
+    # Accented spelling, same result.
+    assert enforce_weekday("terça as 11h", "2026-08-02", tuesday_now) == "2026-08-04"
+    # Today IS a Tuesday: if the model deliberately chose today (it has "hoje"
+    # in the same table) the weekday matches, so we do NOT second-guess it —
+    # forcing next week would risk booking 7 days off. An already-passed hour
+    # is caught downstream by the past-time validation.
+    assert enforce_weekday("terca as 11h", "2026-07-28", tuesday_now) == "2026-07-28"
+    # Correct answers are left untouched.
+    assert enforce_weekday("quinta as 15h", "2026-07-30", tuesday_now) == "2026-07-30"
+    assert enforce_weekday("sabado de manha", "2026-08-01", tuesday_now) == "2026-08-01"
+    # No weekday named → never rewrite.
+    assert enforce_weekday("amanha as 10h", "2026-07-29", tuesday_now) == "2026-07-29"
+    assert enforce_weekday("pode ser as 11h", None, tuesday_now) is None
+
+
+def test_enforce_weekday_does_not_hijack_ordinals_or_explicit_dates():
+    """'a segunda opção' is an ordinal, and an explicit day pins the date."""
+    from datetime import datetime
+    from app.services.verticals.healthcare.agent.dates import TZ, enforce_weekday, weekday_mentioned_in
+
+    tuesday_now = datetime(2026, 7, 28, 11, 43, tzinfo=TZ)
+
+    # Ordinal usage must not be read as Monday.
+    assert weekday_mentioned_in("quero a segunda opção") is None
+    assert weekday_mentioned_in("a terça alternativa não serve") is None
+    # An explicit calendar date wins over any weekday word.
+    assert weekday_mentioned_in("quinta 30/07 as 11h") is None
+    assert enforce_weekday("quinta 30/07 as 11h", "2026-07-30", tuesday_now) == "2026-07-30"
+    assert weekday_mentioned_in("sabado dia 8") is None
+    # Sanity: a plain weekday IS detected.
+    assert weekday_mentioned_in("pode ser terca?") == 1
+
+
 def test_extract_option_number():
     assert nodes._extract_option_number("opção 2") == 2
     assert nodes._extract_option_number("Opcao 12 por favor") == 12

@@ -851,6 +851,27 @@ async def apply_pending_node(state: AgentState) -> dict:
                 "reply": R.cancel_not_found(),
                 "trace": _trace(state, "apply:reschedule_not_found"),
             }
+        body = (r.text or "").lower()
+        if "passado" in body:
+            return {
+                "pending_action": None,
+                **_CLEAR_FLOW,
+                "reply": R.schedule_past(),
+                "trace": _trace(state, "apply:reschedule_past"),
+            }
+        if "expediente" in body or "grade" in body:
+            # Slot is not bookable for that professional. propose_reschedule
+            # revalidates precisely to avoid reaching here, so this is the
+            # last-resort net (e.g. the schedule changed in between).
+            return {
+                "pending_action": None,
+                **_CLEAR_FLOW,
+                "reply": R.slot_not_available(
+                    date_iso=payload.get("date_iso", ""), offered=None
+                ),
+                "trace": _trace(state, "apply:reschedule_outside_hours"),
+                "tool_calls": _log_tool(state, "update_event", {"status": r.status}),
+            }
         if r.status in (401, 403):
             return {
                 "pending_action": None,
@@ -972,11 +993,53 @@ async def propose_reschedule_node(state: AgentState) -> dict:
             "trace": _trace(state, "propose_reschedule:invalid_dt"),
         }
     ev = appts[0]
+    starts_iso_utc = brt_to_utc_iso(dt)
+
+    # Point 2 §3.2 — revalidate against the operational source BEFORE promising
+    # anything. The date/time came from the LLM: it may name a day the clinic
+    # is closed, a lunch-break hour, or an off-grid time. The SCHEDULE flow gets
+    # this validation for free (the pre-reservation is server-side checked);
+    # RESCHEDULE has no reservation step, so without this we would ask "Posso
+    # confirmar?" for a slot the API will later reject with 400 — promising an
+    # operation we cannot perform.
+    client = _client(state)
+    prof = ev.get("professional") or {}
+    prof_id = ev.get("professionalId") or prof.get("id")
+    fresh = await client.available_slots(date_iso, professional_id=prof_id)
+    if starts_iso_utc not in fresh:
+        offered = _offered_slots_from_iso(fresh, prof_id or "")
+        fctx = state.get("flow_context") or {}
+        base_ctx = {**fctx, "appointmentId": ev["id"]}
+        if offered:
+            return {
+                "reply": R.slot_not_available(date_iso=date_iso, offered=offered),
+                "active_flow": "RESCHEDULE",
+                "current_step": "AWAITING_SLOT_SELECTION",
+                "flow_context": {
+                    **base_ctx,
+                    **({"doctorId": prof_id} if prof_id else {}),
+                    "requestedDate": date_iso,
+                    "offeredSlots": offered,
+                },
+                "trace": _trace(state, "propose_reschedule:slot_unavailable"),
+                "tool_calls": _log_tool(
+                    state, "available_slots", {"date": date_iso, "count": len(fresh)}
+                ),
+            }
+        return {
+            "reply": R.slot_not_available(date_iso=date_iso, offered=None),
+            "active_flow": "RESCHEDULE",
+            "current_step": "AWAITING_DATE",
+            "flow_context": base_ctx,
+            "trace": _trace(state, "propose_reschedule:no_slots_that_day"),
+            "tool_calls": _log_tool(state, "available_slots", {"date": date_iso, "count": 0}),
+        }
+
     pending = {
         "kind": "reschedule",
         "payload": {
             "event_id": ev["id"],
-            "starts_iso_utc": brt_to_utc_iso(dt),
+            "starts_iso_utc": starts_iso_utc,
             "date_iso": date_iso,
             "time_brt": time_brt,
         },
@@ -1190,8 +1253,10 @@ async def continue_flow_node(state: AgentState) -> dict:
                 "trace": _trace(state, "continue_flow:date_still_missing"),
             }
 
-    # ── SCHEDULE / AWAITING_SLOT_SELECTION ──────────────────────────────────
-    if flow == "SCHEDULE" and step == "AWAITING_SLOT_SELECTION":
+    # ── SCHEDULE or RESCHEDULE / AWAITING_SLOT_SELECTION ────────────────────
+    # Both flows park here after offering concrete slots; the pick resolves the
+    # same way (option number or an explicit time that must match the offer).
+    if flow in ("SCHEDULE", "RESCHEDULE") and step == "AWAITING_SLOT_SELECTION":
         offered = fctx.get("offeredSlots", [])
         slot: dict | None = None
 

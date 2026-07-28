@@ -284,6 +284,25 @@ def slot_no_longer_available(*, offered: list[dict] | None) -> str:
     return head + "\nOs horários atuais são:\n" + "\n".join(lines) + "\n\nResponda com o número da opção."
 
 
+def slot_not_available(*, date_iso: str, offered: list[dict] | None) -> str:
+    """Requested target is not a bookable slot for that professional/date.
+
+    Different from slot_no_longer_available: that one was offered and got
+    taken; this one was never available (closed day, outside working hours,
+    off-grid). Either way we never promise it — we show what IS free.
+    """
+    head = f"Não tenho esse horário disponível em {fmt_date_brt(date_iso)}."
+    if not offered:
+        return head + " Quer tentar outra data? 😊"
+    lines = [f"{o['option']}. {fmt_time_brt_from_iso(o['start'])}" for o in offered]
+    return (
+        head
+        + "\nOs horários livres nesse dia são:\n"
+        + "\n".join(lines)
+        + "\n\nResponda com o número da opção. 😊"
+    )
+
+
 def option_out_of_range() -> str:
     return "Não entendi qual opção você escolheu. Pode responder com o número da opção? 😊"
 

@@ -12,7 +12,10 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field
 
-from app.services.verticals.healthcare.agent.dates import date_context_prompt
+from app.services.verticals.healthcare.agent.dates import (
+    date_context_prompt,
+    enforce_weekday,
+)
 
 
 class IntentResult(BaseModel):
@@ -390,4 +393,14 @@ async def classify_intent(
         elif role in ("assistant", "agent"):
             messages.append(HumanMessage(content=f"[recepcionista anterior] {content}"))
     messages.append(HumanMessage(content=f"[paciente agora] {message}"))
-    return await classifier.ainvoke(messages)
+    result = await classifier.ainvoke(messages)
+
+    # Point 2 §3.3 — code owns calendar arithmetic, not the LLM. Textual
+    # history reliably poisons it: with a previous turn showing
+    # "03/08/2026 (segunda-feira)", "terca as 11h" came back as 2026-08-02
+    # (a Sunday) on every attempt. When the patient named a weekday, the date
+    # is recomputed deterministically and the model's answer is overridden.
+    corrected = enforce_weekday(message, result.date_iso)
+    if corrected != result.date_iso:
+        result.date_iso = corrected
+    return result
