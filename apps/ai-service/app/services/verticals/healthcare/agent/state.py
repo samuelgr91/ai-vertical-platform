@@ -39,10 +39,12 @@ DoctorResolution = Literal["exact", "ambiguous", "none", "by_specialty", "not_re
 # conversation-agent-state.service.ts). Kept as Literals so mypy catches
 # typos before we PUT them to the API.
 Flow = Literal["SCHEDULE", "CANCEL", "RESCHEDULE"]
+# No AWAITING_TIME: with a date in hand the agent offers concrete slots
+# (AWAITING_SLOT_SELECTION) rather than asking for a free-form time, so the
+# step was never written. Mirrors AGENT_STEPS in the NestJS service.
 Step = Literal[
     "AWAITING_DOCTOR",
     "AWAITING_DATE",
-    "AWAITING_TIME",
     "AWAITING_SLOT_SELECTION",
     "AWAITING_APPOINTMENT_SELECTION",
     "AWAITING_CONFIRMATION",
@@ -105,6 +107,7 @@ class AgentState(TypedDict, total=False):
     # before. See intent.IntentResult for the field's semantics.
     dialogue_act: Literal["continue_flow", "select_option", "abandon_flow", "new_intent"]
     selected_option: int | None        # 1-based, only meaningful with dialogue_act=select_option
+    third_party_query: bool            # asking about ANOTHER person's data → privacy refusal
 
     # ── Resolved doctor (set by resolve_doctor node)
     resolved_doctor: dict | None       # {id, name, specialty, crm}
@@ -182,6 +185,7 @@ def initial_state(
         resolved_query=None,
         dialogue_act="new_intent",
         selected_option=None,
+        third_party_query=False,
         resolved_doctor=None,
         doctor_resolution="not_required",
         doctor_candidates=[],

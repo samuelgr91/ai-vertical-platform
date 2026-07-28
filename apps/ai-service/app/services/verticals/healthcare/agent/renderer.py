@@ -58,8 +58,9 @@ def flow_expired() -> str:
 
 def pending_expired() -> str:
     return (
-        "A confirmação da sua solicitação anterior expirou. Pode me dizer o que "
-        "gostaria de fazer? 😊"
+        "A confirmação da sua solicitação anterior expirou e a opção reservada "
+        "foi liberada. A disponibilidade pode ter mudado — quer que eu consulte "
+        "os horários novamente? 😊"
     )
 
 
@@ -163,7 +164,10 @@ def available_slots(
         return f"Não há horários disponíveis{who} em {fmt_date_brt(date_iso)}. Quer tentar outra data?"
     who = f" com {doctor_name}" if doctor_name else ""
     head = f"Horários disponíveis{who} em {fmt_date_brt(date_iso)}:"
-    lines = [f"• {fmt_time_brt_from_iso(s)}" for s in slots_iso[:8]]
+    # Show the WHOLE day (up to a sane ceiling). An 8-item cap used to hide
+    # every afternoon slot behind a full morning — patients (and tests) read
+    # that as "13:00 is taken" when it was actually free.
+    lines = [f"• {fmt_time_brt_from_iso(s)}" for s in slots_iso[:20]]
     return head + "\n" + "\n".join(lines) + "\n\nQual prefere? 😊"
 
 
@@ -227,6 +231,109 @@ def ask_which_appointment(offered: list[dict], *, verb: str) -> str:
         lines.append(f"{o['option']}. {when}{who}")
     head = "Você tem mais de uma consulta agendada. Qual quer " + verb + "?"
     return head + "\n" + "\n".join(lines) + "\n\nResponda com o número da opção."
+
+
+def ask_which_doctor(offered: list[dict]) -> str:
+    """Numbered doctor list for the progressive SCHEDULE flow (AWAITING_DOCTOR).
+
+    `offered` items carry {option:int, doctorId, doctorName, specialty?}. The
+    number is what the patient replies with; continue_flow resolves it against
+    flow_context.offeredDoctors — the LLM never picks the ID.
+    """
+    lines = []
+    for o in offered:
+        spec = f" — {o['specialty']}" if o.get("specialty") else ""
+        lines.append(f"{o['option']}. {o['doctorName']}{spec}")
+    return (
+        "Com qual médico você quer agendar?\n"
+        + "\n".join(lines)
+        + "\n\nResponda com o número da opção ou o nome do médico. 😊"
+    )
+
+
+def ask_date(doctor_name: str) -> str:
+    return f"Para qual data você quer agendar com {doctor_name}? 😊"
+
+
+def offer_slots(*, doctor_name: str, date_iso: str, offered: list[dict]) -> str:
+    """Numbered slot list for AWAITING_SLOT_SELECTION.
+
+    `offered` items carry {option:int, start:ISO-UTC}. Times rendered in BRT.
+    """
+    lines = [f"{o['option']}. {fmt_time_brt_from_iso(o['start'])}" for o in offered]
+    return (
+        f"Horários disponíveis com {doctor_name} em {fmt_date_brt(date_iso)}:\n"
+        + "\n".join(lines)
+        + "\n\nResponda com o número da opção. 😊"
+    )
+
+
+def no_slots_on_date(*, doctor_name: str, date_iso: str) -> str:
+    return (
+        f"Não há horários disponíveis com {doctor_name} em {fmt_date_brt(date_iso)}. "
+        "Quer tentar outra data?"
+    )
+
+
+def slot_no_longer_available(*, offered: list[dict] | None) -> str:
+    """The picked slot vanished between offer and pick (someone else took it)."""
+    head = "Esse horário não está mais disponível. 😕"
+    if not offered:
+        return head + " No momento não vejo outros horários nesse dia. Quer tentar outra data?"
+    lines = [f"{o['option']}. {fmt_time_brt_from_iso(o['start'])}" for o in offered]
+    return head + "\nOs horários atuais são:\n" + "\n".join(lines) + "\n\nResponda com o número da opção."
+
+
+def slot_not_available(*, date_iso: str, offered: list[dict] | None) -> str:
+    """Requested target is not a bookable slot for that professional/date.
+
+    Different from slot_no_longer_available: that one was offered and got
+    taken; this one was never available (closed day, outside working hours,
+    off-grid). Either way we never promise it — we show what IS free.
+    """
+    head = f"Não tenho esse horário disponível em {fmt_date_brt(date_iso)}."
+    if not offered:
+        return head + " Quer tentar outra data? 😊"
+    lines = [f"{o['option']}. {fmt_time_brt_from_iso(o['start'])}" for o in offered]
+    return (
+        head
+        + "\nOs horários livres nesse dia são:\n"
+        + "\n".join(lines)
+        + "\n\nResponda com o número da opção. 😊"
+    )
+
+
+def option_out_of_range() -> str:
+    return "Não entendi qual opção você escolheu. Pode responder com o número da opção? 😊"
+
+
+def pronoun_ambiguous(offered: list[dict]) -> str:
+    """'com ele/ela' matched zero or >1 structured candidates — ask, don't guess."""
+    lines = []
+    for o in offered:
+        spec = f" — {o['specialty']}" if o.get("specialty") else ""
+        lines.append(f"{o['option']}. {o['doctorName']}{spec}")
+    return (
+        "Só para confirmar, de qual profissional você está falando?\n"
+        + "\n".join(lines)
+        + "\n\nResponda com o número da opção ou o nome. 😊"
+    )
+
+
+def flow_switched_notice() -> str:
+    """Old flow's resources were released because the patient switched intents."""
+    return "Certo, deixei o processo anterior de lado. 👍"
+
+
+def third_party_refusal() -> str:
+    """Patient asked about ANOTHER person's appointments/data. Deterministic
+    privacy refusal — never confirm or deny the other person's schedule."""
+    return (
+        "Por privacidade, não posso informar dados de consultas de outra pessoa "
+        "por este canal — apenas o(a) próprio(a) titular pode consultar as "
+        "consultas dele(a), falando diretamente conosco. Posso ajudar com as "
+        "SUAS consultas ou com um agendamento? 😊"
+    )
 
 
 def confirm_reschedule(*, old_starts_iso: str, new_date_iso: str, new_time_brt: str) -> str:

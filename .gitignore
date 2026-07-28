@@ -24,7 +24,8 @@ venv
 
 postgres-data
 redis-data
-storage
+# Data directory at repo root only — must NOT match apps/api/src/storage (source code)
+/storage/
 
 # Uploaded files (keep directory tracked via .gitkeep)
 apps/api/uploads/**
@@ -33,12 +34,22 @@ apps/api/uploads/**
 # Local agent state (Claude Code worktrees, settings)
 .claude/
 
-# Media / recordings (local scratch, never repo content)
+# Media / recordings (local scratch, never repo content).
+# *.ogg was missing here, which is how a WhatsApp voice note reached a commit —
+# voice-note formats are listed explicitly so it cannot happen again.
 *.mp4
 *.mp3
 *.mov
 *.wav
 *.m4a
+*.ogg
+*.opus
+*.aac
+*.amr
+
+# WhatsApp exports dropped in the repo root (audio AND its transcript).
+WhatsApp *
+
 
 # Local scratch / ad-hoc scripts
 **/scratch_*

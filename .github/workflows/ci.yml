@@ -1,0 +1,90 @@
+# Minimal CI — validates that a CLEAN CLONE installs, builds and passes every
+# suite that does not require live external services.
+#
+# Test tiers in this repo:
+#   * Unit/integration (run here):
+#       - apps/api        → Jest (`pnpm --filter api test`) — Prisma mocked.
+#       - apps/ai-service → pytest (`python -m pytest`) — Core API faked
+#         in-memory, LLM classifier scripted (see tests/test_flow_progressive.py).
+#   * E2E (NOT run here): script-style suites under apps/ai-service/tests/
+#     (test_agent_e2e.py, test_pending_action_persistence.py,
+#     test_reservation_and_dedup.py, test_handoff_persistence.py) require
+#     `docker compose up` (postgres+redis+ai-service), the NestJS API on
+#     :3000, seeded fixtures and a real OPENAI_API_KEY. Run them locally —
+#     see README "Testes".
+#
+# No real credentials exist in this file: DATABASE_URL below is a dummy value
+# only needed by `prisma generate/validate` to resolve the datasource env().
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  # Dummy — prisma generate/validate never connect, they only require the var.
+  DATABASE_URL: "postgresql://ci:ci@localhost:5432/ci"
+  # corepack must install the exact pnpm from `packageManager` without stopping
+  # to ask; the prompt is interactive and would hang/fail the runner.
+  COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+
+jobs:
+  api:
+    name: API (NestJS) — install, prisma, build, jest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Enable corepack (pnpm pinned by the packageManager field)
+        run: |
+          corepack enable
+          pnpm --version   # must print the packageManager version (10.15.0)
+
+      - name: Install (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+
+      - name: Prisma validate + generate
+        working-directory: apps/api
+        run: |
+          pnpm exec prisma validate
+          pnpm exec prisma generate
+
+      - name: Build
+        run: pnpm --filter api build
+
+      - name: Jest (unit)
+        run: pnpm --filter api test
+
+  ai-service:
+    name: AI Service (FastAPI/LangGraph) — pytest
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/ai-service
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: apps/ai-service/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          # requirements.txt is fully pinned; pytest is pinned here for the
+          # same reason — an unpinned major could change collection behaviour.
+          pip install -r requirements.txt "pytest==9.1.0"
+
+      - name: Graph compiles
+        run: python -c "from app.services.verticals.healthcare.agent.graph import build_graph; build_graph(); print('graph OK')"
+
+      - name: pytest (unit + integration, no live stack)
+        run: python -m pytest -q

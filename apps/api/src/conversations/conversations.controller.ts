@@ -1,6 +1,21 @@
-import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Patch, Post, Put, Request } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  HttpCode,
+  HttpStatus,
+  Param,
+  Patch,
+  Post,
+  Put,
+  Request,
+} from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
-import { ConversationAgentStateService, UpsertAgentStateInput } from './conversation-agent-state.service';
+import {
+  ConversationAgentStateService,
+  UpsertAgentStateInput,
+} from './conversation-agent-state.service';
 import { ConversationsService } from './conversations.service';
 import { CreateConversationDto } from './dto/create-conversation.dto';
 import { SendMessageDto } from './dto/send-message.dto';
@@ -26,7 +41,10 @@ export class ConversationsController {
   }
 
   @Post()
-  createThread(@Body() dto: CreateConversationDto, @Request() req: AuthRequest) {
+  createThread(
+    @Body() dto: CreateConversationDto,
+    @Request() req: AuthRequest,
+  ) {
     return this.conversationsService.createThread(req.user.tenantId, dto);
   }
 
@@ -41,7 +59,11 @@ export class ConversationsController {
     @Body() dto: { status: string },
     @Request() req: AuthRequest,
   ) {
-    return this.conversationsService.updateStatus(req.user.tenantId, id, dto.status);
+    return this.conversationsService.updateStatus(
+      req.user.tenantId,
+      id,
+      dto.status,
+    );
   }
 
   @Post(':id/messages')
@@ -50,7 +72,12 @@ export class ConversationsController {
     @Body() dto: SendMessageDto,
     @Request() req: AuthRequest,
   ) {
-    return this.conversationsService.sendMessage(req.user.tenantId, id, req.user.sub, dto.content);
+    return this.conversationsService.sendMessage(
+      req.user.tenantId,
+      id,
+      req.user.sub,
+      dto.content,
+    );
   }
 
   // ── Agent cross-turn state (pending action for schedule/cancel/reschedule) ──
@@ -67,12 +94,20 @@ export class ConversationsController {
     @Request() req: AuthRequest,
   ) {
     const expiresAt = dto.expiresAt ? new Date(dto.expiresAt) : null;
-    return this.agentStateService.upsertPendingAction(req.user.tenantId, id, dto.pendingAction, expiresAt);
+    return this.agentStateService.upsertPendingAction(
+      req.user.tenantId,
+      id,
+      dto.pendingAction,
+      expiresAt,
+    );
   }
 
   @Delete(':id/pending-action')
   @HttpCode(HttpStatus.NO_CONTENT)
-  async clearPendingAction(@Param('id') id: string, @Request() req: AuthRequest) {
+  async clearPendingAction(
+    @Param('id') id: string,
+    @Request() req: AuthRequest,
+  ) {
     await this.agentStateService.clearPendingAction(req.user.tenantId, id);
   }
 
@@ -94,13 +129,20 @@ export class ConversationsController {
   ) {
     const input: UpsertAgentStateInput = {};
     if ('pendingAction' in dto) input.pendingAction = dto.pendingAction ?? null;
-    if ('expiresAt' in dto) input.expiresAt = dto.expiresAt ? new Date(dto.expiresAt) : null;
+    if ('expiresAt' in dto)
+      input.expiresAt = dto.expiresAt ? new Date(dto.expiresAt) : null;
     if ('flow' in dto) input.flow = dto.flow ?? null;
     if ('step' in dto) input.step = dto.step ?? null;
     if ('context' in dto) input.context = dto.context ?? null;
     if ('flowExpiresAt' in dto)
-      input.flowExpiresAt = dto.flowExpiresAt ? new Date(dto.flowExpiresAt) : null;
-    return this.agentStateService.upsertAgentState(req.user.tenantId, id, input);
+      input.flowExpiresAt = dto.flowExpiresAt
+        ? new Date(dto.flowExpiresAt)
+        : null;
+    return this.agentStateService.upsertAgentState(
+      req.user.tenantId,
+      id,
+      input,
+    );
   }
 
   @Delete(':id/agent-state')

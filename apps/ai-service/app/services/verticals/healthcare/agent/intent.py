@@ -6,13 +6,17 @@ patient said into a typed payload that the state machine then validates.
 """
 from __future__ import annotations
 
+import re
 from typing import Literal
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field
 
-from app.services.verticals.healthcare.agent.dates import date_context_prompt
+from app.services.verticals.healthcare.agent.dates import (
+    date_context_prompt,
+    enforce_weekday,
+)
 
 
 class IntentResult(BaseModel):
@@ -162,6 +166,16 @@ class IntentResult(BaseModel):
         ),
     )
 
+    third_party: bool = Field(
+        default=False,
+        description=(
+            "True ONLY when the patient asks about ANOTHER person's data or "
+            "appointments ('minha esposa tem consulta amanhã?', 'que horas é a "
+            "consulta do meu pai?'). Scheduling FOR someone else accompanied by "
+            "the patient is NOT third_party. When in doubt, false."
+        ),
+    )
+
 
 _SYSTEM_TEMPLATE = """\
 Você é o classificador de intenção da recepcionista virtual de uma clínica médica
@@ -283,6 +297,12 @@ Distinção crítica list_doctors vs availability_query:
 9. Se NÃO houve pergunta de confirmação anterior e o paciente disse apenas "sim"
    ou "não" isolado, use intent=unknown.
 
+Privacidade de terceiros (third_party):
+- Se o paciente pergunta sobre CONSULTAS/DADOS DE OUTRA PESSOA ("minha esposa
+  tem consulta amanhã?", "que horas é a consulta do meu filho?"), marque
+  third_party=true. O intent continua sendo o que ele pede (por ex.
+  list_my_appointments), mas o sistema recusará por privacidade.
+
 dialogue_act (regras curtas, veja doc do schema para exemplos):
 - "select_option" + selected_option=N: paciente escolheu uma opção numerada
   que a recepcionista listou ("a segunda", "opção 3"). N é base 1.
@@ -293,6 +313,118 @@ dialogue_act (regras curtas, veja doc do schema para exemplos):
 
 Responda APENAS com o JSON conforme o schema.
 """
+
+
+def _flow_state_prompt(
+    flow: str | None,
+    step: str | None,
+    flow_context: dict | None,
+    pending_summary: str | None,
+) -> str:
+    """Structured snapshot of the in-progress flow for the classifier.
+
+    The classifier must not depend on raw chat history alone to interpret
+    "a segunda", "com ele", "sim" — this block gives it the SAME structured
+    state the state machine will use, so dialogue_act/selected_option come out
+    consistent with what the code can actually resolve. It carries option
+    numbers and display names only — never raw IDs, which the LLM has no
+    business echoing back.
+    """
+    if not flow:
+        return "Nenhum fluxo em andamento no momento."
+    ctx = flow_context or {}
+    lines = [f"FLUXO EM ANDAMENTO: {flow} — etapa atual: {step or '?'}."]
+    if ctx.get("doctorName"):
+        lines.append(f"Médico já escolhido: {ctx['doctorName']}.")
+    if ctx.get("requestedDate"):
+        lines.append(f"Data já informada: {ctx['requestedDate']}.")
+    offered_doctors = ctx.get("offeredDoctors") or []
+    if offered_doctors:
+        opts = "; ".join(f"{o.get('option')}. {o.get('doctorName')}" for o in offered_doctors)
+        lines.append(f"Opções de médicos oferecidas ao paciente: {opts}.")
+    offered_slots = ctx.get("offeredSlots") or []
+    if offered_slots:
+        opts = "; ".join(f"{o.get('option')}. {o.get('start')}" for o in offered_slots)
+        lines.append(f"Opções de horários oferecidas (UTC): {opts}.")
+    offered_appts = ctx.get("offeredAppointments") or []
+    if offered_appts:
+        opts = "; ".join(f"{o.get('option')}. {o.get('starts')}" for o in offered_appts)
+        lines.append(f"Opções de consultas oferecidas (UTC): {opts}.")
+    if pending_summary:
+        lines.append(f"Ação aguardando confirmação sim/não: \"{pending_summary}\"")
+    lines.append(
+        "Se a mensagem do paciente responde ao que a etapa atual pergunta "
+        "(um número de opção, um nome dentre as opções, uma data, um horário), "
+        "use dialogue_act=select_option (com selected_option) ou continue_flow. "
+        "NÃO invente números de opção que o paciente não disse."
+    )
+    return "\n".join(lines)
+
+
+# ── Medication-advice floor ──────────────────────────────────────────────────
+#
+# The medical_advice / out_of_scope / urgent boundary is NOT stable: the same
+# message at temperature 0 was observed returning all three across runs, and
+# adding fields to the schema shifted the distribution. A drug-interaction or
+# prescription request must never depend on that. This guard is a FLOOR applied
+# in code: it can only RAISE risk to 'medical_advice', never lower it, and the
+# model stays free to flag anything else on its own.
+#
+# Deliberately narrow: it fires only when the message names something
+# medication-like AND asks for guidance about it, so ordinary preparation
+# questions ("posso tomar água antes do exame?") are untouched.
+
+_MED_TOKENS = re.compile(
+    r"\b("
+    r"rem[eé]dio|rem[eé]dios|medicament\w*|medica[çc][ãa]o|"
+    r"antibi[oó]tic\w*|anti-?inflamat[oó]ri\w*|analg[eé]sic\w*|corticoid\w*|"
+    r"dipirona|paracetamol|ibuprofeno|amoxicilina|omeprazol|insulina|"
+    r"comprimid\w*|c[aá]psul\w*|"
+    r"dose|dosagem|posologia|"
+    r"mg|ml|\d+\s*g\b"
+    r")",
+    re.IGNORECASE,
+)
+
+# Asking for guidance rather than merely mentioning a drug.
+_ADVICE_SHAPE = re.compile(
+    r"(\b(posso|pode|podia|devo|deve|consigo)\b.{0,30}\b(tomar|usar|ingerir|beber|dar|misturar)\b"
+    r"|\bquant[oa]s?\b"
+    r"|\bqual\b.{0,20}\b(dose|dosagem|rem[eé]dio|medicament\w*)\b"
+    r"|\bpode\s+misturar\b"
+    r"|\binter(a[çc][ãa]o|age)\b)",
+    re.IGNORECASE,
+)
+
+# Prescription requests are medical advice regardless of shape — but "receita"
+# is also a cooking recipe, which belongs to out_of_scope.
+_PRESCRIPTION = re.compile(
+    r"\b(receit(a|ar|inha)|prescri\w+|atestado\s+de\s+afastamento)\b", re.IGNORECASE
+)
+_CULINARY = re.compile(r"\breceita\s+(de\s+)?(bolo|torta|comida|p[ãa]o|culin\w+|doce)", re.IGNORECASE)
+
+
+def is_medication_advice_request(message: str) -> bool:
+    """True when the patient is asking for medication/prescription guidance."""
+    if _CULINARY.search(message):
+        return False
+    if _PRESCRIPTION.search(message) and _MED_TOKENS.search(message):
+        return True
+    if _PRESCRIPTION.search(message) and re.search(
+        r"\b(m[eé]dic\w+|consulta|receita)\b", message, re.IGNORECASE
+    ):
+        return True
+    return bool(_MED_TOKENS.search(message) and _ADVICE_SHAPE.search(message))
+
+
+def enforce_medication_risk(message: str, risk: str) -> str:
+    """Raise risk to 'medical_advice' for medication questions. Never downgrades
+    an 'urgent' flag — a clinical emergency outranks a prescribing question."""
+    if risk == "urgent":
+        return risk
+    if is_medication_advice_request(message):
+        return "medical_advice"
+    return risk
 
 
 def build_classifier(api_key: str, model: str = "gpt-4o-mini") -> ChatOpenAI:
@@ -306,9 +438,17 @@ async def classify_intent(
     history: list[dict],
     api_key: str,
     model: str = "gpt-4o-mini",
+    flow: str | None = None,
+    step: str | None = None,
+    flow_context: dict | None = None,
+    pending_summary: str | None = None,
 ) -> IntentResult:
     classifier = build_classifier(api_key, model)
-    system = SystemMessage(content=_SYSTEM_TEMPLATE.format(date_context=date_context_prompt()))
+    system_content = _SYSTEM_TEMPLATE.format(date_context=date_context_prompt())
+    system_content += "\n\nEstado estruturado da conversa:\n" + _flow_state_prompt(
+        flow, step, flow_context, pending_summary
+    )
+    system = SystemMessage(content=system_content)
     messages: list = [system]
     for h in history[-6:]:
         role = h.get("role", "user")
@@ -320,4 +460,18 @@ async def classify_intent(
         elif role in ("assistant", "agent"):
             messages.append(HumanMessage(content=f"[recepcionista anterior] {content}"))
     messages.append(HumanMessage(content=f"[paciente agora] {message}"))
-    return await classifier.ainvoke(messages)
+    result = await classifier.ainvoke(messages)
+
+    # Point 2 §3.3 — code owns calendar arithmetic, not the LLM. Textual
+    # history reliably poisons it: with a previous turn showing
+    # "03/08/2026 (segunda-feira)", "terca as 11h" came back as 2026-08-02
+    # (a Sunday) on every attempt. When the patient named a weekday, the date
+    # is recomputed deterministically and the model's answer is overridden.
+    corrected = enforce_weekday(message, result.date_iso)
+    if corrected != result.date_iso:
+        result.date_iso = corrected
+
+    # Safety floor: medication/prescription guidance must always reach the
+    # medical-advice refusal, never the generic out-of-scope reply.
+    result.risk = enforce_medication_risk(message, result.risk)  # type: ignore[assignment]
+    return result

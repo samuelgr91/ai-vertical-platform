@@ -229,14 +229,31 @@ async def run_receptionist(
     pending_expires_iso = _compute_pending_expires_at_iso(new_pending) if new_pending else None  # type: ignore[arg-type]
     flow_expires_iso = _compute_flow_expires_at_iso() if new_flow else None
 
+    # A reservation may only be auto-released on persistence failure when the
+    # pending action was created THIS turn. Releasing the reservation of a
+    # pre-existing pending (e.g. the patient asked an unrelated question while
+    # a confirmation was open) would silently invalidate a still-valid "sim".
+    pending_is_fresh = new_pending is not None and new_pending != existing_pending_raw
+    # True when the graph completed a state-changing operation this turn
+    # (event created/cancelled/moved). If only the state CLEANUP fails after
+    # that, the truthful reply is "it worked" — plus a handoff flag so an
+    # operator knows the leftover row needs eyes. Claiming failure would be a
+    # lie; claiming clean success would hide the broken cleanup.
+    operation_confirmed = bool(final.get("confirmed"))
+
+    cleanup_failed = False
     try:
         # If nothing to persist on either layer, wipe the row so the next turn
         # loads a clean envelope (avoids a lingering expiry stamp on a NULL
-        # payload).
+        # payload). Any non-2xx here is a real problem: state-absent is 204 by
+        # contract, so 404 means wrong tenant/conversation, 401/403 means auth
+        # breakage — none of them may pass silently (§3.6).
         if not new_pending and not new_flow:
             clear = await client.clear_agent_state(conversation_id)
-            if clear.status >= 500:
-                return _persistence_failure_result(model, tool_calls=tool_calls_raw)
+            if not clear.ok:
+                if not operation_confirmed:
+                    return _persistence_failure_result(model, tool_calls=tool_calls_raw)
+                cleanup_failed = True
         else:
             put = await client.put_agent_state(
                 conversation_id,
@@ -250,15 +267,15 @@ async def run_receptionist(
             if not put.ok:
                 # Newly-proposed action couldn't be saved. Release any fresh
                 # reservation we're about to abandon and refuse to prompt.
-                if new_pending:
+                if pending_is_fresh:
                     await _try_release_fresh_reservation(client, new_pending)  # type: ignore[arg-type]
                 return _persistence_failure_result(model, tool_calls=tool_calls_raw)
     except Exception:
-        if new_pending:
+        if pending_is_fresh:
             await _try_release_fresh_reservation(client, new_pending)  # type: ignore[arg-type]
+        if not operation_confirmed:
             return _persistence_failure_result(model, tool_calls=tool_calls_raw)
-        # Clear-path exception with no pending: log by returning the graph
-        # reply anyway; the next turn's load will surface any real breakage.
+        cleanup_failed = True
 
     tool_calls = [
         ToolCall(name=tc.get("name", ""), input={k: v for k, v in tc.items() if k != "name"})
@@ -269,6 +286,8 @@ async def run_receptionist(
         tool_calls=tool_calls,
         model=model,
         tokens_used=0,
-        needs_handoff=bool(final.get("needs_handoff")),
-        handoff_reason=final.get("handoff_reason"),
+        needs_handoff=bool(final.get("needs_handoff")) or cleanup_failed,
+        handoff_reason=(
+            "state_cleanup_failed" if cleanup_failed else final.get("handoff_reason")
+        ),
     )
