@@ -79,6 +79,10 @@ class World:
         # reuse an old key and (correctly) replay instead of advancing.
         self.turn_seq = 0
         self.fail: dict[str, int] = {}  # method name → forced HTTP status
+        # When set, the next available_slots call bumps the stored version —
+        # simulating ANOTHER instance writing between our read and our write,
+        # which is the only way to produce a genuine CAS conflict.
+        self.bump_version_mid_turn = False
         self.released: list[str] = []  # reservation ids explicitly released
         self._seq = 0
 
@@ -173,6 +177,10 @@ class FakeBackend:
         return {"date": DATE, "slots": slots} if slots else None
 
     async def available_slots(self, date_iso: str, professional_id: str | None = None) -> list[str]:
+        if self.world.bump_version_mid_turn:
+            self.world.bump_version_mid_turn = False
+            for row in self.world.agent_states.values():
+                row["version"] = row.get("version", 0) + 1
         base = list(self.world.slots.get((professional_id, date_iso), []))
         return [
             s for s in base
@@ -1402,3 +1410,146 @@ def test_slot_time_helpers():
     date_iso, time_brt = nodes._slot_date_time_brt("2026-07-30T17:00:00.000Z")
     assert date_iso == "2026-07-30"
     assert time_brt == "14:00"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Point 3 — the FastAPI side of the concurrency contract.
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_p3_request_id_produces_stable_distinct_mutation_keys():
+    """Keys must be stable across retries of one request and distinct per
+    logical mutation — that is exactly what makes a redelivery replay instead
+    of executing twice, without two mutations colliding on one key."""
+    a = service._mutation_key("msg-42", "persist-state")
+    b = service._mutation_key("msg-42", "clear-state")
+    assert a == service._mutation_key("msg-42", "persist-state")  # stable
+    assert a != b                                                  # distinct
+    assert a.startswith("msg-42:")
+    # A different inbound message never shares keys with this one.
+    assert service._mutation_key("msg-43", "persist-state") != a
+
+
+def test_p3_version_is_read_and_echoed_back_on_persist():
+    async def scenario():
+        world = World()
+        h = Harness(world)
+        await _start_schedule_no_doctor(h)          # creates → version 1
+        assert version_of(world) == 1
+        await _pick_doctor_2(h)                      # CAS from 1 → 2
+        assert version_of(world) == 2
+        await _give_date(h)                          # CAS from 2 → 3
+        assert version_of(world) == 3
+    run(scenario())
+
+
+def test_p3_retry_of_the_same_request_replays_without_advancing_version():
+    async def scenario():
+        world = World()
+        h = Harness(world)
+        await _start_schedule_no_doctor(h)
+        v = version_of(world)
+
+        # Same request id → same keys → the fake ledger replays the stored
+        # envelope and the version stays put.
+        await h.turn("Quero marcar uma consulta", IR(intent="schedule"),
+                     request_id="req-fixo")
+        first_after_retry = version_of(world)
+        await h.turn("Quero marcar uma consulta", IR(intent="schedule"),
+                     request_id="req-fixo")
+        assert version_of(world) == first_after_retry
+        assert first_after_retry >= v
+    run(scenario())
+
+
+def test_p3_version_conflict_is_not_blind_retried_and_claims_nothing():
+    """A concurrent writer moved the state on. The turn must end without
+    confirming, cancelling or reporting success."""
+    async def scenario():
+        world = World()
+        h = Harness(world)
+        await _start_schedule_no_doctor(h)
+        await _pick_doctor_2(h)
+        await _give_date(h)
+
+        # Another instance advances the row AFTER this turn read it but
+        # BEFORE it writes — the only sequence that produces a real CAS
+        # conflict. The hook fires during the slot revalidation call.
+        world.bump_version_mid_turn = True
+
+        r = await _pick_slot_2(h)
+        assert r.needs_handoff
+        assert r.handoff_reason == "state_version_conflict"
+        # Never claims the appointment was made.
+        assert "✅" not in r.reply
+        assert "confirmada" not in r.reply.lower()
+        # And no reservation was left dangling for this contact.
+        assert not any(
+            e["status"] == "reserved" and e.get("contactId") == CONTACT
+            for e in world.events.values()
+        )
+    run(scenario())
+
+
+def test_p3_lock_lost_never_reports_success():
+    async def scenario():
+        world = World()
+        h = Harness(world)
+        await _start_schedule_no_doctor(h)
+        await _pick_doctor_2(h)
+        await _give_date(h)
+
+        world.fail["put_agent_state"] = 423  # CONVERSATION_LOCK_LOST
+        r = await _pick_slot_2(h)
+        del world.fail["put_agent_state"]
+
+        assert r.needs_handoff
+        assert "✅" not in r.reply
+        # The reservation created this turn was released — no orphan.
+        assert not any(e["status"] == "reserved" for e in world.events.values())
+    run(scenario())
+
+
+def test_p3_two_conversations_progress_independently():
+    """Different conversations must not share versions, keys or state."""
+    async def scenario():
+        world = World()
+        h = Harness(world)
+        await _start_schedule_no_doctor(h)                                  # CONV_1
+        await h.turn("Quero marcar uma consulta", IR(intent="schedule"),
+                     conversation_id=CONV_2)                                # CONV_2
+        await _pick_doctor_2(h)                                             # CONV_1 advances
+
+        assert state_of(world, CONV_1)["step"] == "AWAITING_DATE"
+        assert state_of(world, CONV_2)["step"] == "AWAITING_DOCTOR"
+        assert version_of(world, CONV_1) == 2
+        assert version_of(world, CONV_2) == 1
+    run(scenario())
+
+
+def test_p3_backend_client_classifies_structured_errors():
+    """409/423/428/503 must never be read as 'no state'."""
+    from app.services.verticals.healthcare.agent.backend import ApiResponse
+
+    conflict = ApiResponse(
+        status=409,
+        data={"code": "STATE_VERSION_CONFLICT", "expectedVersion": 4, "currentVersion": 5},
+    )
+    assert conflict.is_version_conflict
+    assert conflict.current_version == 5
+    assert not conflict.ok
+
+    reuse = ApiResponse(status=409, data={"code": "IDEMPOTENCY_KEY_REUSED"})
+    assert reuse.is_idempotency_reuse and not reuse.is_version_conflict
+
+    lock_lost = ApiResponse(status=423, data={"code": "CONVERSATION_LOCK_LOST"})
+    assert lock_lost.is_lock_lost
+
+    unavailable = ApiResponse(status=503, data={"code": "CONVERSATION_LOCK_UNAVAILABLE"})
+    assert unavailable.is_lock_unavailable
+
+    precondition = ApiResponse(status=428, data={"code": "PRECONDITION_REQUIRED"})
+    assert precondition.is_precondition_required
+
+    ok = ApiResponse(status=200, data={"version": 3})
+    assert ok.ok and not ok.is_version_conflict and ok.code is None

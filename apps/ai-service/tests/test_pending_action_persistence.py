@@ -43,6 +43,21 @@ def _headers(tenant_id: str = TENANT_ID) -> dict[str, str]:
     }
 
 
+def _envelope(expected_version: int, key: str) -> dict:
+    """Point 3 — every mutation must carry the concurrency preconditions.
+
+    The old unconditional PUT/DELETE routes are gone on purpose: there must be
+    no way to mutate state without compare-and-set plus an idempotency key.
+    """
+    return {"expectedVersion": expected_version, "idempotencyKey": key}
+
+
+async def _version_of(client: httpx.AsyncClient, conv_id: str) -> int:
+    r = await client.get(f"{API}/conversations/{conv_id}/agent-state", headers=_headers())
+    r.raise_for_status()
+    return int(r.json().get("version") or 0)
+
+
 SAMPLE_PENDING = {
     "kind": "schedule",
     "payload": {
@@ -68,9 +83,16 @@ async def _new_conversation(client: httpx.AsyncClient) -> str:
 
 
 async def _cleanup_conversation(client: httpx.AsyncClient, conv_id: str) -> None:
-    # Best-effort clear. The conversation itself doesn't need a DELETE endpoint
-    # for these tests — we only care that its pending-action row is gone.
-    await client.delete(f"{API}/conversations/{conv_id}/pending-action", headers=_headers())
+    # Best-effort clear through the versioned endpoint.
+    try:
+        version = await _version_of(client, conv_id)
+        await client.post(
+            f"{API}/conversations/{conv_id}/pending-action/clear",
+            headers=_headers(),
+            json=_envelope(version, f"cleanup-{uuid.uuid4()}"),
+        )
+    except Exception:
+        pass
 
 
 # ── HTTP tests ──────────────────────────────────────────────────────────────
@@ -97,7 +119,11 @@ async def test_upsert_get_roundtrip(client: httpx.AsyncClient) -> tuple[bool, st
         put = await client.put(
             f"{API}/conversations/{conv_id}/pending-action",
             headers=_headers(),
-            json={"pendingAction": SAMPLE_PENDING, "expiresAt": expires},
+            json={
+                "pendingAction": SAMPLE_PENDING,
+                "expiresAt": expires,
+                **_envelope(0, f"rt-{uuid.uuid4()}"),
+            },
         )
         if put.status_code != 200:
             return False, f"PUT expected 200, got {put.status_code}: {put.text}"
@@ -123,12 +149,13 @@ async def test_upsert_replaces_prior(client: httpx.AsyncClient) -> tuple[bool, s
         await client.put(
             f"{API}/conversations/{conv_id}/pending-action",
             headers=_headers(),
-            json={"pendingAction": first},
+            json={"pendingAction": first, **_envelope(0, f"first-{uuid.uuid4()}")},
         )
+        # Second write must declare the version the first produced.
         await client.put(
             f"{API}/conversations/{conv_id}/pending-action",
             headers=_headers(),
-            json={"pendingAction": second},
+            json={"pendingAction": second, **_envelope(1, f"second-{uuid.uuid4()}")},
         )
         get = await client.get(f"{API}/conversations/{conv_id}/pending-action", headers=_headers())
         body = get.json()
@@ -145,19 +172,31 @@ async def test_clear_then_get_is_null(client: httpx.AsyncClient) -> tuple[bool, 
         await client.put(
             f"{API}/conversations/{conv_id}/pending-action",
             headers=_headers(),
-            json={"pendingAction": SAMPLE_PENDING},
+            json={"pendingAction": SAMPLE_PENDING, **_envelope(0, f"seed-{uuid.uuid4()}")},
         )
-        d = await client.delete(f"{API}/conversations/{conv_id}/pending-action", headers=_headers())
+        key = f"clear-{uuid.uuid4()}"
+        d = await client.post(
+            f"{API}/conversations/{conv_id}/pending-action/clear",
+            headers=_headers(),
+            json=_envelope(1, key),
+        )
         if d.status_code not in (200, 204):
-            return False, f"DELETE unexpected {d.status_code}: {d.text}"
+            return False, f"clear unexpected {d.status_code}: {d.text}"
         g = await client.get(f"{API}/conversations/{conv_id}/pending-action", headers=_headers())
         if g.json().get("pendingAction") is not None:
-            return False, "pending still present after DELETE"
-        # Idempotency: a second DELETE must not fail.
-        d2 = await client.delete(f"{API}/conversations/{conv_id}/pending-action", headers=_headers())
+            return False, "pending still present after clear"
+        # Replaying the SAME key must not execute again nor bump the version.
+        after = await _version_of(client, conv_id)
+        d2 = await client.post(
+            f"{API}/conversations/{conv_id}/pending-action/clear",
+            headers=_headers(),
+            json=_envelope(1, key),
+        )
         if d2.status_code not in (200, 204):
-            return False, f"second DELETE unexpected {d2.status_code}: {d2.text}"
-        return True, "DELETE clears and is idempotent"
+            return False, f"replay unexpected {d2.status_code}: {d2.text}"
+        if await _version_of(client, conv_id) != after:
+            return False, "idempotent replay bumped the version"
+        return True, "clear works and an identical replay is a no-op"
     finally:
         await _cleanup_conversation(client, conv_id)
 
@@ -183,7 +222,11 @@ async def test_expired_action_treated_as_absent(client: httpx.AsyncClient) -> tu
         put = await client.put(
             f"{API}/conversations/{conv_id}/pending-action",
             headers=_headers(),
-            json={"pendingAction": SAMPLE_PENDING, "expiresAt": past},
+            json={
+                "pendingAction": SAMPLE_PENDING,
+                "expiresAt": past,
+                **_envelope(0, f"exp-{uuid.uuid4()}"),
+            },
         )
         if put.status_code != 200:
             return False, f"PUT setup failed: {put.status_code} {put.text}"

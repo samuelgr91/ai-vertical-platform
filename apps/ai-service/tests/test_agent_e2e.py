@@ -80,11 +80,27 @@ async def create_conversation(client: httpx.AsyncClient) -> str:
     return r.json()["id"]
 
 
+_request_seq = 0
+
+
+def _next_request_id(conversation_id: str) -> str:
+    """Stand-in for the Message row id the Core API normally propagates.
+
+    Point 3: every state mutation derives its idempotency key from this, so it
+    must be stable within a turn and distinct across turns. Reusing one id for
+    two different turns would make the second replay the first's result.
+    """
+    global _request_seq
+    _request_seq += 1
+    return f"e2e-{conversation_id}-{_request_seq}"
+
+
 async def chat(
     client: httpx.AsyncClient,
     message: str,
     history: list[dict],
     conversation_id: str,
+    request_id: str | None = None,
 ) -> Turn:
     r = await client.post(
         f"{AI}/recepcionista/run",
@@ -94,6 +110,7 @@ async def chat(
             "tenant_id": TENANT_ID,
             "conversation_id": conversation_id,
             "history": history,
+            "request_id": request_id or _next_request_id(conversation_id),
         },
         timeout=120.0,
     )

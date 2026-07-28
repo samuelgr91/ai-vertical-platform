@@ -1,7 +1,7 @@
 import {
   Body,
   Controller,
-  Delete,
+
   Get,
   HttpCode,
   HttpStatus,
@@ -112,6 +112,9 @@ export class ConversationsController {
    * without compare-and-set.
    */
   @Post(':id/pending-action/clear')
+  // 200, not the POST default of 201: this settles existing state and returns
+  // the resulting envelope; it never creates a new resource.
+  @HttpCode(HttpStatus.OK)
   clearPendingAction(
     @Param('id') id: string,
     @Body() dto: MutationEnvelopeDto,
@@ -160,6 +163,7 @@ export class ConversationsController {
   }
 
   @Post(':id/agent-state/clear')
+  @HttpCode(HttpStatus.OK)
   clearAgentState(
     @Param('id') id: string,
     @Body() dto: MutationEnvelopeDto,
