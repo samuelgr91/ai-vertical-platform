@@ -19,6 +19,7 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
 import { HttpService } from '@nestjs/axios';
+import { ConversationAgentRunnerService } from '../conversations/conversation-agent-runner.service';
 import { WebhooksService } from './webhooks.service';
 import { PrismaService } from '../prisma/prisma.service';
 
@@ -104,12 +105,33 @@ function buildHttpMock(): MockHttp {
   };
 }
 
-async function build(prisma: MockPrisma, http: MockHttp): Promise<WebhooksService> {
+/**
+ * Point 3: the healthcare agent is no longer called over HTTP from here — it
+ * goes through ConversationAgentRunnerService, which owns the conversation
+ * lock. The runner mock therefore stands in for "the agent ran", and
+ * countAgentCalls() sums it with the tutor's still-direct HTTP call so the
+ * assertions keep testing the same thing they always did.
+ */
+function buildRunnerMock() {
+  return {
+    run: jest.fn().mockResolvedValue({
+      status: 'ok',
+      reply: { reply: 'Olá!', needsHandoff: false, handoffReason: null },
+    }),
+  };
+}
+
+async function build(
+  prisma: MockPrisma,
+  http: MockHttp,
+  runner: ReturnType<typeof buildRunnerMock> = buildRunnerMock(),
+): Promise<WebhooksService> {
   const mod: TestingModule = await Test.createTestingModule({
     providers: [
       WebhooksService,
       { provide: PrismaService, useValue: prisma },
       { provide: HttpService, useValue: http },
+      { provide: ConversationAgentRunnerService, useValue: runner },
       {
         provide: ConfigService,
         useValue: { get: jest.fn().mockImplementation((key: string, fallback?: unknown) => fallback) },
@@ -127,8 +149,10 @@ function isWhatsAppSend(url: string): boolean {
   return url.includes('graph.facebook.com') && url.includes('/messages');
 }
 
-function countAgentCalls(post: jest.Mock): number {
-  return post.mock.calls.filter((c) => typeof c[0] === 'string' && isAgentCall(c[0])).length;
+/** Agent invocations: the runner (healthcare) plus any direct HTTP (tutor). */
+function countAgentCalls(post: jest.Mock, runner?: ReturnType<typeof buildRunnerMock>): number {
+  const http = post.mock.calls.filter((c) => typeof c[0] === 'string' && isAgentCall(c[0])).length;
+  return http + (runner ? runner.run.mock.calls.length : 0);
 }
 
 function countWhatsAppSends(post: jest.Mock): number {
@@ -146,7 +170,8 @@ describe('WebhooksService — Meta WhatsApp idempotency', () => {
       .mockResolvedValueOnce(null) // 1st delivery: not seen
       .mockResolvedValueOnce({ id: 'msg-existing' }); // 2nd delivery: already processed
 
-    const svc = await build(prisma, http);
+    const runner = buildRunnerMock();
+    const svc = await build(prisma, http, runner);
 
     await svc.handleWhatsAppMessage('demo-healthcare', metaPayload('wamid-1'));
     await svc.handleWhatsAppMessage('demo-healthcare', metaPayload('wamid-1'));
@@ -158,7 +183,7 @@ describe('WebhooksService — Meta WhatsApp idempotency', () => {
     expect(patientCreates).toHaveLength(1);
 
     // Agent and WhatsApp send each fire only ONCE — not twice.
-    expect(countAgentCalls(http.axiosRef.post)).toBe(1);
+    expect(countAgentCalls(http.axiosRef.post, runner)).toBe(1);
     expect(countWhatsAppSends(http.axiosRef.post)).toBe(1);
   });
 
@@ -175,13 +200,14 @@ describe('WebhooksService — Meta WhatsApp idempotency', () => {
       return Promise.reject(err);
     });
 
-    const svc = await build(prisma, http);
+    const runner = buildRunnerMock();
+    const svc = await build(prisma, http, runner);
 
     await expect(
       svc.handleWhatsAppMessage('demo-healthcare', metaPayload('wamid-race')),
     ).resolves.toBeUndefined();
 
-    expect(countAgentCalls(http.axiosRef.post)).toBe(0);
+    expect(countAgentCalls(http.axiosRef.post, runner)).toBe(0);
     expect(countWhatsAppSends(http.axiosRef.post)).toBe(0);
   });
 
@@ -190,7 +216,8 @@ describe('WebhooksService — Meta WhatsApp idempotency', () => {
     const http = buildHttpMock();
     prisma.message.findUnique.mockResolvedValue(null);
 
-    const svc = await build(prisma, http);
+    const runner = buildRunnerMock();
+    const svc = await build(prisma, http, runner);
     await svc.handleWhatsAppMessage('demo-healthcare', metaPayload('wamid-A', 'oi'));
     await svc.handleWhatsAppMessage('demo-healthcare', metaPayload('wamid-B', 'qual o horário?'));
 
@@ -198,7 +225,7 @@ describe('WebhooksService — Meta WhatsApp idempotency', () => {
       (c) => c[0]?.data?.senderType === 'CONTACT',
     );
     expect(patientCreates).toHaveLength(2);
-    expect(countAgentCalls(http.axiosRef.post)).toBe(2);
+    expect(countAgentCalls(http.axiosRef.post, runner)).toBe(2);
     expect(countWhatsAppSends(http.axiosRef.post)).toBe(2);
   });
 
@@ -213,12 +240,13 @@ describe('WebhooksService — Meta WhatsApp idempotency', () => {
       },
     });
 
-    const svc = await build(prisma, http);
+    const runner = buildRunnerMock();
+    const svc = await build(prisma, http, runner);
     await svc.handleWhatsAppMessage('demo-healthcare', metaPayload('wamid-disabled'));
 
     // Message is still persisted, but the bot is not invoked and no reply is sent.
     expect(prisma.message.create).toHaveBeenCalled();
-    expect(countAgentCalls(http.axiosRef.post)).toBe(0);
+    expect(countAgentCalls(http.axiosRef.post, runner)).toBe(0);
     expect(countWhatsAppSends(http.axiosRef.post)).toBe(0);
   });
 });

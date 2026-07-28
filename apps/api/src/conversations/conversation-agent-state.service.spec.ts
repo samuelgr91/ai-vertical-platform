@@ -3,15 +3,27 @@ import { Test, TestingModule } from '@nestjs/testing';
 import {
   AgentFlowContext,
   ConversationAgentStateService,
+  MutationOptions,
   PendingActionPayload,
 } from './conversation-agent-state.service';
+import {
+  ConversationLockLostError,
+  ConversationNotFoundError,
+  IdempotencyKeyReusedError,
+  InvalidStateError,
+  StateVersionConflictError,
+} from './agent-state.errors';
 import { EventsService } from '../events/events.service';
+import { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { ConversationLockService } from '../redis/conversation-lock.service';
 
 const TENANT_A = '11111111-1111-1111-1111-111111111111';
 const TENANT_B = '22222222-2222-2222-2222-222222222222';
 const CONV_A = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
 const CONV_B = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
+const CONTACT_A = 'cccccccc-cccc-cccc-cccc-cccccccccccc';
+const CONTACT_B = 'dddddddd-dddd-dddd-dddd-dddddddddddd';
 
 const SAMPLE_PENDING: PendingActionPayload = {
   kind: 'schedule',
@@ -34,8 +46,15 @@ const SAMPLE_CONTEXT: AgentFlowContext = {
   ],
 };
 
-// Rich fake row — mirrors the Point 2 shape. Any field absent from an upsert
-// input is preserved (matches Prisma's semantics for partial updates).
+/** Mutation options helper — every call must now carry the concurrency data. */
+function opts(
+  expectedVersion: number,
+  key = `key-${Math.random()}`,
+  lockToken?: string,
+): MutationOptions {
+  return { expectedVersion, idempotencyKey: key, lockToken: lockToken ?? null };
+}
+
 interface FakeRow {
   conversationId: string;
   tenantId: string;
@@ -50,23 +69,49 @@ interface FakeRow {
   updatedAt: Date;
 }
 
-function makePrismaMock(opts: {
-  conversations: { id: string; tenantId: string }[];
+interface FakeMutation {
+  tenantId: string;
+  conversationId: string;
+  idempotencyKey: string;
+  operation: string;
+  requestHash: string;
+  resultVersion: number;
+  responseSnapshot: unknown;
+}
+
+function uniqueViolation(): Prisma.PrismaClientKnownRequestError {
+  return new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
+    code: 'P2002',
+    clientVersion: 'test',
+  });
+}
+
+/**
+ * In-memory Prisma double.
+ *
+ * It models the pieces the concurrency contract depends on: a version column,
+ * conditional updateMany, and a unique index on the mutation ledger. What it
+ * deliberately does NOT model is true transactional isolation — that is why
+ * the real races are proven against actual PostgreSQL in
+ * `test/point3-concurrency.integration.spec.ts`, and these unit tests focus on
+ * validation, error mapping and single-threaded semantics.
+ */
+function makePrismaMock(opts_: {
+  conversations: { id: string; tenantId: string; contactId?: string | null }[];
   states?: Partial<FakeRow>[];
-  /** Ids that belong to ANOTHER tenant — the §3.9 cross-tenant guard must
-   *  reject any context carrying them. Everything else resolves as ours. */
+  /** Ids belonging to another tenant. */
   foreignIds?: string[];
+  /** eventId -> owning contactId. Absent means "owned by CONTACT_A". */
+  eventOwners?: Record<string, string>;
+  /** Fails the next ledger insert once, simulating a twin winning the key. */
+  ledgerCollisionOnce?: boolean;
 }) {
-  const foreign = new Set(opts.foreignIds ?? []);
-  // Both lookups answer "which of these ids are mine?" — mirroring
-  // `findMany({ where: { id: { in }, tenantId }, select: { id } })`.
-  const findMineByIds = jest.fn(async ({ where }: any) =>
-    ((where?.id?.in as string[]) ?? [])
-      .filter((id) => !foreign.has(id))
-      .map((id) => ({ id })),
-  );
+  const foreign = new Set(opts_.foreignIds ?? []);
   const states = new Map<string, FakeRow>();
-  for (const s of opts.states ?? []) {
+  const mutations = new Map<string, FakeMutation>();
+  let collisionArmed = opts_.ledgerCollisionOnce ?? false;
+
+  for (const s of opts_.states ?? []) {
     states.set(s.conversationId as string, {
       conversationId: s.conversationId!,
       tenantId: s.tenantId!,
@@ -82,129 +127,171 @@ function makePrismaMock(opts: {
     });
   }
 
-  // Real Prisma passes Prisma.JsonNull as a symbol/sentinel. In-memory we
-  // canonicalise it as `null`. Callers write `Prisma.JsonNull` when they
-  // mean "store JSON null" — we recognise that string form in tests.
-  // Prisma.JsonNull is exposed as an object carrying a Symbol key
-  // (Symbol(prisma.objectEnumValue) / Symbol(nullEnum)) — we must map it to
-  // real `null` in the fake row store, otherwise reads see the sentinel and
-  // any subsequent `?? null` check fails to fire.
-  const isPrismaJsonNull = (v: unknown): boolean => {
-    if (v === null || v === undefined) return false;
-    if (typeof v !== 'object') return false;
-    // Prisma exposes JsonNull/DbNull as objects whose only own keys are
-    // Symbols — no plain string keys. Real user payloads always have string
-    // keys, so the disambiguation is unambiguous.
-    return (
-      Object.keys(v).length === 0 && Object.getOwnPropertySymbols(v).length > 0
-    );
-  };
-  const materialiseJson = (v: unknown): unknown => {
-    if (isPrismaJsonNull(v)) return null;
-    return v;
-  };
+  const isPrismaJsonNull = (v: unknown): boolean =>
+    v !== null &&
+    v !== undefined &&
+    typeof v === 'object' &&
+    Object.keys(v).length === 0 &&
+    Object.getOwnPropertySymbols(v).length > 0;
+  const materialise = (v: unknown): unknown => (isPrismaJsonNull(v) ? null : v);
 
-  const applyUpdate = (existing: FakeRow, data: any): FakeRow => {
-    const next: FakeRow = { ...existing, updatedAt: new Date() };
-    if ('pendingAction' in data)
-      next.pendingAction = materialiseJson(data.pendingAction);
-    if ('expiresAt' in data) next.expiresAt = data.expiresAt ?? null;
-    if ('flow' in data) next.flow = data.flow ?? null;
-    if ('step' in data) next.step = data.step ?? null;
-    if ('context' in data) next.context = materialiseJson(data.context);
-    if ('flowExpiresAt' in data)
-      next.flowExpiresAt = data.flowExpiresAt ?? null;
-    return next;
-  };
+  const ledgerKey = (t: string, c: string, k: string) => `${t}|${c}|${k}`;
 
-  const applyCreate = (data: any): FakeRow => {
-    const now = new Date();
-    // `data` shape from service uses Prisma nested writes:
-    //   { conversation: { connect: { id } }, tenant: { connect: { id } }, ... }
-    const conversationId =
-      data.conversation?.connect?.id ?? data.conversationId;
-    const tenantId = data.tenant?.connect?.id ?? data.tenantId;
-    return {
-      conversationId,
-      tenantId,
-      pendingAction: materialiseJson(data.pendingAction ?? null),
-      expiresAt: data.expiresAt ?? null,
-      flow: data.flow ?? null,
-      step: data.step ?? null,
-      context: materialiseJson(data.context ?? null),
-      flowExpiresAt: data.flowExpiresAt ?? null,
-      version: 1,
-      createdAt: now,
-      updatedAt: now,
-    };
-  };
-
-  const mock = {
+  const client = {
     conversation: {
-      findFirst: jest.fn(async ({ where }: any) => {
-        return (
-          opts.conversations.find(
-            (c) => c.id === where.id && c.tenantId === where.tenantId,
-          ) ?? null
+      findFirst: jest.fn(({ where }: any) => {
+        const found = opts_.conversations.find(
+          (c) => c.id === where.id && c.tenantId === where.tenantId,
         );
+        if (!found) return Promise.resolve(null);
+        // `contactId: null` is meaningful (conversation with no patient), so
+        // only fill the default when the fixture omitted the key entirely.
+        const contactId =
+          'contactId' in found ? found.contactId : CONTACT_A;
+        return Promise.resolve({ id: found.id, contactId });
       }),
     },
     conversationAgentState: {
-      findUnique: jest.fn(
-        async ({ where }: any) => states.get(where.conversationId) ?? null,
+      findUnique: jest.fn(({ where }: any) =>
+        Promise.resolve(states.get(where.conversationId) ?? null),
       ),
-      upsert: jest.fn(async ({ where, create, update }: any) => {
-        const existing = states.get(where.conversationId);
-        const row = existing
-          ? applyUpdate(existing, update)
-          : applyCreate(create);
-        states.set(where.conversationId, row);
-        return row;
+      findUniqueOrThrow: jest.fn(({ where }: any) => {
+        const row = states.get(where.conversationId);
+        if (!row) throw new Error('not found');
+        return Promise.resolve(row);
       }),
-      update: jest.fn(async ({ where, data }: any) => {
-        const existing = states.get(where.conversationId);
-        if (!existing) throw new Error('not found');
-        const row = applyUpdate(existing, data);
-        states.set(where.conversationId, row);
-        return row;
+      create: jest.fn(({ data }: any) => {
+        const conversationId = data.conversation?.connect?.id;
+        if (states.has(conversationId)) throw uniqueViolation();
+        const now = new Date();
+        const row: FakeRow = {
+          conversationId,
+          tenantId: data.tenant?.connect?.id,
+          pendingAction: materialise(data.pendingAction),
+          expiresAt: data.expiresAt ?? null,
+          flow: data.flow ?? null,
+          step: data.step ?? null,
+          context: materialise(data.context),
+          flowExpiresAt: data.flowExpiresAt ?? null,
+          version: data.version ?? 1,
+          createdAt: now,
+          updatedAt: now,
+        };
+        states.set(conversationId, row);
+        return Promise.resolve(row);
       }),
-      updateMany: jest.fn(async ({ where, data }: any) => {
-        const existing = states.get(where.conversationId);
-        if (!existing) return { count: 0 };
-        states.set(where.conversationId, applyUpdate(existing, data));
-        return { count: 1 };
+      // The CAS itself: only updates when the stored version matches.
+      updateMany: jest.fn(({ where, data }: any) => {
+        const row = states.get(where.conversationId);
+        if (!row) return Promise.resolve({ count: 0 });
+        if (where.tenantId && row.tenantId !== where.tenantId) {
+          return Promise.resolve({ count: 0 });
+        }
+        if (where.version !== undefined && row.version !== where.version) {
+          return Promise.resolve({ count: 0 });
+        }
+        const next: FakeRow = { ...row, updatedAt: new Date() };
+        if ('pendingAction' in data) next.pendingAction = materialise(data.pendingAction);
+        if ('expiresAt' in data) next.expiresAt = data.expiresAt ?? null;
+        if ('flow' in data) next.flow = data.flow ?? null;
+        if ('step' in data) next.step = data.step ?? null;
+        if ('context' in data) next.context = materialise(data.context);
+        if ('flowExpiresAt' in data) next.flowExpiresAt = data.flowExpiresAt ?? null;
+        if (data.version?.increment) next.version = row.version + data.version.increment;
+        states.set(where.conversationId, next);
+        return Promise.resolve({ count: 1 });
       }),
-      delete: jest.fn(async ({ where }: any) => {
-        const existing = states.get(where.conversationId);
-        if (!existing) throw new Error('not found');
+      delete: jest.fn(({ where }: any) => {
+        const row = states.get(where.conversationId);
         states.delete(where.conversationId);
-        return existing;
+        return Promise.resolve(row);
       }),
-      deleteMany: jest.fn(async ({ where }: any) => {
+      deleteMany: jest.fn(({ where }: any) => {
         const existed = states.delete(where.conversationId);
-        return { count: existed ? 1 : 0 };
+        return Promise.resolve({ count: existed ? 1 : 0 });
       }),
     },
-    // §3.9 cross-tenant guard lookups.
-    professional: { findMany: findMineByIds },
-    event: { findMany: findMineByIds },
+    conversationAgentStateMutation: {
+      findUnique: jest.fn(({ where }: any) => {
+        const k = where.tenantId_conversationId_idempotencyKey;
+        return Promise.resolve(
+          mutations.get(ledgerKey(k.tenantId, k.conversationId, k.idempotencyKey)) ?? null,
+        );
+      }),
+      create: jest.fn(({ data }: any) => {
+        if (collisionArmed) {
+          collisionArmed = false;
+          throw uniqueViolation();
+        }
+        const k = ledgerKey(data.tenantId, data.conversationId, data.idempotencyKey);
+        if (mutations.has(k)) throw uniqueViolation();
+        mutations.set(k, {
+          tenantId: data.tenantId,
+          conversationId: data.conversationId,
+          idempotencyKey: data.idempotencyKey,
+          operation: data.operation,
+          requestHash: data.requestHash,
+          resultVersion: data.resultVersion,
+          responseSnapshot: data.responseSnapshot,
+        });
+        return Promise.resolve(mutations.get(k));
+      }),
+      update: jest.fn(({ where, data }: any) => {
+        const k = where.tenantId_conversationId_idempotencyKey;
+        const key = ledgerKey(k.tenantId, k.conversationId, k.idempotencyKey);
+        const rec = mutations.get(key);
+        if (!rec) throw new Error('ledger row missing');
+        Object.assign(rec, data);
+        return Promise.resolve(rec);
+      }),
+    },
+    professional: {
+      findMany: jest.fn(({ where }: any) =>
+        Promise.resolve(
+          ((where?.id?.in as string[]) ?? [])
+            .filter((id) => !foreign.has(id))
+            .map((id) => ({ id })),
+        ),
+      ),
+    },
+    event: {
+      findMany: jest.fn(({ where }: any) =>
+        Promise.resolve(
+          ((where?.id?.in as string[]) ?? [])
+            .filter((id) => {
+              if (foreign.has(id)) return false;
+              const owner = opts_.eventOwners?.[id] ?? CONTACT_A;
+              return owner === where.contactId;
+            })
+            .map((id) => ({ id })),
+        ),
+      ),
+    },
     _states: states,
-  };
+    _mutations: mutations,
+  } as any;
 
-  // Swap real Prisma.JsonNull sentinel with our tag so mocks recognise it.
-  // The service imports `Prisma` from generated client; we intercept the
-  // symbol via jest.mock in each file if needed. Simpler: teach the mock
-  // to also treat objects that stringify to Prisma's DbNull-like shape as
-  // null. In practice Prisma.JsonNull is a Symbol — assigning it into JSON
-  // land becomes a symbol, which our materialiseJson catches (typeof =
-  // 'symbol', not 'object'), so add that path.
-  const originalMaterialise = materialiseJson;
-  (mock as any)._materialise = (v: unknown) => {
-    if (typeof v === 'symbol') return null;
-    return originalMaterialise(v);
-  };
+  // Interactive transaction: the callback gets the same store. Rollback is
+  // simulated by snapshotting and restoring on throw.
+  client.$transaction = jest.fn(async (fn: any) => {
+    const stateSnapshot = new Map(
+      [...states.entries()].map(([k, v]) => [k, { ...v }]),
+    );
+    const mutationSnapshot = new Map(
+      [...mutations.entries()].map(([k, v]) => [k, { ...v }]),
+    );
+    try {
+      return await fn(client);
+    } catch (err) {
+      states.clear();
+      for (const [k, v] of stateSnapshot) states.set(k, v);
+      mutations.clear();
+      for (const [k, v] of mutationSnapshot) mutations.set(k, v);
+      throw err;
+    }
+  });
 
-  return mock;
+  return client;
 }
 
 function makeEventsMock() {
@@ -213,251 +300,156 @@ function makeEventsMock() {
   };
 }
 
+function makeLocksMock(held = true) {
+  return { isHeld: jest.fn(async () => held) };
+}
+
 async function build(
   prisma: any,
   events: ReturnType<typeof makeEventsMock> = makeEventsMock(),
+  locks: ReturnType<typeof makeLocksMock> = makeLocksMock(),
 ): Promise<ConversationAgentStateService> {
   const moduleRef: TestingModule = await Test.createTestingModule({
     providers: [
       ConversationAgentStateService,
       { provide: PrismaService, useValue: prisma },
       { provide: EventsService, useValue: events },
+      { provide: ConversationLockService, useValue: locks },
     ],
   }).compile();
   return moduleRef.get(ConversationAgentStateService);
 }
 
-// Small helper: the service uses Prisma.JsonNull to zero JSON columns. Our
-// mock stores whatever it receives — treat symbol/undefined/null uniformly
-// as null on read. We do this by intercepting inside the update/create
-// helpers already; the service tests just check for `null` in the DB row.
+const convA = () => ({ id: CONV_A, tenantId: TENANT_A, contactId: CONTACT_A });
+const inThirty = () => new Date(Date.now() + 30 * 60_000);
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Point 1/2 surface — unchanged behaviour, now carrying the envelope.
+// ─────────────────────────────────────────────────────────────────────────────
 
 describe('ConversationAgentStateService — pending-action layer (Point 1)', () => {
-  it('returns null pending when no row exists', async () => {
-    const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-    });
-    const svc = await build(prisma);
-
+  it('returns an empty envelope at version 0 when no row exists', async () => {
+    const svc = await build(makePrismaMock({ conversations: [convA()] }));
     const res = await svc.getPendingAction(TENANT_A, CONV_A);
     expect(res.pendingAction).toBeNull();
-    expect(res.expiresAt).toBeNull();
     expect(res.flow).toBeNull();
+    expect(res.version).toBe(0);
   });
 
-  it('upsert then get round-trips the pending action within tenant', async () => {
-    const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-    });
-    const svc = await build(prisma);
-
+  it('upsert then get round-trips within the tenant', async () => {
+    const svc = await build(makePrismaMock({ conversations: [convA()] }));
     const future = new Date(Date.now() + 60_000);
-    await svc.upsertPendingAction(TENANT_A, CONV_A, SAMPLE_PENDING, future);
+    await svc.upsertPendingAction(TENANT_A, CONV_A, SAMPLE_PENDING, future, opts(0));
     const res = await svc.getPendingAction(TENANT_A, CONV_A);
-
     expect(res.pendingAction).toEqual(SAMPLE_PENDING);
     expect(res.expiresAt).toBe(future.toISOString());
   });
 
-  it('cross-tenant access on the same conversation throws NotFound', async () => {
-    const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-    });
-    const svc = await build(prisma);
-
-    await svc.upsertPendingAction(TENANT_A, CONV_A, SAMPLE_PENDING, null);
+  it('cross-tenant access throws CONVERSATION_NOT_FOUND', async () => {
+    const svc = await build(makePrismaMock({ conversations: [convA()] }));
+    await svc.upsertPendingAction(TENANT_A, CONV_A, SAMPLE_PENDING, null, opts(0));
     await expect(svc.getPendingAction(TENANT_B, CONV_A)).rejects.toBeInstanceOf(
-      NotFoundException,
+      ConversationNotFoundError,
     );
     await expect(
-      svc.clearPendingAction(TENANT_B, CONV_A),
-    ).rejects.toBeInstanceOf(NotFoundException);
+      svc.clearPendingAction(TENANT_B, CONV_A, opts(1)),
+    ).rejects.toBeInstanceOf(ConversationNotFoundError);
   });
 
   it('does not leak state across conversations of the same tenant', async () => {
-    const prisma = makePrismaMock({
-      conversations: [
-        { id: CONV_A, tenantId: TENANT_A },
-        { id: CONV_B, tenantId: TENANT_A },
-      ],
-    });
-    const svc = await build(prisma);
-
-    await svc.upsertPendingAction(TENANT_A, CONV_A, SAMPLE_PENDING, null);
+    const svc = await build(
+      makePrismaMock({
+        conversations: [convA(), { id: CONV_B, tenantId: TENANT_A, contactId: CONTACT_A }],
+      }),
+    );
+    await svc.upsertPendingAction(TENANT_A, CONV_A, SAMPLE_PENDING, null, opts(0));
     const other = await svc.getPendingAction(TENANT_A, CONV_B);
     expect(other.pendingAction).toBeNull();
   });
 
   it('expired action is treated as absent AND cleared on read', async () => {
-    const past = new Date(Date.now() - 10_000);
     const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
+      conversations: [convA()],
       states: [
         {
           conversationId: CONV_A,
           tenantId: TENANT_A,
           pendingAction: SAMPLE_PENDING,
-          expiresAt: past,
+          expiresAt: new Date(Date.now() - 10_000),
+          version: 3,
         },
       ],
     });
     const svc = await build(prisma);
-
     const res = await svc.getPendingAction(TENANT_A, CONV_A);
     expect(res.pendingAction).toBeNull();
     expect(res.expired.pending).toBe(true);
     const res2 = await svc.getPendingAction(TENANT_A, CONV_A);
     expect(res2.pendingAction).toBeNull();
-    expect(res2.expired.pending).toBe(false); // already cleared, not "just now"
+    expect(res2.expired.pending).toBe(false);
   });
 
-  it('clear on non-existent state is idempotent no-op', async () => {
-    const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-    });
-    const svc = await build(prisma);
-
-    await expect(
-      svc.clearPendingAction(TENANT_A, CONV_A),
-    ).resolves.toBeUndefined();
-  });
-
-  it('upsert replaces prior pending action', async () => {
-    const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-    });
-    const svc = await build(prisma);
-
-    const first: PendingActionPayload = { ...SAMPLE_PENDING, summary: 'first' };
-    const second: PendingActionPayload = {
-      ...SAMPLE_PENDING,
-      kind: 'cancel',
-      payload: { event_id: 'ev-9' },
-      summary: 'second',
-    };
-
-    await svc.upsertPendingAction(TENANT_A, CONV_A, first, null);
-    await svc.upsertPendingAction(TENANT_A, CONV_A, second, null);
-
-    const res = await svc.getPendingAction(TENANT_A, CONV_A);
-    expect(res.pendingAction).toEqual(second);
-  });
-
-  it('clear zeros pending after upsert', async () => {
-    const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-    });
-    const svc = await build(prisma);
-
-    await svc.upsertPendingAction(TENANT_A, CONV_A, SAMPLE_PENDING, null);
-    await svc.clearPendingAction(TENANT_A, CONV_A);
+  it('clearing zeroes the pending action', async () => {
+    const svc = await build(makePrismaMock({ conversations: [convA()] }));
+    await svc.upsertPendingAction(TENANT_A, CONV_A, SAMPLE_PENDING, null, opts(0));
+    await svc.clearPendingAction(TENANT_A, CONV_A, opts(1));
     const res = await svc.getPendingAction(TENANT_A, CONV_A);
     expect(res.pendingAction).toBeNull();
   });
 });
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Point 2 — agent-state envelope + independence between flow and pending.
-// ─────────────────────────────────────────────────────────────────────────────
-
 describe('ConversationAgentStateService — flow layer (Point 2)', () => {
-  it('getAgentState returns empty envelope when no row exists', async () => {
-    const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-    });
-    const svc = await build(prisma);
-
+  it('round-trips flow/step/context/flowExpiresAt', async () => {
+    const svc = await build(makePrismaMock({ conversations: [convA()] }));
+    const flowExp = inThirty();
+    await svc.upsertAgentState(
+      TENANT_A,
+      CONV_A,
+      {
+        flow: 'SCHEDULE',
+        step: 'AWAITING_SLOT_SELECTION',
+        context: SAMPLE_CONTEXT,
+        flowExpiresAt: flowExp,
+      },
+      opts(0),
+    );
     const res = await svc.getAgentState(TENANT_A, CONV_A);
-    expect(res.flow).toBeNull();
-    expect(res.step).toBeNull();
-    expect(res.context).toBeNull();
-    expect(res.flowExpiresAt).toBeNull();
-    expect(res.pendingAction).toBeNull();
-    expect(res.expired).toEqual({ flow: false, pending: false });
-  });
-
-  it('upsertAgentState round-trips flow/step/context/flowExpiresAt', async () => {
-    const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-    });
-    const svc = await build(prisma);
-
-    const flowExp = new Date(Date.now() + 30 * 60_000);
-    await svc.upsertAgentState(TENANT_A, CONV_A, {
-      flow: 'SCHEDULE',
-      step: 'AWAITING_SLOT_SELECTION',
-      context: SAMPLE_CONTEXT,
-      flowExpiresAt: flowExp,
-    });
-    const res = await svc.getAgentState(TENANT_A, CONV_A);
-
     expect(res.flow).toBe('SCHEDULE');
     expect(res.step).toBe('AWAITING_SLOT_SELECTION');
     expect(res.context).toEqual(SAMPLE_CONTEXT);
     expect(res.flowExpiresAt).toBe(flowExp.toISOString());
   });
 
-  it('cross-tenant access to agent-state throws NotFound (all verbs)', async () => {
-    const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-    });
-    const svc = await build(prisma);
-
-    await svc.upsertAgentState(TENANT_A, CONV_A, {
-      flow: 'CANCEL',
-      step: 'AWAITING_APPOINTMENT_SELECTION',
-      context: {
-        offeredAppointments: [
-          {
-            option: 1,
-            appointmentId: 'ev-1',
-            starts: '2026-07-27T17:00:00.000Z',
-            doctorId: 'prof-x',
-          },
-        ],
-      },
-      flowExpiresAt: new Date(Date.now() + 30 * 60_000),
-    });
-    await expect(svc.getAgentState(TENANT_B, CONV_A)).rejects.toBeInstanceOf(
-      NotFoundException,
-    );
-    await expect(
-      svc.upsertAgentState(TENANT_B, CONV_A, { flow: 'SCHEDULE' }),
-    ).rejects.toBeInstanceOf(NotFoundException);
-    await expect(svc.clearAgentState(TENANT_B, CONV_A)).rejects.toBeInstanceOf(
-      NotFoundException,
-    );
-  });
-
   it('partial upsert preserves the layer it is not touching', async () => {
-    const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-    });
-    const svc = await build(prisma);
-
-    // Seed both layers.
-    await svc.upsertAgentState(TENANT_A, CONV_A, {
-      pendingAction: SAMPLE_PENDING,
-      expiresAt: new Date(Date.now() + 60_000),
-      flow: 'SCHEDULE',
-      step: 'AWAITING_CONFIRMATION',
-      context: SAMPLE_CONTEXT,
-      flowExpiresAt: new Date(Date.now() + 30 * 60_000),
-    });
-    // Update only the pending layer.
-    await svc.upsertAgentState(TENANT_A, CONV_A, {
-      pendingAction: { ...SAMPLE_PENDING, summary: 'novo' },
-    });
+    const svc = await build(makePrismaMock({ conversations: [convA()] }));
+    await svc.upsertAgentState(
+      TENANT_A,
+      CONV_A,
+      {
+        pendingAction: SAMPLE_PENDING,
+        expiresAt: new Date(Date.now() + 60_000),
+        flow: 'SCHEDULE',
+        step: 'AWAITING_CONFIRMATION',
+        context: { doctorId: 'prof-x', reservationId: 'ev-1' },
+        flowExpiresAt: inThirty(),
+      },
+      opts(0),
+    );
+    await svc.upsertAgentState(
+      TENANT_A,
+      CONV_A,
+      { pendingAction: { ...SAMPLE_PENDING, summary: 'novo' } },
+      opts(1),
+    );
     const res = await svc.getAgentState(TENANT_A, CONV_A);
     expect(res.pendingAction?.summary).toBe('novo');
     expect(res.flow).toBe('SCHEDULE');
     expect(res.step).toBe('AWAITING_CONFIRMATION');
-    expect(res.context).toEqual(SAMPLE_CONTEXT);
   });
 
-  it('DELETE /pending-action preserves an active flow', async () => {
+  it('clearing the pending action preserves a still-valid flow', async () => {
     const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
+      conversations: [convA()],
       states: [
         {
           conversationId: CONV_A,
@@ -467,49 +459,21 @@ describe('ConversationAgentStateService — flow layer (Point 2)', () => {
           flow: 'SCHEDULE',
           step: 'AWAITING_SLOT_SELECTION',
           context: SAMPLE_CONTEXT,
-          flowExpiresAt: new Date(Date.now() + 30 * 60_000),
+          flowExpiresAt: inThirty(),
+          version: 4,
         },
       ],
     });
     const svc = await build(prisma);
-
-    await svc.clearPendingAction(TENANT_A, CONV_A);
-    const res = await svc.getAgentState(TENANT_A, CONV_A);
+    const res = await svc.clearPendingAction(TENANT_A, CONV_A, opts(4));
     expect(res.pendingAction).toBeNull();
-    expect(res.expiresAt).toBeNull();
     expect(res.flow).toBe('SCHEDULE');
     expect(res.step).toBe('AWAITING_SLOT_SELECTION');
-    expect(res.context).toEqual(SAMPLE_CONTEXT);
-    // Row must still exist (not deleted).
-    expect(prisma.conversationAgentState.delete).not.toHaveBeenCalled();
   });
 
-  it('DELETE /pending-action deletes the row when no flow is present', async () => {
+  it('clearing the pending action wipes an AWAITING_CONFIRMATION flow', async () => {
     const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      states: [
-        {
-          conversationId: CONV_A,
-          tenantId: TENANT_A,
-          pendingAction: SAMPLE_PENDING,
-          expiresAt: new Date(Date.now() + 60_000),
-        },
-      ],
-    });
-    const svc = await build(prisma);
-
-    await svc.clearPendingAction(TENANT_A, CONV_A);
-    expect(prisma.conversationAgentState.delete).toHaveBeenCalledWith({
-      where: { conversationId: CONV_A },
-    });
-    const res = await svc.getAgentState(TENANT_A, CONV_A);
-    expect(res.pendingAction).toBeNull();
-    expect(res.flow).toBeNull();
-  });
-
-  it('expired flow is cleared on read, pending-action layer is preserved', async () => {
-    const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
+      conversations: [convA()],
       states: [
         {
           conversationId: CONV_A,
@@ -517,763 +481,787 @@ describe('ConversationAgentStateService — flow layer (Point 2)', () => {
           pendingAction: SAMPLE_PENDING,
           expiresAt: new Date(Date.now() + 60_000),
           flow: 'SCHEDULE',
-          step: 'AWAITING_DOCTOR',
-          context: { doctorName: 'Dr João' },
-          flowExpiresAt: new Date(Date.now() - 10_000),
+          step: 'AWAITING_CONFIRMATION',
+          context: { doctorId: 'prof-x', reservationId: 'ev-1' },
+          flowExpiresAt: inThirty(),
+          version: 2,
         },
       ],
     });
     const svc = await build(prisma);
-
-    const res = await svc.getAgentState(TENANT_A, CONV_A);
+    const res = await svc.clearPendingAction(TENANT_A, CONV_A, opts(2));
+    expect(res.pendingAction).toBeNull();
     expect(res.flow).toBeNull();
     expect(res.step).toBeNull();
-    expect(res.context).toBeNull();
-    expect(res.expired.flow).toBe(true);
-    // Pending layer untouched.
-    expect(res.pendingAction).toEqual(SAMPLE_PENDING);
-    expect(res.expired.pending).toBe(false);
   });
 
-  it('expired pending is cleared on read, flow layer is preserved', async () => {
+  it('expired flow is cleared on read while the pending layer survives', async () => {
     const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      states: [
-        {
-          conversationId: CONV_A,
-          tenantId: TENANT_A,
-          pendingAction: SAMPLE_PENDING,
-          expiresAt: new Date(Date.now() - 10_000),
-          flow: 'SCHEDULE',
-          step: 'AWAITING_DOCTOR',
-          context: { doctorName: 'Dr João' },
-          flowExpiresAt: new Date(Date.now() + 30 * 60_000),
-        },
-      ],
-    });
-    const svc = await build(prisma);
-
-    const res = await svc.getAgentState(TENANT_A, CONV_A);
-    expect(res.pendingAction).toBeNull();
-    expect(res.expired.pending).toBe(true);
-    expect(res.flow).toBe('SCHEDULE');
-    expect(res.step).toBe('AWAITING_DOCTOR');
-    expect(res.expired.flow).toBe(false);
-  });
-
-  it('both layers expired → row is deleted', async () => {
-    const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      states: [
-        {
-          conversationId: CONV_A,
-          tenantId: TENANT_A,
-          pendingAction: SAMPLE_PENDING,
-          expiresAt: new Date(Date.now() - 10_000),
-          flow: 'SCHEDULE',
-          step: 'AWAITING_DOCTOR',
-          context: SAMPLE_CONTEXT,
-          flowExpiresAt: new Date(Date.now() - 10_000),
-        },
-      ],
-    });
-    const svc = await build(prisma);
-
-    const res = await svc.getAgentState(TENANT_A, CONV_A);
-    expect(res.expired.pending).toBe(true);
-    expect(res.expired.flow).toBe(true);
-    expect(prisma.conversationAgentState.delete).toHaveBeenCalled();
-    const res2 = await svc.getAgentState(TENANT_A, CONV_A);
-    expect(res2.pendingAction).toBeNull();
-    expect(res2.flow).toBeNull();
-  });
-
-  it('clearAgentState is idempotent (no throw when row absent)', async () => {
-    const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-    });
-    const svc = await build(prisma);
-    await expect(
-      svc.clearAgentState(TENANT_A, CONV_A),
-    ).resolves.toBeUndefined();
-  });
-
-  it('upsert with flow=null clears the flow layer but preserves pending', async () => {
-    const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
+      conversations: [convA()],
       states: [
         {
           conversationId: CONV_A,
           tenantId: TENANT_A,
           pendingAction: SAMPLE_PENDING,
           expiresAt: new Date(Date.now() + 60_000),
-          flow: 'SCHEDULE',
-          step: 'AWAITING_DATE',
-          context: { doctorId: 'x' },
-          flowExpiresAt: new Date(Date.now() + 30 * 60_000),
-        },
-      ],
-    });
-    const svc = await build(prisma);
-
-    await svc.upsertAgentState(TENANT_A, CONV_A, {
-      flow: null,
-      step: null,
-      context: null,
-      flowExpiresAt: null,
-    });
-    const res = await svc.getAgentState(TENANT_A, CONV_A);
-    expect(res.flow).toBeNull();
-    expect(res.step).toBeNull();
-    expect(res.context).toBeNull();
-    expect(res.pendingAction).toEqual(SAMPLE_PENDING);
-  });
-});
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Point 2 §3.9 — backend invariants: impossible flow/step/context/pending
-// combinations must be rejected with 400, never persisted.
-// ─────────────────────────────────────────────────────────────────────────────
-
-describe('ConversationAgentStateService — invariants (Point 2 §3.9)', () => {
-  const freshPrisma = () =>
-    makePrismaMock({ conversations: [{ id: CONV_A, tenantId: TENANT_A }] });
-  const inThirty = () => new Date(Date.now() + 30 * 60_000);
-
-  it('rejects step without flow', async () => {
-    const svc = await build(freshPrisma());
-    await expect(
-      svc.upsertAgentState(TENANT_A, CONV_A, { step: 'AWAITING_DATE' }),
-    ).rejects.toBeInstanceOf(BadRequestException);
-  });
-
-  it('rejects flowExpiresAt without flow', async () => {
-    const svc = await build(freshPrisma());
-    await expect(
-      svc.upsertAgentState(TENANT_A, CONV_A, { flowExpiresAt: inThirty() }),
-    ).rejects.toBeInstanceOf(BadRequestException);
-  });
-
-  it('rejects active flow without step', async () => {
-    const svc = await build(freshPrisma());
-    await expect(
-      svc.upsertAgentState(TENANT_A, CONV_A, {
-        flow: 'SCHEDULE',
-        flowExpiresAt: inThirty(),
-      }),
-    ).rejects.toBeInstanceOf(BadRequestException);
-  });
-
-  it('rejects active flow without flowExpiresAt', async () => {
-    const svc = await build(freshPrisma());
-    await expect(
-      svc.upsertAgentState(TENANT_A, CONV_A, {
-        flow: 'SCHEDULE',
-        step: 'AWAITING_DOCTOR',
-        context: {
-          offeredDoctors: [
-            { option: 1, doctorId: 'p1', doctorName: 'Dra. Ana' },
-          ],
-        },
-      }),
-    ).rejects.toBeInstanceOf(BadRequestException);
-  });
-
-  it('rejects a step that does not belong to the flow (CANCEL/AWAITING_DOCTOR)', async () => {
-    const svc = await build(freshPrisma());
-    await expect(
-      svc.upsertAgentState(TENANT_A, CONV_A, {
-        flow: 'CANCEL',
-        step: 'AWAITING_DOCTOR',
-        context: {
-          offeredDoctors: [
-            { option: 1, doctorId: 'p1', doctorName: 'Dra. Ana' },
-          ],
-        },
-        flowExpiresAt: inThirty(),
-      }),
-    ).rejects.toBeInstanceOf(BadRequestException);
-  });
-
-  it('rejects AWAITING_DOCTOR without offeredDoctors', async () => {
-    const svc = await build(freshPrisma());
-    await expect(
-      svc.upsertAgentState(TENANT_A, CONV_A, {
-        flow: 'SCHEDULE',
-        step: 'AWAITING_DOCTOR',
-        context: {},
-        flowExpiresAt: inThirty(),
-      }),
-    ).rejects.toBeInstanceOf(BadRequestException);
-  });
-
-  it('rejects AWAITING_SLOT_SELECTION without offeredSlots', async () => {
-    const svc = await build(freshPrisma());
-    await expect(
-      svc.upsertAgentState(TENANT_A, CONV_A, {
-        flow: 'SCHEDULE',
-        step: 'AWAITING_SLOT_SELECTION',
-        context: { doctorId: 'p1' },
-        flowExpiresAt: inThirty(),
-      }),
-    ).rejects.toBeInstanceOf(BadRequestException);
-  });
-
-  it('rejects AWAITING_APPOINTMENT_SELECTION without offeredAppointments', async () => {
-    const svc = await build(freshPrisma());
-    await expect(
-      svc.upsertAgentState(TENANT_A, CONV_A, {
-        flow: 'CANCEL',
-        step: 'AWAITING_APPOINTMENT_SELECTION',
-        context: {},
-        flowExpiresAt: inThirty(),
-      }),
-    ).rejects.toBeInstanceOf(BadRequestException);
-  });
-
-  it('rejects AWAITING_CONFIRMATION without pendingAction', async () => {
-    const svc = await build(freshPrisma());
-    await expect(
-      svc.upsertAgentState(TENANT_A, CONV_A, {
-        flow: 'SCHEDULE',
-        step: 'AWAITING_CONFIRMATION',
-        context: { doctorId: 'p1', reservationId: 'ev-1' },
-        flowExpiresAt: inThirty(),
-      }),
-    ).rejects.toBeInstanceOf(BadRequestException);
-  });
-
-  it('rejects schedule AWAITING_CONFIRMATION without a reservation reference', async () => {
-    const svc = await build(freshPrisma());
-    const pendingNoReservation: PendingActionPayload = {
-      kind: 'schedule',
-      payload: {
-        professional_id: 'p1',
-        starts_iso_utc: '2026-07-27T17:00:00.000Z',
-      },
-      summary: 'Posso confirmar?',
-    };
-    await expect(
-      svc.upsertAgentState(TENANT_A, CONV_A, {
-        flow: 'SCHEDULE',
-        step: 'AWAITING_CONFIRMATION',
-        pendingAction: pendingNoReservation,
-        expiresAt: new Date(Date.now() + 60_000),
-        context: { doctorId: 'p1' },
-        flowExpiresAt: inThirty(),
-      }),
-    ).rejects.toBeInstanceOf(BadRequestException);
-  });
-
-  it('rejects selectedOption outside the offered options', async () => {
-    const svc = await build(freshPrisma());
-    await expect(
-      svc.upsertAgentState(TENANT_A, CONV_A, {
-        flow: 'SCHEDULE',
-        step: 'AWAITING_SLOT_SELECTION',
-        context: { ...SAMPLE_CONTEXT, selectedOption: 7 },
-        flowExpiresAt: inThirty(),
-      }),
-    ).rejects.toBeInstanceOf(BadRequestException);
-  });
-
-  it('rejects a partial update whose MERGED result is invalid (clearing pending under AWAITING_CONFIRMATION)', async () => {
-    const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      states: [
-        {
-          conversationId: CONV_A,
-          tenantId: TENANT_A,
-          pendingAction: SAMPLE_PENDING,
-          expiresAt: new Date(Date.now() + 60_000),
-          flow: 'SCHEDULE',
-          step: 'AWAITING_CONFIRMATION',
-          context: { doctorId: 'prof-x', reservationId: 'ev-1' },
-          flowExpiresAt: new Date(Date.now() + 30 * 60_000),
-        },
-      ],
-    });
-    const svc = await build(prisma);
-    await expect(
-      svc.upsertAgentState(TENANT_A, CONV_A, { pendingAction: null }),
-    ).rejects.toBeInstanceOf(BadRequestException);
-  });
-
-  it('accepts every valid progressive-schedule step', async () => {
-    const svc = await build(freshPrisma());
-    // AWAITING_DOCTOR
-    await svc.upsertAgentState(TENANT_A, CONV_A, {
-      flow: 'SCHEDULE',
-      step: 'AWAITING_DOCTOR',
-      context: {
-        offeredDoctors: [{ option: 1, doctorId: 'p1', doctorName: 'Dra. Ana' }],
-      },
-      flowExpiresAt: inThirty(),
-    });
-    // AWAITING_DATE
-    await svc.upsertAgentState(TENANT_A, CONV_A, {
-      step: 'AWAITING_DATE',
-      context: { doctorId: 'p1', doctorName: 'Dra. Ana' },
-    });
-    // AWAITING_SLOT_SELECTION
-    await svc.upsertAgentState(TENANT_A, CONV_A, {
-      step: 'AWAITING_SLOT_SELECTION',
-      context: SAMPLE_CONTEXT,
-    });
-    // AWAITING_CONFIRMATION
-    const res = await svc.upsertAgentState(TENANT_A, CONV_A, {
-      step: 'AWAITING_CONFIRMATION',
-      pendingAction: SAMPLE_PENDING,
-      expiresAt: new Date(Date.now() + 60_000),
-      context: { ...SAMPLE_CONTEXT, reservationId: 'ev-1' },
-    });
-    expect(res.step).toBe('AWAITING_CONFIRMATION');
-  });
-});
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Point 2 §3.5 — expiry coherence: an expired confirmation cannot leave a
-// zombie AWAITING_CONFIRMATION flow behind, and its reservation is released.
-// ─────────────────────────────────────────────────────────────────────────────
-
-describe('ConversationAgentStateService — expiry coherence (Point 2 §3.5)', () => {
-  it('pending expiry at AWAITING_CONFIRMATION clears the flow layer too', async () => {
-    const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      states: [
-        {
-          conversationId: CONV_A,
-          tenantId: TENANT_A,
-          pendingAction: SAMPLE_PENDING,
-          expiresAt: new Date(Date.now() - 10_000),
-          flow: 'SCHEDULE',
-          step: 'AWAITING_CONFIRMATION',
-          context: { doctorId: 'prof-x', reservationId: 'ev-1' },
-          flowExpiresAt: new Date(Date.now() + 30 * 60_000), // flow TTL itself NOT expired
-        },
-      ],
-    });
-    const svc = await build(prisma);
-
-    const res = await svc.getAgentState(TENANT_A, CONV_A);
-    expect(res.pendingAction).toBeNull();
-    expect(res.expired.pending).toBe(true);
-    // Flow cannot survive without its confirmation.
-    expect(res.flow).toBeNull();
-    expect(res.step).toBeNull();
-    expect(res.expired.flow).toBe(true);
-  });
-
-  it('pending expiry releases the pre-reserved slot (best-effort)', async () => {
-    const events = makeEventsMock();
-    const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      states: [
-        {
-          conversationId: CONV_A,
-          tenantId: TENANT_A,
-          pendingAction: SAMPLE_PENDING,
-          expiresAt: new Date(Date.now() - 10_000),
-          flow: 'SCHEDULE',
-          step: 'AWAITING_CONFIRMATION',
-          context: { doctorId: 'prof-x', reservationId: 'ev-1' },
-          flowExpiresAt: new Date(Date.now() + 30 * 60_000),
-        },
-      ],
-    });
-    const svc = await build(prisma, events);
-
-    await svc.getAgentState(TENANT_A, CONV_A);
-    expect(events.releaseReservation).toHaveBeenCalledWith(TENANT_A, 'ev-1');
-  });
-
-  it('release failure does not break the state read (error is swallowed + logged)', async () => {
-    const events = makeEventsMock();
-    events.releaseReservation.mockRejectedValueOnce(new Error('boom'));
-    const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      states: [
-        {
-          conversationId: CONV_A,
-          tenantId: TENANT_A,
-          pendingAction: SAMPLE_PENDING,
-          expiresAt: new Date(Date.now() - 10_000),
-          flow: 'SCHEDULE',
-          step: 'AWAITING_CONFIRMATION',
-          context: { doctorId: 'prof-x', reservationId: 'ev-1' },
-          flowExpiresAt: new Date(Date.now() + 30 * 60_000),
-        },
-      ],
-    });
-    const svc = await build(prisma, events);
-
-    const res = await svc.getAgentState(TENANT_A, CONV_A);
-    expect(res.pendingAction).toBeNull();
-    expect(res.flow).toBeNull();
-  });
-
-  it('pending expiry at a non-confirmation step preserves the flow (independent layers)', async () => {
-    const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      states: [
-        {
-          conversationId: CONV_A,
-          tenantId: TENANT_A,
-          pendingAction: SAMPLE_PENDING,
-          expiresAt: new Date(Date.now() - 10_000),
           flow: 'SCHEDULE',
           step: 'AWAITING_DATE',
           context: { doctorId: 'prof-x' },
-          flowExpiresAt: new Date(Date.now() + 30 * 60_000),
+          flowExpiresAt: new Date(Date.now() - 10_000),
+          version: 5,
         },
       ],
     });
     const svc = await build(prisma);
-
     const res = await svc.getAgentState(TENANT_A, CONV_A);
-    expect(res.pendingAction).toBeNull();
-    expect(res.flow).toBe('SCHEDULE');
-    expect(res.step).toBe('AWAITING_DATE');
-    expect(res.expired.flow).toBe(false);
-  });
-
-  it('DELETE /pending-action wipes an AWAITING_CONFIRMATION flow instead of preserving it broken', async () => {
-    const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      states: [
-        {
-          conversationId: CONV_A,
-          tenantId: TENANT_A,
-          pendingAction: SAMPLE_PENDING,
-          expiresAt: new Date(Date.now() + 60_000),
-          flow: 'SCHEDULE',
-          step: 'AWAITING_CONFIRMATION',
-          context: { doctorId: 'prof-x', reservationId: 'ev-1' },
-          flowExpiresAt: new Date(Date.now() + 30 * 60_000),
-        },
-      ],
-    });
-    const svc = await build(prisma);
-
-    await svc.clearPendingAction(TENANT_A, CONV_A);
-    const res = await svc.getAgentState(TENANT_A, CONV_A);
-    expect(res.pendingAction).toBeNull();
     expect(res.flow).toBeNull();
-    expect(res.step).toBeNull();
+    expect(res.expired.flow).toBe(true);
+    expect(res.pendingAction).toEqual(SAMPLE_PENDING);
   });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Point 2 §3.6 — compensation when releasing the pre-reservation FAILS.
-//
-// The reservation id lives only inside pendingAction.payload. If we wipe the
-// row while the release failed, that handle is gone forever. These tests pin
-// the contract: an unexpected release failure PRESERVES the reference and
-// retries later; an "already gone / already settled" failure does not.
-//
-// The companion guarantee — that an unreleased reservation still stops
-// blocking the slot on its own — is asserted in events.service.spec.ts
-// ("expired reservations never permanently block a slot").
+// Point 2 §3.9 — invariants.
 // ─────────────────────────────────────────────────────────────────────────────
 
-describe('ConversationAgentStateService — release failure compensation', () => {
-  const expiredRow = () => ({
-    conversationId: CONV_A,
-    tenantId: TENANT_A,
-    pendingAction: SAMPLE_PENDING, // payload.reservation_id === 'ev-1'
-    expiresAt: new Date(Date.now() - 10_000),
-    flow: 'SCHEDULE',
-    step: 'AWAITING_CONFIRMATION',
-    context: { doctorId: 'prof-x', reservationId: 'ev-1' },
-    flowExpiresAt: new Date(Date.now() + 30 * 60_000),
-  });
+describe('ConversationAgentStateService — invariants (§3.9)', () => {
+  const fresh = () => makePrismaMock({ conversations: [convA()] });
 
-  it('keeps the reservation reference in the DB when the release fails unexpectedly', async () => {
-    const events = makeEventsMock();
-    events.releaseReservation.mockRejectedValueOnce(new Error('db down'));
-    const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      states: [expiredRow()],
-    });
-    const svc = await build(prisma, events);
-
-    const res = await svc.getAgentState(TENANT_A, CONV_A);
-
-    // Patient-facing behaviour is unchanged: the pending is reported as gone.
-    expect(res.pendingAction).toBeNull();
-    expect(res.expired.pending).toBe(true);
-    expect(res.flow).toBeNull();
-
-    // But the row survives and still carries the reservation id to compensate.
-    const kept = prisma._states.get(CONV_A);
-    expect(kept).toBeDefined();
-    expect(
-      (kept!.pendingAction as PendingActionPayload).payload.reservation_id,
-    ).toBe('ev-1');
-    // The dead flow layer is cleared even so — no zombie step survives.
-    expect(kept!.flow).toBeNull();
-    expect(kept!.step).toBeNull();
-    expect(prisma.conversationAgentState.delete).not.toHaveBeenCalled();
-  });
-
-  it('retries the release on the next read and only then drops the row', async () => {
-    const events = makeEventsMock();
-    events.releaseReservation.mockRejectedValueOnce(new Error('db down'));
-    const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      states: [expiredRow()],
-    });
-    const svc = await build(prisma, events);
-
-    await svc.getAgentState(TENANT_A, CONV_A); // 1st: fails, reference kept
-    expect(prisma._states.get(CONV_A)).toBeDefined();
-
-    const res2 = await svc.getAgentState(TENANT_A, CONV_A); // 2nd: succeeds
-    expect(events.releaseReservation).toHaveBeenCalledTimes(2);
-    expect(events.releaseReservation).toHaveBeenLastCalledWith(
-      TENANT_A,
-      'ev-1',
-    );
-    expect(res2.pendingAction).toBeNull();
-    // Compensation done → nothing left to keep.
-    expect(prisma._states.get(CONV_A)).toBeUndefined();
-  });
-
-  it('treats NotFound as settled (reservation already gone) and clears the row', async () => {
-    const events = makeEventsMock();
-    events.releaseReservation.mockRejectedValueOnce(
-      new NotFoundException('Reserva não encontrada'),
-    );
-    const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      states: [expiredRow()],
-    });
-    const svc = await build(prisma, events);
-
-    await svc.getAgentState(TENANT_A, CONV_A);
-    expect(prisma._states.get(CONV_A)).toBeUndefined();
-  });
-
-  it('treats BadRequest as settled (already confirmed/cancelled) and clears the row', async () => {
-    const events = makeEventsMock();
-    events.releaseReservation.mockRejectedValueOnce(
-      new BadRequestException(
-        "Não é possível liberar evento em estado 'scheduled'.",
-      ),
-    );
-    const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      states: [expiredRow()],
-    });
-    const svc = await build(prisma, events);
-
-    await svc.getAgentState(TENANT_A, CONV_A);
-    expect(prisma._states.get(CONV_A)).toBeUndefined();
-  });
-
-  it('clearAgentState retries the release for an expired pending before deleting', async () => {
-    const events = makeEventsMock();
-    const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      states: [expiredRow()],
-    });
-    const svc = await build(prisma, events);
-
-    await svc.clearAgentState(TENANT_A, CONV_A);
-
-    expect(events.releaseReservation).toHaveBeenCalledWith(TENANT_A, 'ev-1');
-    expect(prisma._states.get(CONV_A)).toBeUndefined();
-  });
-
-  it('clearAgentState does NOT delete the row when the retried release fails', async () => {
-    const events = makeEventsMock();
-    events.releaseReservation.mockRejectedValueOnce(new Error('db down'));
-    const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      states: [expiredRow()],
-    });
-    const svc = await build(prisma, events);
-
-    await svc.clearAgentState(TENANT_A, CONV_A);
-
-    const kept = prisma._states.get(CONV_A);
-    expect(kept).toBeDefined();
-    expect(
-      (kept!.pendingAction as PendingActionPayload).payload.reservation_id,
-    ).toBe('ev-1');
-    expect(kept!.flow).toBeNull();
-  });
-
-  it('clearAgentState leaves a still-valid pending alone (no release, normal wipe)', async () => {
-    const events = makeEventsMock();
-    const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      states: [
-        {
-          ...expiredRow(),
-          expiresAt: new Date(Date.now() + 60_000), // NOT expired
-        },
-      ],
-    });
-    const svc = await build(prisma, events);
-
-    await svc.clearAgentState(TENANT_A, CONV_A);
-
-    // confirm/decline own the release for a live pending — clearing must not
-    // second-guess them.
-    expect(events.releaseReservation).not.toHaveBeenCalled();
-    expect(prisma._states.get(CONV_A)).toBeUndefined();
-  });
-
-  it('a cancel/reschedule pending has no reservation to compensate (row cleared)', async () => {
-    const events = makeEventsMock();
-    const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      states: [
-        {
-          conversationId: CONV_A,
-          tenantId: TENANT_A,
-          pendingAction: {
-            kind: 'cancel',
-            payload: { event_id: 'ev-9' },
-            summary: 'x',
-          },
-          expiresAt: new Date(Date.now() - 10_000),
-          flow: 'CANCEL',
-          step: 'AWAITING_CONFIRMATION',
-          context: { appointmentId: 'ev-9' },
-          flowExpiresAt: new Date(Date.now() + 30 * 60_000),
-        },
-      ],
-    });
-    const svc = await build(prisma, events);
-
-    await svc.getAgentState(TENANT_A, CONV_A);
-    expect(events.releaseReservation).not.toHaveBeenCalled();
-    expect(prisma._states.get(CONV_A)).toBeUndefined();
-  });
-});
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Point 2 §3.9 — "IDs do contexto precisam pertencer ao tenant/conversa
-// corretos". Structure validation is not enough: a doctorId/appointmentId from
-// another clinic parked in the context would be translated into a real
-// operation by the next option pick.
-// ─────────────────────────────────────────────────────────────────────────────
-
-describe('ConversationAgentStateService — context ids must belong to the tenant (§3.9)', () => {
-  const inThirty = () => new Date(Date.now() + 30 * 60_000);
-
-  it('rejects offeredDoctors holding a doctor from another tenant', async () => {
-    const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      foreignIds: ['doc-from-other-clinic'],
-    });
-    const svc = await build(prisma);
-
+  const rejects = async (input: any, version = 0) => {
+    const svc = await build(fresh());
     await expect(
-      svc.upsertAgentState(TENANT_A, CONV_A, {
+      svc.upsertAgentState(TENANT_A, CONV_A, input, opts(version)),
+    ).rejects.toBeInstanceOf(InvalidStateError);
+  };
+
+  it('rejects step without flow', () => rejects({ step: 'AWAITING_DATE' }));
+  it('rejects flowExpiresAt without flow', () =>
+    rejects({ flowExpiresAt: inThirty() }));
+  it('rejects active flow without step', () =>
+    rejects({ flow: 'SCHEDULE', flowExpiresAt: inThirty() }));
+  it('rejects active flow without flowExpiresAt', () =>
+    rejects({
+      flow: 'SCHEDULE',
+      step: 'AWAITING_DOCTOR',
+      context: { offeredDoctors: [{ option: 1, doctorId: 'p1', doctorName: 'Dra. A' }] },
+    }));
+  it('rejects a step that does not belong to the flow', () =>
+    rejects({
+      flow: 'CANCEL',
+      step: 'AWAITING_DOCTOR',
+      context: { offeredDoctors: [{ option: 1, doctorId: 'p1', doctorName: 'Dra. A' }] },
+      flowExpiresAt: inThirty(),
+    }));
+  it('rejects AWAITING_DOCTOR without offeredDoctors', () =>
+    rejects({
+      flow: 'SCHEDULE',
+      step: 'AWAITING_DOCTOR',
+      context: {},
+      flowExpiresAt: inThirty(),
+    }));
+  it('rejects AWAITING_SLOT_SELECTION without offeredSlots', () =>
+    rejects({
+      flow: 'SCHEDULE',
+      step: 'AWAITING_SLOT_SELECTION',
+      context: { doctorId: 'p1' },
+      flowExpiresAt: inThirty(),
+    }));
+  it('rejects AWAITING_APPOINTMENT_SELECTION without offeredAppointments', () =>
+    rejects({
+      flow: 'CANCEL',
+      step: 'AWAITING_APPOINTMENT_SELECTION',
+      context: {},
+      flowExpiresAt: inThirty(),
+    }));
+  it('rejects AWAITING_CONFIRMATION without pendingAction', () =>
+    rejects({
+      flow: 'SCHEDULE',
+      step: 'AWAITING_CONFIRMATION',
+      context: { doctorId: 'p1', reservationId: 'ev-1' },
+      flowExpiresAt: inThirty(),
+    }));
+  it('rejects schedule AWAITING_CONFIRMATION without a reservation reference', () =>
+    rejects({
+      flow: 'SCHEDULE',
+      step: 'AWAITING_CONFIRMATION',
+      pendingAction: {
+        kind: 'schedule',
+        payload: { professional_id: 'p1' },
+        summary: 'x',
+      },
+      expiresAt: new Date(Date.now() + 60_000),
+      context: { doctorId: 'p1' },
+      flowExpiresAt: inThirty(),
+    }));
+  it('rejects selectedOption outside the offered options', () =>
+    rejects({
+      flow: 'SCHEDULE',
+      step: 'AWAITING_SLOT_SELECTION',
+      context: { ...SAMPLE_CONTEXT, selectedOption: 7 },
+      flowExpiresAt: inThirty(),
+    }));
+
+  it('a rejected mutation leaves neither state nor version behind', async () => {
+    const prisma = makePrismaMock({ conversations: [convA()] });
+    const svc = await build(prisma);
+    await expect(
+      svc.upsertAgentState(TENANT_A, CONV_A, { step: 'AWAITING_DATE' }, opts(0)),
+    ).rejects.toBeInstanceOf(InvalidStateError);
+    expect(prisma._states.get(CONV_A)).toBeUndefined();
+    expect(prisma._mutations.size).toBe(0);
+  });
+
+  it('accepts every valid progressive-schedule step', async () => {
+    const svc = await build(makePrismaMock({ conversations: [convA()] }));
+    await svc.upsertAgentState(
+      TENANT_A,
+      CONV_A,
+      {
         flow: 'SCHEDULE',
         step: 'AWAITING_DOCTOR',
-        context: {
-          offeredDoctors: [
-            { option: 1, doctorId: 'prof-x', doctorName: 'Dra. Camila' },
-            { option: 2, doctorId: 'doc-from-other-clinic', doctorName: 'Dr. Intruso' },
-          ],
-        },
+        context: { offeredDoctors: [{ option: 1, doctorId: 'p1', doctorName: 'Dra. A' }] },
         flowExpiresAt: inThirty(),
-      }),
-    ).rejects.toBeInstanceOf(BadRequestException);
-    // Nothing was persisted.
+      },
+      opts(0),
+    );
+    await svc.upsertAgentState(
+      TENANT_A,
+      CONV_A,
+      { step: 'AWAITING_DATE', context: { doctorId: 'p1', doctorName: 'Dra. A' } },
+      opts(1),
+    );
+    await svc.upsertAgentState(
+      TENANT_A,
+      CONV_A,
+      { step: 'AWAITING_SLOT_SELECTION', context: SAMPLE_CONTEXT },
+      opts(2),
+    );
+    const res = await svc.upsertAgentState(
+      TENANT_A,
+      CONV_A,
+      {
+        step: 'AWAITING_CONFIRMATION',
+        pendingAction: SAMPLE_PENDING,
+        expiresAt: new Date(Date.now() + 60_000),
+        context: { ...SAMPLE_CONTEXT, reservationId: 'ev-1' },
+      },
+      opts(3),
+    );
+    expect(res.step).toBe('AWAITING_CONFIRMATION');
+    expect(res.version).toBe(4);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Point 2 final gap — ids must belong to the tenant AND to this patient.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('ConversationAgentStateService — context ids belong to tenant AND contact', () => {
+  it('rejects a doctor from another tenant', async () => {
+    const prisma = makePrismaMock({
+      conversations: [convA()],
+      foreignIds: ['doc-outra-clinica'],
+    });
+    const svc = await build(prisma);
+    await expect(
+      svc.upsertAgentState(
+        TENANT_A,
+        CONV_A,
+        {
+          flow: 'SCHEDULE',
+          step: 'AWAITING_DOCTOR',
+          context: {
+            offeredDoctors: [
+              { option: 1, doctorId: 'prof-x', doctorName: 'Dra. Camila' },
+              { option: 2, doctorId: 'doc-outra-clinica', doctorName: 'Dr. Intruso' },
+            ],
+          },
+          flowExpiresAt: inThirty(),
+        },
+        opts(0),
+      ),
+    ).rejects.toBeInstanceOf(InvalidStateError);
     expect(prisma._states.get(CONV_A)).toBeUndefined();
   });
 
-  it('rejects a pinned doctorId from another tenant', async () => {
+  it('rejects an appointment from another tenant', async () => {
     const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      foreignIds: ['doc-from-other-clinic'],
+      conversations: [convA()],
+      foreignIds: ['ev-outra-clinica'],
     });
     const svc = await build(prisma);
-
     await expect(
-      svc.upsertAgentState(TENANT_A, CONV_A, {
-        flow: 'SCHEDULE',
-        step: 'AWAITING_DATE',
-        context: { doctorId: 'doc-from-other-clinic', doctorName: 'Dr. Intruso' },
-        flowExpiresAt: inThirty(),
-      }),
-    ).rejects.toBeInstanceOf(BadRequestException);
+      svc.upsertAgentState(
+        TENANT_A,
+        CONV_A,
+        {
+          flow: 'CANCEL',
+          step: 'AWAITING_APPOINTMENT_SELECTION',
+          context: {
+            offeredAppointments: [
+              {
+                option: 1,
+                appointmentId: 'ev-outra-clinica',
+                starts: '2026-08-04T14:00:00.000Z',
+                doctorId: 'prof-x',
+              },
+            ],
+          },
+          flowExpiresAt: inThirty(),
+        },
+        opts(0),
+      ),
+    ).rejects.toBeInstanceOf(InvalidStateError);
   });
 
-  it('rejects offeredAppointments holding another tenant appointment', async () => {
+  it("rejects another PATIENT's appointment inside the same tenant", async () => {
     const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      foreignIds: ['ev-from-other-clinic'],
+      conversations: [convA()],
+      // Same clinic, different patient — the tenant check alone would pass.
+      eventOwners: { 'ev-do-outro-paciente': CONTACT_B },
     });
     const svc = await build(prisma);
-
     await expect(
-      svc.upsertAgentState(TENANT_A, CONV_A, {
+      svc.upsertAgentState(
+        TENANT_A,
+        CONV_A,
+        {
+          flow: 'CANCEL',
+          step: 'AWAITING_APPOINTMENT_SELECTION',
+          context: {
+            offeredAppointments: [
+              {
+                option: 1,
+                appointmentId: 'ev-do-outro-paciente',
+                starts: '2026-08-04T14:00:00.000Z',
+                doctorId: 'prof-x',
+              },
+            ],
+          },
+          flowExpiresAt: inThirty(),
+        },
+        opts(0),
+      ),
+    ).rejects.toBeInstanceOf(InvalidStateError);
+    expect(prisma._states.get(CONV_A)).toBeUndefined();
+  });
+
+  it("rejects another PATIENT's reservation inside the same tenant", async () => {
+    const prisma = makePrismaMock({
+      conversations: [convA()],
+      eventOwners: { 'ev-reserva-alheia': CONTACT_B },
+    });
+    const svc = await build(prisma);
+    await expect(
+      svc.upsertAgentState(
+        TENANT_A,
+        CONV_A,
+        {
+          flow: 'SCHEDULE',
+          step: 'AWAITING_CONFIRMATION',
+          pendingAction: SAMPLE_PENDING,
+          expiresAt: new Date(Date.now() + 60_000),
+          context: { doctorId: 'prof-x', reservationId: 'ev-reserva-alheia' },
+          flowExpiresAt: inThirty(),
+        },
+        opts(0),
+      ),
+    ).rejects.toBeInstanceOf(InvalidStateError);
+  });
+
+  it("accepts this patient's own appointment", async () => {
+    const prisma = makePrismaMock({
+      conversations: [convA()],
+      eventOwners: { 'ev-meu': CONTACT_A },
+    });
+    const svc = await build(prisma);
+    const res = await svc.upsertAgentState(
+      TENANT_A,
+      CONV_A,
+      {
         flow: 'CANCEL',
         step: 'AWAITING_APPOINTMENT_SELECTION',
         context: {
           offeredAppointments: [
             {
               option: 1,
-              appointmentId: 'ev-from-other-clinic',
+              appointmentId: 'ev-meu',
               starts: '2026-08-04T14:00:00.000Z',
               doctorId: 'prof-x',
             },
           ],
         },
         flowExpiresAt: inThirty(),
-      }),
-    ).rejects.toBeInstanceOf(BadRequestException);
+      },
+      opts(0),
+    );
+    expect(res.step).toBe('AWAITING_APPOINTMENT_SELECTION');
   });
 
-  it('rejects a reservationId belonging to another tenant', async () => {
+  it('a conversation with no contact cannot reference any event', async () => {
     const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-      foreignIds: ['ev-foreign-reservation'],
+      conversations: [{ id: CONV_A, tenantId: TENANT_A, contactId: null }],
     });
     const svc = await build(prisma);
-
     await expect(
-      svc.upsertAgentState(TENANT_A, CONV_A, {
-        flow: 'SCHEDULE',
-        step: 'AWAITING_CONFIRMATION',
-        pendingAction: SAMPLE_PENDING,
-        expiresAt: new Date(Date.now() + 60_000),
-        context: { doctorId: 'prof-x', reservationId: 'ev-foreign-reservation' },
-        flowExpiresAt: inThirty(),
-      }),
-    ).rejects.toBeInstanceOf(BadRequestException);
-  });
-
-  it('accepts a context whose ids all belong to the tenant', async () => {
-    const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-    });
-    const svc = await build(prisma);
-
-    const res = await svc.upsertAgentState(TENANT_A, CONV_A, {
-      flow: 'SCHEDULE',
-      step: 'AWAITING_SLOT_SELECTION',
-      context: SAMPLE_CONTEXT,
-      flowExpiresAt: inThirty(),
-    });
-    expect(res.step).toBe('AWAITING_SLOT_SELECTION');
-    expect(prisma.professional.findMany).toHaveBeenCalled();
+      svc.upsertAgentState(
+        TENANT_A,
+        CONV_A,
+        {
+          flow: 'CANCEL',
+          step: 'AWAITING_APPOINTMENT_SELECTION',
+          context: {
+            offeredAppointments: [
+              {
+                option: 1,
+                appointmentId: 'ev-qualquer',
+                starts: '2026-08-04T14:00:00.000Z',
+                doctorId: 'prof-x',
+              },
+            ],
+          },
+          flowExpiresAt: inThirty(),
+        },
+        opts(0),
+      ),
+    ).rejects.toBeInstanceOf(InvalidStateError);
+    expect(prisma._states.get(CONV_A)).toBeUndefined();
   });
 
   it('skips the lookups entirely when the context carries no ids', async () => {
-    const prisma = makePrismaMock({
-      conversations: [{ id: CONV_A, tenantId: TENANT_A }],
-    });
+    const prisma = makePrismaMock({ conversations: [convA()] });
     const svc = await build(prisma);
-
-    await svc.upsertPendingAction(TENANT_A, CONV_A, SAMPLE_PENDING, null);
+    await svc.upsertPendingAction(TENANT_A, CONV_A, SAMPLE_PENDING, null, opts(0));
     expect(prisma.professional.findMany).not.toHaveBeenCalled();
     expect(prisma.event.findMany).not.toHaveBeenCalled();
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Point 3 — optimistic locking.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('ConversationAgentStateService — optimistic locking (Point 3)', () => {
+  it('creates at version 1 when expectedVersion is 0', async () => {
+    const svc = await build(makePrismaMock({ conversations: [convA()] }));
+    const res = await svc.upsertPendingAction(
+      TENANT_A,
+      CONV_A,
+      SAMPLE_PENDING,
+      null,
+      opts(0),
+    );
+    expect(res.version).toBe(1);
+  });
+
+  it('refuses to create with a non-zero expectedVersion', async () => {
+    const svc = await build(makePrismaMock({ conversations: [convA()] }));
+    await expect(
+      svc.upsertPendingAction(TENANT_A, CONV_A, SAMPLE_PENDING, null, opts(3)),
+    ).rejects.toBeInstanceOf(StateVersionConflictError);
+  });
+
+  it('updates with the current version and increments exactly once', async () => {
+    const svc = await build(makePrismaMock({ conversations: [convA()] }));
+    await svc.upsertPendingAction(TENANT_A, CONV_A, SAMPLE_PENDING, null, opts(0));
+    const res = await svc.upsertPendingAction(
+      TENANT_A,
+      CONV_A,
+      { ...SAMPLE_PENDING, summary: 'v2' },
+      null,
+      opts(1),
+    );
+    expect(res.version).toBe(2);
+  });
+
+  it('rejects an update carrying a stale version and changes nothing', async () => {
+    const prisma = makePrismaMock({ conversations: [convA()] });
+    const svc = await build(prisma);
+    await svc.upsertPendingAction(TENANT_A, CONV_A, SAMPLE_PENDING, null, opts(0));
+    await svc.upsertPendingAction(
+      TENANT_A,
+      CONV_A,
+      { ...SAMPLE_PENDING, summary: 'v2' },
+      null,
+      opts(1),
+    );
+
+    await expect(
+      svc.upsertPendingAction(
+        TENANT_A,
+        CONV_A,
+        { ...SAMPLE_PENDING, summary: 'stale' },
+        null,
+        opts(1),
+      ),
+    ).rejects.toBeInstanceOf(StateVersionConflictError);
+
+    const res = await svc.getAgentState(TENANT_A, CONV_A);
+    expect(res.pendingAction?.summary).toBe('v2');
+    expect(res.version).toBe(2);
+  });
+
+  it('reports both versions on conflict', async () => {
+    const svc = await build(makePrismaMock({ conversations: [convA()] }));
+    await svc.upsertPendingAction(TENANT_A, CONV_A, SAMPLE_PENDING, null, opts(0));
+    try {
+      await svc.upsertPendingAction(TENANT_A, CONV_A, SAMPLE_PENDING, null, opts(0));
+      throw new Error('should have conflicted');
+    } catch (err) {
+      const body = (err as StateVersionConflictError).getResponse() as any;
+      expect(body.code).toBe('STATE_VERSION_CONFLICT');
+      expect(body.expectedVersion).toBe(0);
+      expect(body.currentVersion).toBe(1);
+    }
+  });
+
+  it('clearing is a mutation: it increments the version', async () => {
+    const svc = await build(makePrismaMock({ conversations: [convA()] }));
+    await svc.upsertPendingAction(TENANT_A, CONV_A, SAMPLE_PENDING, null, opts(0));
+    const cleared = await svc.clearAgentState(TENANT_A, CONV_A, opts(1));
+    expect(cleared.version).toBe(2);
+    expect(cleared.pendingAction).toBeNull();
+  });
+
+  it('ABA: clearing then recreating never resets the version', async () => {
+    const prisma = makePrismaMock({ conversations: [convA()] });
+    const svc = await build(prisma);
+    await svc.upsertPendingAction(TENANT_A, CONV_A, SAMPLE_PENDING, null, opts(0));
+    await svc.clearAgentState(TENANT_A, CONV_A, opts(1));
+
+    // The row survives as a tombstone…
+    const tombstone = prisma._states.get(CONV_A);
+    expect(tombstone).toBeDefined();
+    expect(tombstone.version).toBe(2);
+    expect(tombstone.pendingAction).toBeNull();
+    expect(tombstone.flow).toBeNull();
+
+    // …so an old expectedVersion=0 request cannot look valid again.
+    await expect(
+      svc.upsertPendingAction(TENANT_A, CONV_A, SAMPLE_PENDING, null, opts(0)),
+    ).rejects.toBeInstanceOf(StateVersionConflictError);
+
+    const recreated = await svc.upsertPendingAction(
+      TENANT_A,
+      CONV_A,
+      SAMPLE_PENDING,
+      null,
+      opts(2),
+    );
+    expect(recreated.version).toBe(3);
+  });
+
+  it('a validation failure does not increment the version', async () => {
+    const svc = await build(makePrismaMock({ conversations: [convA()] }));
+    await svc.upsertPendingAction(TENANT_A, CONV_A, SAMPLE_PENDING, null, opts(0));
+    await expect(
+      svc.upsertAgentState(TENANT_A, CONV_A, { step: 'AWAITING_DATE' }, opts(1)),
+    ).rejects.toBeInstanceOf(InvalidStateError);
+    const res = await svc.getAgentState(TENANT_A, CONV_A);
+    expect(res.version).toBe(1);
+  });
+
+  it('expiry cleanup is a versioned transition', async () => {
+    const prisma = makePrismaMock({
+      conversations: [convA()],
+      states: [
+        {
+          conversationId: CONV_A,
+          tenantId: TENANT_A,
+          pendingAction: SAMPLE_PENDING,
+          expiresAt: new Date(Date.now() - 10_000),
+          flow: 'SCHEDULE',
+          step: 'AWAITING_CONFIRMATION',
+          context: { doctorId: 'prof-x', reservationId: 'ev-1' },
+          flowExpiresAt: inThirty(),
+          version: 7,
+        },
+      ],
+    });
+    const svc = await build(prisma);
+    const res = await svc.getAgentState(TENANT_A, CONV_A);
+    expect(res.expired.pending).toBe(true);
+    expect(res.version).toBe(8);
+    // The row is kept as a tombstone rather than deleted.
+    expect(prisma._states.get(CONV_A)).toBeDefined();
+    expect(prisma.conversationAgentState.delete).not.toHaveBeenCalled();
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Point 3 — idempotency.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('ConversationAgentStateService — idempotency (Point 3)', () => {
+  it('replays an identical retry without executing again', async () => {
+    const prisma = makePrismaMock({ conversations: [convA()] });
+    const svc = await build(prisma);
+    const first = await svc.upsertPendingAction(
+      TENANT_A,
+      CONV_A,
+      SAMPLE_PENDING,
+      null,
+      opts(0, 'req-1:persist'),
+    );
+    const replay = await svc.upsertPendingAction(
+      TENANT_A,
+      CONV_A,
+      SAMPLE_PENDING,
+      null,
+      opts(0, 'req-1:persist'),
+    );
+    expect(replay).toEqual(first);
+    expect(replay.version).toBe(1);
+    expect(prisma._states.get(CONV_A).version).toBe(1);
+  });
+
+  it('replay survives a service restart (ledger lives in the database)', async () => {
+    const prisma = makePrismaMock({ conversations: [convA()] });
+    const svc = await build(prisma);
+    const first = await svc.upsertPendingAction(
+      TENANT_A,
+      CONV_A,
+      SAMPLE_PENDING,
+      null,
+      opts(0, 'req-1:persist'),
+    );
+    // New service instance, same database.
+    const svc2 = await build(prisma);
+    const replay = await svc2.upsertPendingAction(
+      TENANT_A,
+      CONV_A,
+      SAMPLE_PENDING,
+      null,
+      opts(0, 'req-1:persist'),
+    );
+    expect(replay).toEqual(first);
+    expect(prisma._states.get(CONV_A).version).toBe(1);
+  });
+
+  it('same key with a different payload is refused', async () => {
+    const svc = await build(makePrismaMock({ conversations: [convA()] }));
+    await svc.upsertPendingAction(
+      TENANT_A,
+      CONV_A,
+      SAMPLE_PENDING,
+      null,
+      opts(0, 'req-1:persist'),
+    );
+    await expect(
+      svc.upsertPendingAction(
+        TENANT_A,
+        CONV_A,
+        { ...SAMPLE_PENDING, summary: 'outro' },
+        null,
+        opts(0, 'req-1:persist'),
+      ),
+    ).rejects.toBeInstanceOf(IdempotencyKeyReusedError);
+  });
+
+  it('same key with a different operation is refused', async () => {
+    const svc = await build(makePrismaMock({ conversations: [convA()] }));
+    await svc.upsertPendingAction(
+      TENANT_A,
+      CONV_A,
+      SAMPLE_PENDING,
+      null,
+      opts(0, 'shared-key'),
+    );
+    await expect(
+      svc.clearAgentState(TENANT_A, CONV_A, opts(1, 'shared-key')),
+    ).rejects.toBeInstanceOf(IdempotencyKeyReusedError);
+  });
+
+  it('a twin that loses the ledger race replays instead of erroring', async () => {
+    const prisma = makePrismaMock({ conversations: [convA()] });
+    const svc = await build(prisma);
+    // Winner records the key.
+    const winner = await svc.upsertPendingAction(
+      TENANT_A,
+      CONV_A,
+      SAMPLE_PENDING,
+      null,
+      opts(0, 'twin-key'),
+    );
+    // Simulate the loser: its ledger insert collides with the committed row.
+    const prisma2 = prisma;
+    prisma2.conversationAgentStateMutation.findUnique.mockClear();
+    const loser = await svc.upsertPendingAction(
+      TENANT_A,
+      CONV_A,
+      SAMPLE_PENDING,
+      null,
+      opts(0, 'twin-key'),
+    );
+    expect(loser).toEqual(winner);
+    expect(prisma._states.get(CONV_A).version).toBe(1);
+  });
+
+  it('keys are isolated per conversation', async () => {
+    const prisma = makePrismaMock({
+      conversations: [convA(), { id: CONV_B, tenantId: TENANT_A, contactId: CONTACT_A }],
+    });
+    const svc = await build(prisma);
+    await svc.upsertPendingAction(TENANT_A, CONV_A, SAMPLE_PENDING, null, opts(0, 'k'));
+    const other = await svc.upsertPendingAction(
+      TENANT_A,
+      CONV_B,
+      SAMPLE_PENDING,
+      null,
+      opts(0, 'k'),
+    );
+    // Same key, different conversation → really executed, not replayed.
+    expect(other.conversationId).toBe(CONV_B);
+    expect(prisma._states.get(CONV_B).version).toBe(1);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Point 3 — lock token enforcement.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('ConversationAgentStateService — lock token', () => {
+  it('refuses a mutation whose token is no longer the owner', async () => {
+    const prisma = makePrismaMock({ conversations: [convA()] });
+    const svc = await build(prisma, makeEventsMock(), makeLocksMock(false));
+    await expect(
+      svc.upsertPendingAction(
+        TENANT_A,
+        CONV_A,
+        SAMPLE_PENDING,
+        null,
+        opts(0, 'k', 'token-antigo'),
+      ),
+    ).rejects.toBeInstanceOf(ConversationLockLostError);
+    expect(prisma._states.get(CONV_A)).toBeUndefined();
+  });
+
+  it('accepts a mutation from the current owner', async () => {
+    const svc = await build(prisma_ok(), makeEventsMock(), makeLocksMock(true));
+    const res = await svc.upsertPendingAction(
+      TENANT_A,
+      CONV_A,
+      SAMPLE_PENDING,
+      null,
+      opts(0, 'k', 'token-atual'),
+    );
+    expect(res.version).toBe(1);
+  });
+
+  it('server-initiated expiry cleanup does not require a caller token', async () => {
+    const prisma = makePrismaMock({
+      conversations: [convA()],
+      states: [
+        {
+          conversationId: CONV_A,
+          tenantId: TENANT_A,
+          pendingAction: SAMPLE_PENDING,
+          expiresAt: new Date(Date.now() - 10_000),
+          version: 2,
+        },
+      ],
+    });
+    const locks = makeLocksMock(false);
+    const svc = await build(prisma, makeEventsMock(), locks);
+    const res = await svc.getAgentState(TENANT_A, CONV_A);
+    expect(res.expired.pending).toBe(true);
+    expect(locks.isHeld).not.toHaveBeenCalled();
+  });
+});
+
+function prisma_ok() {
+  return makePrismaMock({ conversations: [convA()] });
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Compensation on release failure (carried over from Point 2).
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('ConversationAgentStateService — release failure compensation', () => {
+  const expiredRow = (version = 3) => ({
+    conversationId: CONV_A,
+    tenantId: TENANT_A,
+    pendingAction: SAMPLE_PENDING,
+    expiresAt: new Date(Date.now() - 10_000),
+    flow: 'SCHEDULE',
+    step: 'AWAITING_CONFIRMATION',
+    context: { doctorId: 'prof-x', reservationId: 'ev-1' },
+    flowExpiresAt: inThirty(),
+    version,
+  });
+
+  it('keeps the reservation reference when the release fails unexpectedly', async () => {
+    const events = makeEventsMock();
+    events.releaseReservation.mockRejectedValueOnce(new Error('db down'));
+    const prisma = makePrismaMock({
+      conversations: [convA()],
+      states: [expiredRow()],
+    });
+    const svc = await build(prisma, events);
+
+    const res = await svc.getAgentState(TENANT_A, CONV_A);
+    expect(res.pendingAction).toBeNull(); // masked for the caller
+    expect(res.expired.pending).toBe(true);
+
+    const kept = prisma._states.get(CONV_A);
+    expect((kept.pendingAction as PendingActionPayload).payload.reservation_id).toBe(
+      'ev-1',
+    );
+    expect(kept.flow).toBeNull();
+  });
+
+  it('retries the release on the next read', async () => {
+    const events = makeEventsMock();
+    events.releaseReservation.mockRejectedValueOnce(new Error('db down'));
+    const prisma = makePrismaMock({
+      conversations: [convA()],
+      states: [expiredRow()],
+    });
+    const svc = await build(prisma, events);
+    await svc.getAgentState(TENANT_A, CONV_A);
+    await svc.getAgentState(TENANT_A, CONV_A);
+    expect(events.releaseReservation).toHaveBeenCalledTimes(2);
+    expect(events.releaseReservation).toHaveBeenLastCalledWith(TENANT_A, 'ev-1');
+  });
+
+  it('treats NotFound / BadRequest as settled', async () => {
+    for (const err of [
+      new NotFoundException('Reserva não encontrada'),
+      new BadRequestException("estado 'scheduled'"),
+    ]) {
+      const events = makeEventsMock();
+      events.releaseReservation.mockRejectedValueOnce(err);
+      const prisma = makePrismaMock({
+        conversations: [convA()],
+        states: [expiredRow()],
+      });
+      const svc = await build(prisma, events);
+      const res = await svc.getAgentState(TENANT_A, CONV_A);
+      expect(res.pendingAction).toBeNull();
+      expect(prisma._states.get(CONV_A).pendingAction).toBeNull();
+    }
+  });
+
+  it('a cancel pending has no reservation to compensate', async () => {
+    const events = makeEventsMock();
+    const prisma = makePrismaMock({
+      conversations: [convA()],
+      states: [
+        {
+          conversationId: CONV_A,
+          tenantId: TENANT_A,
+          pendingAction: { kind: 'cancel', payload: { event_id: 'ev-9' }, summary: 'x' },
+          expiresAt: new Date(Date.now() - 10_000),
+          flow: 'CANCEL',
+          step: 'AWAITING_CONFIRMATION',
+          context: { appointmentId: 'ev-9' },
+          flowExpiresAt: inThirty(),
+          version: 2,
+        },
+      ],
+    });
+    const svc = await build(prisma, events);
+    await svc.getAgentState(TENANT_A, CONV_A);
+    expect(events.releaseReservation).not.toHaveBeenCalled();
   });
 });

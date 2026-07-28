@@ -56,14 +56,11 @@ BEGIN
       ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
 
-  IF NOT EXISTS (
-    SELECT 1 FROM pg_constraint WHERE conname = 'cas_mutations_state_fkey'
-  ) THEN
-    ALTER TABLE "conversation_agent_state_mutations"
-      ADD CONSTRAINT "cas_mutations_state_fkey"
-      FOREIGN KEY ("conversationId") REFERENCES "conversation_agent_states"("conversationId")
-      ON DELETE CASCADE ON UPDATE CASCADE;
-  END IF;
+  -- Deliberately NO foreign key to conversation_agent_states: the ledger row
+  -- is written BEFORE the state row exists on a create (it reserves the
+  -- idempotency key first), so such a constraint would reject the very first
+  -- mutation of every conversation. Cascade is unaffected — removing the
+  -- conversation removes the ledger and the state row alike.
 
   IF NOT EXISTS (
     SELECT 1 FROM pg_constraint WHERE conname = 'conversation_agent_state_mutations_tenantId_fkey'

@@ -61,6 +61,66 @@ jobs:
       - name: Jest (unit)
         run: pnpm --filter api test
 
+  # Point 3 — concurrency cannot be proven with mocks, so this job runs the
+  # integration suite against REAL PostgreSQL and REAL Redis. No external
+  # service is contacted: the LLM, Google Calendar and WhatsApp are never
+  # involved, and no real credential exists in this file.
+  concurrency-integration:
+    name: Point 3 — concurrency (real Postgres + Redis)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ai_vertical_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      # Throwaway CI database — not a secret, and never a production host.
+      DATABASE_URL: "postgresql://postgres:postgres@localhost:5432/ai_vertical_test"
+      REDIS_HOST: localhost
+      REDIS_PORT: '6379'
+      CONVERSATION_LOCK_TTL_MS: '5000'
+      CONVERSATION_LOCK_WAIT_MS: '2000'
+      CONVERSATION_LOCK_RETRY_MS: '50'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Enable corepack
+        run: |
+          corepack enable
+          pnpm --version
+
+      - name: Install (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+
+      - name: Prisma generate + migrate
+        working-directory: apps/api
+        run: |
+          pnpm exec prisma generate
+          pnpm exec prisma migrate deploy
+
+      - name: Integration tests (optimistic locking, idempotency, Redis lock)
+        run: pnpm --filter api test:integration
+
   ai-service:
     name: AI Service (FastAPI/LangGraph) — pytest
     runs-on: ubuntu-latest

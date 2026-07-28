@@ -442,8 +442,6 @@ model ConversationAgentState {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  mutations ConversationAgentStateMutation[]
-
   @@index([tenantId])
   @@index([expiresAt])
   @@index([flowExpiresAt])
@@ -481,9 +479,12 @@ model ConversationAgentStateMutation {
   // correctness, since a replay that old is no longer meaningful.
   expiresAt DateTime
 
-  conversation Conversation           @relation(fields: [conversationId], references: [id], onDelete: Cascade)
-  agentState   ConversationAgentState @relation(fields: [conversationId], references: [conversationId], onDelete: Cascade, map: "cas_mutations_state_fkey")
-  tenant       Tenant                 @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  // Only the conversation FK: the ledger row is written BEFORE the state row
+  // exists on a create, so a second FK to conversation_agent_states would
+  // reject the very first mutation. Cascade is unaffected — deleting the
+  // conversation removes the ledger and the state row alike.
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  tenant       Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
 
   // One result per key, scoped to tenant + conversation. This unique index is
   // also the concurrency gate: two identical simultaneous requests race here

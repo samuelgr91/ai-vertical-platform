@@ -243,6 +243,10 @@ export class ConversationAgentStateService {
         // flow is gone — a shape the forward-direction rules would reject.
         skipInvariants: true,
         responseOverrides: { flow: flowExpired, pending: pendingExpired },
+        // When we kept the pending action only to retry its release, the
+        // caller must still see it as gone: it is expired, and acting on it
+        // would be wrong. The row keeps the reference; the envelope does not.
+        maskPendingInResponse: keepPendingForCompensation,
       });
       return result;
     } catch (err) {
@@ -423,6 +427,7 @@ export class ConversationAgentStateService {
     skipLockCheck?: boolean;
     onMissingRelease?: boolean;
     responseOverrides?: AgentStateExpiredFlags;
+    maskPendingInResponse?: boolean;
   }): Promise<AgentStateResponse> {
     const {
       tenantId,
@@ -433,6 +438,7 @@ export class ConversationAgentStateService {
       skipInvariants,
       skipLockCheck,
       responseOverrides,
+      maskPendingInResponse,
     } = args;
 
     const contactId = await this._assertConversationBelongsToTenant(
@@ -568,7 +574,9 @@ export class ConversationAgentStateService {
         }
 
         const response = this._toResponse(
-          written,
+          maskPendingInResponse
+            ? { ...written, pendingAction: null, expiresAt: null }
+            : written,
           responseOverrides ?? { flow: false, pending: false },
         );
 
