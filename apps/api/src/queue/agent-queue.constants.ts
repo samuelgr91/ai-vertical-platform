@@ -31,9 +31,14 @@ export interface InboundMessageJob {
  * Stable per-message job id. A redelivery of the same webhook resolves to the
  * same id, so BullMQ deduplicates it instead of creating a second execution.
  * Never a fresh uuid per attempt.
+ *
+ * Separated by '-' rather than ':' on purpose: BullMQ rejects a custom job id
+ * containing a colon ("Custom Id cannot contain :"), because that character
+ * delimits its own Redis keys. Caught by the real-Redis integration suite —
+ * a mocked queue accepts anything.
  */
 export function inboundMessageJobId(messageId: string): string {
-  return `${INBOUND_MESSAGE_JOB}:${messageId}`;
+  return `${INBOUND_MESSAGE_JOB}-${messageId}`;
 }
 
 export function queueName(config: ConfigService): string {

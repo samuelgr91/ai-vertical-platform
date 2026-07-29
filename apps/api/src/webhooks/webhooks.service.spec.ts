@@ -115,7 +115,7 @@ function buildQueueMock() {
   return {
     enqueueInboundMessage: jest
       .fn()
-      .mockResolvedValue({ jobId: 'inbound-message:msg-1', seq: 1 }),
+      .mockResolvedValue({ jobId: 'inbound-message-msg-1', seq: 1 }),
   };
 }
 

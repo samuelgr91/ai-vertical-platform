@@ -115,6 +115,11 @@ describe('Point 4 — webhook queue with real Postgres + Redis', () => {
   });
 
   beforeEach(async () => {
+    // Start from an empty queue. Some tests deliberately enqueue without ever
+    // starting a worker, so leftovers would otherwise be picked up by the
+    // next test's worker and counted as its own work.
+    await inspectQueue.obliterate({ force: true }).catch(() => undefined);
+
     const suffix = randomUUID().slice(0, 8);
     const tenant = await prisma.tenant.create({
       data: { name: `p4-${suffix}`, slug: `p4-${suffix}`, vertical: 'HEALTHCARE' },

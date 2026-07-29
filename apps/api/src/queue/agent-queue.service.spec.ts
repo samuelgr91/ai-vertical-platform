@@ -137,7 +137,7 @@ describe('AgentQueueService — producer', () => {
       conversationId: 'conv-1',
       tenantId: 'tenant-1',
     });
-    expect(added[0].opts.jobId).toBe('inbound-message:msg-abc');
+    expect(added[0].opts.jobId).toBe('inbound-message-msg-abc');
     expect(added[0].opts.jobId).toBe(inboundMessageJobId('msg-abc'));
   });
 
