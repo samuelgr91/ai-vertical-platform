@@ -24,7 +24,7 @@ import { ConversationSequencerService } from './conversation-sequencer.service';
 @Injectable()
 export class AgentQueueService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(AgentQueueService.name);
-  private queue: Queue | null = null;
+  private queue: Queue<InboundMessageJob> | null = null;
 
   constructor(
     private readonly config: ConfigService,
@@ -32,7 +32,7 @@ export class AgentQueueService implements OnModuleInit, OnModuleDestroy {
   ) {}
 
   onModuleInit(): void {
-    this.queue = new Queue(queueName(this.config), {
+    this.queue = new Queue<InboundMessageJob>(queueName(this.config), {
       connection: queueConnection(this.config),
       defaultJobOptions: {
         // Keep finished jobs briefly for inspection, then let Redis reclaim
@@ -64,38 +64,61 @@ export class AgentQueueService implements OnModuleInit, OnModuleDestroy {
     messageId: string;
     conversationId: string;
     tenantId: string;
-  }): Promise<{ jobId: string; seq: number }> {
+  }): Promise<{ jobId: string; seq: number; queued: boolean }> {
     if (!this.queue) {
       throw new ServiceUnavailableException('Fila de mensagens indisponível.');
     }
 
-    // The ticket is taken while the HTTP request is still open, so the order
-    // of tickets is the order deliveries were accepted.
-    const seq = await this.sequencer.takeTicket(
-      params.tenantId,
-      params.conversationId,
-    );
+    const jobId = inboundMessageJobId(params.messageId);
+    let ticket: { seq: number; settled: boolean };
+    try {
+      ticket = await this.sequencer.takeTicket(
+        params.tenantId,
+        params.conversationId,
+        params.messageId,
+      );
+    } catch {
+      throw new ServiceUnavailableException({
+        code: 'AGENT_QUEUE_UNAVAILABLE',
+        message: 'Fila de mensagens indisponível.',
+      });
+    }
+
+    // The stable ticket survives longer than BullMQ's completed-job
+    // retention. If its cursor already passed, this logical message was
+    // settled and a late webhook redelivery must not execute it again.
+    if (ticket.settled) {
+      return { jobId, seq: ticket.seq, queued: false };
+    }
 
     const payload: InboundMessageJob = {
       messageId: params.messageId,
       conversationId: params.conversationId,
       tenantId: params.tenantId,
-      seq,
+      seq: ticket.seq,
     };
 
-    const jobId = inboundMessageJobId(params.messageId);
     // A duplicate jobId is a no-op in BullMQ: the redelivery cannot create a
     // second execution of the same message.
-    await this.queue.add(INBOUND_MESSAGE_JOB, payload, { jobId });
+    try {
+      await this.queue.add(INBOUND_MESSAGE_JOB, payload, { jobId });
+    } catch {
+      // Do not discard the ticket. A redelivery reuses the same sequence and
+      // fills the original place instead of stranding every later message.
+      throw new ServiceUnavailableException({
+        code: 'AGENT_QUEUE_UNAVAILABLE',
+        message: 'Fila de mensagens indisponível.',
+      });
+    }
 
     this.logger.log(
-      `Job ${jobId} enfileirado (conversa ${params.conversationId}, ordem ${seq})`,
+      `Job ${jobId} enfileirado (conversa ${params.conversationId}, ordem ${ticket.seq})`,
     );
-    return { jobId, seq };
+    return { jobId, seq: ticket.seq, queued: true };
   }
 
   /** Exposed for tests/diagnostics — never used to bypass the queue. */
-  getQueue(): Queue {
+  getQueue(): Queue<InboundMessageJob> {
     if (!this.queue) throw new Error('Fila não inicializada.');
     return this.queue;
   }

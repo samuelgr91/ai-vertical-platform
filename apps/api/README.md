@@ -6,6 +6,7 @@ Core REST API for the AI Vertical Platform. Handles auth, multi-tenant data, Goo
 
 - **NestJS 11** (TypeScript 5.7)
 - **Prisma 7** ORM on **PostgreSQL 16** (pgvector extension for embeddings)
+- **BullMQ + Redis** for durable inbound-message jobs and per-conversation FIFO
 - **JWT + Passport** auth
 - **Swagger** auto-docs at `/api/docs`
 - **AWS S3** / **Cloudinary** for file storage
@@ -21,7 +22,9 @@ Core REST API for the AI Vertical Platform. Handles auth, multi-tenant data, Goo
 | `professionals` | Doctor/professional profiles, calendar OAuth status |
 | `events` | Appointments — create, reschedule, cancel, list. TTL pre-reservation. |
 | `calendar` | Google Calendar OAuth + bi-directional sync. Token refresh + disconnect detection. |
-| `webhooks` | WhatsApp Cloud API ingress. Dedup via externalId. Tenant routing. |
+| `webhooks` | Lightweight WhatsApp ingress: dedup, persist, enqueue, return |
+| `queue` | BullMQ producer, separate worker processor, FIFO per conversation |
+| `whatsapp` | Worker-side inbound audio and outbound message delivery |
 | `documents` | RAG document upload (PDF/DOCX), forwards to ai-service for indexing |
 | `conversations` | Persisted chat history per contact |
 | `agents` | Bridge to ai-service `/recepcionista/run` and other agent endpoints |
@@ -31,16 +34,17 @@ Core REST API for the AI Vertical Platform. Handles auth, multi-tenant data, Goo
 ## Setup
 
 ```bash
-pnpm install
+pnpm install --frozen-lockfile
 cp .env.example .env  # fill in DATABASE_URL, JWT_SECRET, OPENAI_API_KEY, etc.
 
 # Migrate + seed
-npx prisma generate
-npx prisma migrate deploy
-pnpm exec ts-node prisma/seed.ts
+pnpm prisma:generate
+pnpm prisma:migrate
+pnpm prisma:seed
 
-# Run
-pnpm start:dev   # http://localhost:3000
+# Run in separate terminals
+pnpm start:dev          # HTTP API on http://localhost:3000
+pnpm start:worker:dev   # BullMQ consumer; no HTTP listener
 ```
 
 Swagger UI: `http://localhost:3000/api/docs`
@@ -52,6 +56,7 @@ pnpm test                            # all unit tests
 pnpm test -- src/events              # just events module
 pnpm test -- src/calendar            # just calendar module
 pnpm test:cov                        # with coverage
+pnpm test:integration                # real PostgreSQL + Redis
 ```
 
 Notable spec files:

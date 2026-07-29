@@ -1,5 +1,9 @@
 import { HttpService } from '@nestjs/axios';
-import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const FormData = require('form-data') as typeof import('form-data');
@@ -44,7 +48,12 @@ export interface IndexDocumentResult {
 export interface AgentRunResult {
   agent_run_id: string;
   output: string;
-  tool_calls: { tool_name: string; input: Record<string, unknown>; output: string; status: string }[];
+  tool_calls: {
+    tool_name: string;
+    input: Record<string, unknown>;
+    output: string;
+    status: string;
+  }[];
   model: string;
   tokens_used: number;
   requires_approval: boolean;
@@ -59,7 +68,8 @@ export class AiServiceService {
     private readonly http: HttpService,
     configService: ConfigService,
   ) {
-    this.baseUrl = configService.get<string>('AI_SERVICE_URL') ?? 'http://localhost:8000';
+    this.baseUrl =
+      configService.get<string>('AI_SERVICE_URL') ?? 'http://localhost:8000';
   }
 
   async health(): Promise<AiServiceHealth> {
@@ -109,7 +119,11 @@ export class AiServiceService {
     }
   }
 
-  async queryRag(query: string, tenantId: string, topK = 5): Promise<RagQueryResponse> {
+  async queryRag(
+    query: string,
+    tenantId: string,
+    topK = 5,
+  ): Promise<RagQueryResponse> {
     const { data } = await firstValueFrom(
       this.http.post<RagQueryResponse>(`${this.baseUrl}/rag/query`, {
         query,
@@ -136,7 +150,11 @@ export class AiServiceService {
     concurrency?: { requestId: string; lockToken?: string | null },
   ): Promise<ReceptionistReply | null> {
     try {
-      const { data } = await this.http.axiosRef.post(
+      const response = await this.http.axiosRef.post<{
+        reply?: string;
+        needs_handoff?: boolean;
+        handoff_reason?: string | null;
+      }>(
         `${this.baseUrl}/recepcionista/run`,
         {
           message,
@@ -153,7 +171,7 @@ export class AiServiceService {
         },
         { timeout: 60_000 },
       );
-      const payload = data as { reply?: string; needs_handoff?: boolean; handoff_reason?: string | null };
+      const payload = response.data;
       if (!payload.reply) return null;
       return {
         reply: payload.reply,
@@ -162,6 +180,38 @@ export class AiServiceService {
       };
     } catch (err: unknown) {
       this.logger.warn(`Receptionist call failed: ${String(err)}`);
+      return null;
+    }
+  }
+
+  async callTutor(
+    message: string,
+    contactId: string,
+    tenantId: string,
+    conversationId: string,
+    history: { role: string; content: string }[] = [],
+  ): Promise<ReceptionistReply | null> {
+    try {
+      const response = await this.http.axiosRef.post<{ reply?: string }>(
+        `${this.baseUrl}/tutor/run`,
+        {
+          message,
+          contact_id: contactId,
+          tenant_id: tenantId,
+          conversation_id: conversationId,
+          history,
+        },
+        { timeout: 60_000 },
+      );
+      const payload = response.data;
+      if (!payload.reply) return null;
+      return {
+        reply: payload.reply,
+        needsHandoff: false,
+        handoffReason: null,
+      };
+    } catch (err: unknown) {
+      this.logger.warn(`Tutor call failed: ${String(err)}`);
       return null;
     }
   }

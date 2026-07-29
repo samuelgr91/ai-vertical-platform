@@ -20,9 +20,38 @@ class FakeRedis {
     if (this.failing) return Promise.reject(new Error('redis down'));
     return Promise.resolve(this.store.get(key) ?? null);
   }
+  mget(...keys: string[]): Promise<(string | null)[]> {
+    if (this.failing) return Promise.reject(new Error('redis down'));
+    return Promise.resolve(keys.map((key) => this.store.get(key) ?? null));
+  }
   set(key: string, value: string): Promise<'OK'> {
     this.store.set(key, value);
     return Promise.resolve('OK');
+  }
+  eval(
+    _script: string,
+    numberOfKeys: number,
+    ...args: string[]
+  ): Promise<unknown> {
+    if (this.failing) return Promise.reject(new Error('redis down'));
+    if (numberOfKeys === 3) {
+      const [ticketKey, sequenceKey, cursorKey] = args;
+      let ticket = this.store.get(ticketKey);
+      if (!ticket) {
+        ticket = String(Number(this.store.get(sequenceKey) ?? '0') + 1);
+        this.store.set(sequenceKey, ticket);
+        this.store.set(ticketKey, ticket);
+      }
+      return Promise.resolve([
+        Number(ticket),
+        Number(this.store.get(cursorKey) ?? '0'),
+      ]);
+    }
+    const [cursorKey, candidateRaw] = args;
+    const cursor = Number(this.store.get(cursorKey) ?? '0');
+    const candidate = Number(candidateRaw);
+    if (candidate > cursor) this.store.set(cursorKey, String(candidate));
+    return Promise.resolve(Math.max(cursor, candidate));
   }
 }
 
@@ -40,29 +69,61 @@ const config = {
 
 describe('ConversationSequencerService — per-conversation ordering', () => {
   it('hands out strictly increasing tickets per conversation', async () => {
-    const seq = new ConversationSequencerService(makeRedisService(new FakeRedis()));
-    expect(await seq.takeTicket('t1', 'c1')).toBe(1);
-    expect(await seq.takeTicket('t1', 'c1')).toBe(2);
-    expect(await seq.takeTicket('t1', 'c1')).toBe(3);
+    const seq = new ConversationSequencerService(
+      makeRedisService(new FakeRedis()),
+    );
+    expect((await seq.takeTicket('t1', 'c1', 'm1')).seq).toBe(1);
+    expect((await seq.takeTicket('t1', 'c1', 'm2')).seq).toBe(2);
+    expect((await seq.takeTicket('t1', 'c1', 'm3')).seq).toBe(3);
   });
 
   it('keeps ticket sequences independent per conversation and per tenant', async () => {
-    const seq = new ConversationSequencerService(makeRedisService(new FakeRedis()));
-    expect(await seq.takeTicket('t1', 'c1')).toBe(1);
-    expect(await seq.takeTicket('t1', 'c2')).toBe(1); // other conversation
-    expect(await seq.takeTicket('t2', 'c1')).toBe(1); // other tenant
-    expect(await seq.takeTicket('t1', 'c1')).toBe(2);
+    const seq = new ConversationSequencerService(
+      makeRedisService(new FakeRedis()),
+    );
+    expect((await seq.takeTicket('t1', 'c1', 'm1')).seq).toBe(1);
+    expect((await seq.takeTicket('t1', 'c2', 'm2')).seq).toBe(1);
+    expect((await seq.takeTicket('t2', 'c1', 'm3')).seq).toBe(1);
+    expect((await seq.takeTicket('t1', 'c1', 'm4')).seq).toBe(2);
+  });
+
+  it('reuses the same ticket for a redelivery of the same Message', async () => {
+    const seq = new ConversationSequencerService(
+      makeRedisService(new FakeRedis()),
+    );
+    const first = await seq.takeTicket('t1', 'c1', 'same-message');
+    const retry = await seq.takeTicket('t1', 'c1', 'same-message');
+    const next = await seq.takeTicket('t1', 'c1', 'next-message');
+    expect(first.seq).toBe(1);
+    expect(retry.seq).toBe(1);
+    expect(next.seq).toBe(2);
+  });
+
+  it('marks a redelivered ticket as settled after its cursor passed', async () => {
+    const seq = new ConversationSequencerService(
+      makeRedisService(new FakeRedis()),
+    );
+    const ticket = await seq.takeTicket('t1', 'c1', 'm1');
+    await seq.complete('t1', 'c1', ticket.seq);
+    await expect(seq.takeTicket('t1', 'c1', 'm1')).resolves.toEqual({
+      seq: 1,
+      settled: true,
+    });
   });
 
   it('lets the first ticket start immediately', async () => {
-    const seq = new ConversationSequencerService(makeRedisService(new FakeRedis()));
-    await expect(seq.waitForTurn('t1', 'c1', 1, { timeoutMs: 50 })).resolves.toBe(
-      true,
+    const seq = new ConversationSequencerService(
+      makeRedisService(new FakeRedis()),
     );
+    await expect(
+      seq.waitForTurn('t1', 'c1', 1, { timeoutMs: 50 }),
+    ).resolves.toBe(true);
   });
 
   it('blocks ticket 2 until ticket 1 completes', async () => {
-    const seq = new ConversationSequencerService(makeRedisService(new FakeRedis()));
+    const seq = new ConversationSequencerService(
+      makeRedisService(new FakeRedis()),
+    );
 
     let secondStarted = false;
     const second = seq
@@ -81,7 +142,9 @@ describe('ConversationSequencerService — per-conversation ordering', () => {
   });
 
   it('gives up rather than running out of order', async () => {
-    const seq = new ConversationSequencerService(makeRedisService(new FakeRedis()));
+    const seq = new ConversationSequencerService(
+      makeRedisService(new FakeRedis()),
+    );
     await expect(
       seq.waitForTurn('t1', 'c1', 5, { timeoutMs: 60, pollMs: 5 }),
     ).resolves.toBe(false);
@@ -100,16 +163,20 @@ describe('AgentQueueService — producer', () => {
   function build(fake = new FakeRedis()) {
     const sequencer = new ConversationSequencerService(makeRedisService(fake));
     const service = new AgentQueueService(config, sequencer);
-    const added: { name: string; data: unknown; opts: { jobId?: string } }[] = [];
-    // Stand in for the BullMQ Queue: records what would be enqueued.
-    (service as unknown as { queue: unknown }).queue = {
-      add: jest.fn((name: string, data: unknown, opts: { jobId?: string }) => {
+    const added: { name: string; data: unknown; opts: { jobId?: string } }[] =
+      [];
+    const add = jest.fn(
+      (name: string, data: unknown, opts: { jobId?: string }) => {
         added.push({ name, data, opts });
         return Promise.resolve({ id: opts.jobId });
-      }),
+      },
+    );
+    // Stand in for the BullMQ Queue: records what would be enqueued.
+    (service as unknown as { queue: unknown }).queue = {
+      add,
       close: jest.fn(),
     };
-    return { service, added, fake };
+    return { service, added, fake, add };
   }
 
   it('enqueues a minimal payload carrying only identifiers', async () => {
@@ -159,6 +226,29 @@ describe('AgentQueueService — producer', () => {
     expect(added[0].opts.jobId).toBe(added[1].opts.jobId);
   });
 
+  it('does not recreate a job whose stable ticket already settled', async () => {
+    const { service, added, fake } = build();
+    await service.enqueueInboundMessage({
+      messageId: 'msg-done',
+      conversationId: 'conv-1',
+      tenantId: 'tenant-1',
+    });
+    fake.store.set('agent-cursor:tenant-1:conv-1', '1');
+
+    const replay = await service.enqueueInboundMessage({
+      messageId: 'msg-done',
+      conversationId: 'conv-1',
+      tenantId: 'tenant-1',
+    });
+
+    expect(replay).toEqual({
+      jobId: 'inbound-message-msg-done',
+      seq: 1,
+      queued: false,
+    });
+    expect(added).toHaveLength(1);
+  });
+
   it('assigns increasing order tickets to successive messages of a conversation', async () => {
     const { service, added } = build();
     await service.enqueueInboundMessage({
@@ -189,7 +279,7 @@ describe('AgentQueueService — producer', () => {
     ).rejects.toBeInstanceOf(ServiceUnavailableException);
   });
 
-  it('propagates a Redis failure instead of pretending the job was queued', async () => {
+  it('turns a Redis failure into a controlled unavailable error', async () => {
     const fake = new FakeRedis();
     fake.failing = true;
     const { service } = build(fake);
@@ -199,6 +289,33 @@ describe('AgentQueueService — producer', () => {
         conversationId: 'c1',
         tenantId: 't1',
       }),
-    ).rejects.toThrow('redis down');
+    ).rejects.toBeInstanceOf(ServiceUnavailableException);
+  });
+
+  it('reuses the original sequence after queue.add fails', async () => {
+    const { service, add, added } = build();
+    add.mockRejectedValueOnce(new Error('bullmq down'));
+
+    await expect(
+      service.enqueueInboundMessage({
+        messageId: 'm1',
+        conversationId: 'c1',
+        tenantId: 't1',
+      }),
+    ).rejects.toBeInstanceOf(ServiceUnavailableException);
+
+    await service.enqueueInboundMessage({
+      messageId: 'm1',
+      conversationId: 'c1',
+      tenantId: 't1',
+    });
+    await service.enqueueInboundMessage({
+      messageId: 'm2',
+      conversationId: 'c1',
+      tenantId: 't1',
+    });
+
+    expect((added[0].data as { seq: number }).seq).toBe(1);
+    expect((added[1].data as { seq: number }).seq).toBe(2);
   });
 });

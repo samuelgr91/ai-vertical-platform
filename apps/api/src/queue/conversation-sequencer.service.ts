@@ -14,13 +14,15 @@ import { RedisService } from '../redis/redis.service';
  * concurrency of 1 would serialise unrelated conversations, so ordering is
  * enforced here instead.
  *
- * HOW. Two Redis keys per conversation:
+ * HOW. Two conversation keys plus one idempotent ticket per Message:
  *
  *   agent-seq:<tenant>:<conv>     ticket dispenser, INCR at enqueue time
  *   agent-cursor:<tenant>:<conv>  last ticket that finished processing
+ *   agent-ticket:<tenant>:<conv>:<message>  stable Message → ticket mapping
  *
- * The webhook takes a ticket while it still holds the HTTP request, so the
- * order of tickets matches the order Meta's deliveries were accepted. A
+ * The webhook takes an idempotent ticket while it still holds the HTTP
+ * request, so the order of tickets matches the order deliveries were
+ * accepted without creating a gap on redelivery. A
  * worker holding ticket N waits until the cursor reads N-1 before doing any
  * work. Tickets are per conversation, so different conversations — and
  * different tenants — never wait on each other.
@@ -37,8 +39,16 @@ export class ConversationSequencerService {
 
   constructor(private readonly redis: RedisService) {}
 
-  private ticketKey(tenantId: string, conversationId: string): string {
+  private sequenceKey(tenantId: string, conversationId: string): string {
     return `agent-seq:${tenantId}:${conversationId}`;
+  }
+
+  private ticketKey(
+    tenantId: string,
+    conversationId: string,
+    messageId: string,
+  ): string {
+    return `agent-ticket:${tenantId}:${conversationId}:${messageId}`;
   }
 
   private cursorKey(tenantId: string, conversationId: string): string {
@@ -46,12 +56,35 @@ export class ConversationSequencerService {
   }
 
   /**
-   * Reserve this message's place in line. Called from the HTTP request, so
-   * the sequence reflects acceptance order. INCR is atomic, so two
-   * simultaneous deliveries still get distinct, ordered tickets.
+   * Reserve this message's place in line.
+   *
+   * The reservation is idempotent by Message.id. If the process fails after
+   * persisting the Message but before BullMQ confirms the enqueue, Meta's
+   * redelivery reuses the original position instead of leaving a gap.
    */
-  async takeTicket(tenantId: string, conversationId: string): Promise<number> {
-    return this.redis.getClient().incr(this.ticketKey(tenantId, conversationId));
+  async takeTicket(
+    tenantId: string,
+    conversationId: string,
+    messageId: string,
+  ): Promise<{ seq: number; settled: boolean }> {
+    const result = (await this.redis.getClient().eval(
+      `
+        local ticket = redis.call('GET', KEYS[1])
+        if not ticket then
+          ticket = redis.call('INCR', KEYS[2])
+          redis.call('SET', KEYS[1], ticket)
+        end
+        local cursor = tonumber(redis.call('GET', KEYS[3]) or '0')
+        return { tonumber(ticket), cursor }
+      `,
+      3,
+      this.ticketKey(tenantId, conversationId, messageId),
+      this.sequenceKey(tenantId, conversationId),
+      this.cursorKey(tenantId, conversationId),
+    )) as [number, number];
+
+    const seq = Number(result[0]);
+    return { seq, settled: Number(result[1]) >= seq };
   }
 
   /**
@@ -89,6 +122,23 @@ export class ConversationSequencerService {
     }
   }
 
+  /** Resolve persisted ordering tickets in one Redis round-trip. */
+  async getTickets(
+    tenantId: string,
+    conversationId: string,
+    messageIds: string[],
+  ): Promise<(number | null)[]> {
+    if (messageIds.length === 0) return [];
+    const values = await this.redis
+      .getClient()
+      .mget(
+        ...messageIds.map((messageId) =>
+          this.ticketKey(tenantId, conversationId, messageId),
+        ),
+      );
+    return values.map((value) => (value === null ? null : Number(value)));
+  }
+
   /**
    * Mark this ticket as settled so the next one may start.
    *
@@ -101,10 +151,19 @@ export class ConversationSequencerService {
     conversationId: string,
     seq: number,
   ): Promise<void> {
-    const key = this.cursorKey(tenantId, conversationId);
-    const client = this.redis.getClient();
-    const raw = await client.get(key);
-    const cursor = raw ? Number(raw) : 0;
-    if (seq > cursor) await client.set(key, String(seq));
+    await this.redis.getClient().eval(
+      `
+        local cursor = tonumber(redis.call('GET', KEYS[1]) or '0')
+        local candidate = tonumber(ARGV[1])
+        if candidate > cursor then
+          redis.call('SET', KEYS[1], candidate)
+          return candidate
+        end
+        return cursor
+      `,
+      1,
+      this.cursorKey(tenantId, conversationId),
+      String(seq),
+    );
   }
 }

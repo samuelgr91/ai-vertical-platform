@@ -1,11 +1,16 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { AiServiceService, ReceptionistReply } from '../ai-service/ai-service.service';
+import {
+  AiServiceService,
+  ReceptionistReply,
+} from '../ai-service/ai-service.service';
 import { ConversationLockService } from '../redis/conversation-lock.service';
 
 export interface AgentRunRequest {
   tenantId: string;
   conversationId: string;
   contactId: string;
+  /** Defaults to HEALTHCARE for existing dashboard callers. */
+  vertical?: string;
   message: string;
   history: { role: string; content: string }[];
   /**
@@ -47,15 +52,25 @@ export class ConversationAgentRunnerService {
     const outcome = await this.locks.withLock(
       req.tenantId,
       req.conversationId,
-      async (handle) =>
-        this.aiService.callReceptionist(
+      async (handle) => {
+        if (req.vertical === 'EDUCATION') {
+          return this.aiService.callTutor(
+            req.message,
+            req.contactId,
+            req.tenantId,
+            req.conversationId,
+            req.history,
+          );
+        }
+        return this.aiService.callReceptionist(
           req.message,
           req.contactId,
           req.tenantId,
           req.conversationId,
           req.history,
           { requestId: req.requestId, lockToken: handle.token },
-        ),
+        );
+      },
     );
 
     if (!outcome.acquired) {

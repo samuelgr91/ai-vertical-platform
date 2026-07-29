@@ -16,9 +16,12 @@
  * Run: pnpm --filter api test:integration
  */
 import { ConfigService } from '@nestjs/config';
+import { INestApplication } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
 import { randomUUID } from 'node:crypto';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { Queue, Worker } from 'bullmq';
+import request from 'supertest';
 import { PrismaClient } from '../src/generated/prisma/client';
 import { AgentQueueService } from '../src/queue/agent-queue.service';
 import { ConversationSequencerService } from '../src/queue/conversation-sequencer.service';
@@ -30,7 +33,13 @@ import {
 import { RedisService } from '../src/redis/redis.service';
 import type { ConversationAgentRunnerService } from '../src/conversations/conversation-agent-runner.service';
 import type { PrismaService } from '../src/prisma/prisma.service';
+import type { WhatsAppInboundAudioService } from '../src/whatsapp/whatsapp-inbound-audio.service';
 import type { WhatsAppSenderService } from '../src/whatsapp/whatsapp-sender.service';
+import { WebhooksController } from '../src/webhooks/webhooks.controller';
+import {
+  WebhookEnqueueError,
+  WebhooksService,
+} from '../src/webhooks/webhooks.service';
 
 const DATABASE_URL = process.env.DATABASE_URL;
 const QUEUE = `p4-test-${randomUUID().slice(0, 8)}`;
@@ -44,7 +53,12 @@ function makeConfig(overrides: Record<string, string> = {}): ConfigService {
 
 /** Agent stub whose completion the test controls. */
 class ControllableRunner {
-  calls: { conversationId: string; requestId: string; at: number }[] = [];
+  calls: {
+    conversationId: string;
+    requestId: string;
+    history: { role: string; content: string }[];
+    at: number;
+  }[] = [];
   finished: string[] = [];
   private gate: Promise<void> = Promise.resolve();
   private release: (() => void) | null = null;
@@ -61,19 +75,30 @@ class ControllableRunner {
     this.gate = Promise.resolve();
   }
 
-  run = jest.fn(async (req: { conversationId: string; requestId: string }) => {
-    this.calls.push({ ...req, at: Date.now() });
-    await this.gate;
-    this.finished.push(req.requestId);
-    return {
-      status: 'ok' as const,
-      reply: {
-        reply: `resposta para ${req.requestId}`,
-        needsHandoff: false,
-        handoffReason: null,
-      },
-    };
-  });
+  run = jest.fn(
+    async (req: {
+      conversationId: string;
+      requestId: string;
+      history: { role: string; content: string }[];
+    }) => {
+      this.calls.push({
+        conversationId: req.conversationId,
+        requestId: req.requestId,
+        history: req.history,
+        at: Date.now(),
+      });
+      await this.gate;
+      this.finished.push(req.requestId);
+      return {
+        status: 'ok' as const,
+        reply: {
+          reply: `resposta para ${req.requestId}`,
+          needsHandoff: false,
+          handoffReason: null,
+        },
+      };
+    },
+  );
 }
 
 describe('Point 4 — webhook queue with real Postgres + Redis', () => {
@@ -81,10 +106,12 @@ describe('Point 4 — webhook queue with real Postgres + Redis', () => {
   let redis: RedisService;
   let sequencer: ConversationSequencerService;
   let queueService: AgentQueueService;
-  let inspectQueue: Queue;
+  let inspectQueue: Queue<InboundMessageJob>;
 
   let tenantId: string;
+  let tenantSlug: string;
   let contactId: string;
+  let contactPhone: string;
   let conversationId: string;
 
   beforeAll(async () => {
@@ -122,11 +149,25 @@ describe('Point 4 — webhook queue with real Postgres + Redis', () => {
 
     const suffix = randomUUID().slice(0, 8);
     const tenant = await prisma.tenant.create({
-      data: { name: `p4-${suffix}`, slug: `p4-${suffix}`, vertical: 'HEALTHCARE' },
+      data: {
+        name: `p4-${suffix}`,
+        slug: `p4-${suffix}`,
+        vertical: 'HEALTHCARE',
+        metadata: {
+          whatsappConfig: {
+            enabled: true,
+            phoneNumberId: 'test-phone-id',
+            apiToken: 'test-token',
+            verifyToken: 'test-verify',
+          },
+        },
+      },
     });
     tenantId = tenant.id;
+    tenantSlug = tenant.slug;
+    contactPhone = `5531${suffix}`;
     const contact = await prisma.contact.create({
-      data: { tenantId, name: 'Paciente', phone: `5531${suffix}` },
+      data: { tenantId, name: 'Paciente', phone: contactPhone },
     });
     contactId = contact.id;
     const conv = await prisma.conversation.create({
@@ -146,7 +187,41 @@ describe('Point 4 — webhook queue with real Postgres + Redis', () => {
     });
   }
 
-  function buildProcessor(runner: ControllableRunner, sender?: { sendText: jest.Mock }) {
+  function webhookPayload(externalId: string, content: string) {
+    return {
+      entry: [
+        {
+          changes: [
+            {
+              value: {
+                contacts: [{ profile: { name: 'Paciente' } }],
+                messages: [
+                  {
+                    id: externalId,
+                    from: contactPhone,
+                    type: 'text',
+                    text: { body: content },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    };
+  }
+
+  function buildWebhooks(): WebhooksService {
+    return new WebhooksService(
+      prisma as unknown as PrismaService,
+      queueService,
+    );
+  }
+
+  function buildProcessor(
+    runner: ControllableRunner,
+    sender?: { sendText: jest.Mock },
+  ) {
     return new InboundMessageProcessor(
       prisma as unknown as PrismaService,
       runner as unknown as ConversationAgentRunnerService,
@@ -154,6 +229,9 @@ describe('Point 4 — webhook queue with real Postgres + Redis', () => {
       (sender ?? {
         sendText: jest.fn().mockResolvedValue(true),
       }) as unknown as WhatsAppSenderService,
+      {
+        transcribe: jest.fn().mockResolvedValue('áudio transcrito'),
+      } as unknown as WhatsAppInboundAudioService,
       makeConfig({ AGENT_ORDER_WAIT_MS: '15000' }),
     );
   }
@@ -210,13 +288,141 @@ describe('Point 4 — webhook queue with real Postgres + Redis', () => {
       tenantId,
     });
 
-    const waiting = await inspectQueue.getJobs(['waiting', 'delayed', 'active']);
+    const waiting = await inspectQueue.getJobs([
+      'waiting',
+      'delayed',
+      'active',
+    ]);
     const mine = waiting.filter((j) => j.data.messageId === msg.id);
     expect(mine).toHaveLength(1);
     expect(mine[0].id).toBe(inboundMessageJobId(msg.id));
   });
 
   // ── The whole point: the request does not wait for the agent ──────────
+
+  it('two simultaneous deliveries of one externalId create one Message and one job', async () => {
+    const webhooks = buildWebhooks();
+    const externalId = `wamid-${randomUUID()}`;
+
+    await Promise.all([
+      webhooks.handleWhatsAppMessage(
+        tenantSlug,
+        webhookPayload(externalId, 'mensagem duplicada'),
+      ),
+      webhooks.handleWhatsAppMessage(
+        tenantSlug,
+        webhookPayload(externalId, 'mensagem duplicada'),
+      ),
+    ]);
+
+    const messages = await prisma.message.findMany({
+      where: { externalId },
+      select: { id: true },
+    });
+    expect(messages).toHaveLength(1);
+
+    const jobs = await inspectQueue.getJobs(['waiting', 'active', 'delayed']);
+    expect(
+      jobs.filter((job) => job.data.messageId === messages[0].id),
+    ).toHaveLength(1);
+  });
+
+  it('reuses the original ticket after enqueue failure and preserves A then B', async () => {
+    const webhooks = buildWebhooks();
+    const add = jest.spyOn(inspectQueue, 'add');
+    add.mockRejectedValueOnce(new Error('simulated BullMQ failure'));
+    const firstExternalId = `wamid-a-${randomUUID()}`;
+    const secondExternalId = `wamid-b-${randomUUID()}`;
+
+    try {
+      await expect(
+        webhooks.handleWhatsAppMessage(
+          tenantSlug,
+          webhookPayload(firstExternalId, 'A'),
+        ),
+      ).rejects.toBeInstanceOf(WebhookEnqueueError);
+      expect(
+        await prisma.message.count({ where: { externalId: firstExternalId } }),
+      ).toBe(1);
+
+      await webhooks.handleWhatsAppMessage(
+        tenantSlug,
+        webhookPayload(firstExternalId, 'A'),
+      );
+      await webhooks.handleWhatsAppMessage(
+        tenantSlug,
+        webhookPayload(secondExternalId, 'B'),
+      );
+
+      const inbound = await prisma.message.findMany({
+        where: { externalId: { in: [firstExternalId, secondExternalId] } },
+        orderBy: { createdAt: 'asc' },
+        select: { id: true },
+      });
+      const jobs = await inspectQueue.getJobs(['waiting', 'active', 'delayed']);
+      const firstJob = jobs.find((job) => job.data.messageId === inbound[0].id);
+      const secondJob = jobs.find(
+        (job) => job.data.messageId === inbound[1].id,
+      );
+      expect(firstJob?.data.seq).toBe(1);
+      expect(secondJob?.data.seq).toBe(2);
+
+      const runner = new ControllableRunner();
+      const worker = startWorker(buildProcessor(runner), 4);
+      try {
+        await waitUntil(
+          async () =>
+            (await prisma.message.count({
+              where: { conversationId, senderType: 'AGENT' },
+            })) === 2,
+          20_000,
+        );
+        expect(runner.finished).toEqual(inbound.map((message) => message.id));
+      } finally {
+        await worker.close();
+      }
+    } finally {
+      add.mockRestore();
+    }
+  });
+
+  it('POST webhook returns while the worker agent is still blocked', async () => {
+    const runner = new ControllableRunner();
+    runner.block();
+    const worker = startWorker(buildProcessor(runner));
+    const module = await Test.createTestingModule({
+      controllers: [WebhooksController],
+      providers: [{ provide: WebhooksService, useValue: buildWebhooks() }],
+    }).compile();
+    const app: INestApplication = module.createNestApplication();
+    await app.init();
+
+    try {
+      const externalId = `wamid-http-${randomUUID()}`;
+      // Nest's platform-agnostic getHttpServer() is intentionally typed as any.
+      // eslint-disable-next-line @typescript-eslint/no-unsafe-argument
+      await request(app.getHttpServer())
+        .post(`/webhooks/whatsapp/${tenantSlug}`)
+        .send(webhookPayload(externalId, 'quero marcar'))
+        .expect(200, { ok: true });
+
+      await waitUntil(() => runner.calls.length === 1, 10_000);
+      expect(runner.finished).toHaveLength(0);
+
+      runner.open();
+      await waitUntil(
+        async () =>
+          (await prisma.message.count({
+            where: { conversationId, senderType: 'AGENT' },
+          })) === 1,
+        10_000,
+      );
+    } finally {
+      runner.open();
+      await worker.close();
+      await app.close();
+    }
+  });
 
   it('the enqueue returns while the agent is still blocked', async () => {
     const runner = new ControllableRunner();
@@ -259,6 +465,49 @@ describe('Point 4 — webhook queue with real Postgres + Redis', () => {
     }
   });
 
+  it('POST webhook returns 503 on enqueue failure and redelivery reuses the Message', async () => {
+    const add = jest.spyOn(inspectQueue, 'add');
+    add.mockRejectedValueOnce(new Error('simulated BullMQ failure'));
+    const module = await Test.createTestingModule({
+      controllers: [WebhooksController],
+      providers: [{ provide: WebhooksService, useValue: buildWebhooks() }],
+    }).compile();
+    const app: INestApplication = module.createNestApplication();
+    await app.init();
+    const externalId = `wamid-http-retry-${randomUUID()}`;
+
+    try {
+      // Nest's platform-agnostic getHttpServer() is intentionally typed as any.
+      // eslint-disable-next-line @typescript-eslint/no-unsafe-argument
+      await request(app.getHttpServer())
+        .post(`/webhooks/whatsapp/${tenantSlug}`)
+        .send(webhookPayload(externalId, 'quero marcar'))
+        .expect(503);
+
+      expect(await prisma.message.count({ where: { externalId } })).toBe(1);
+
+      // The same Meta delivery retries the same Message and stable jobId.
+      // eslint-disable-next-line @typescript-eslint/no-unsafe-argument
+      await request(app.getHttpServer())
+        .post(`/webhooks/whatsapp/${tenantSlug}`)
+        .send(webhookPayload(externalId, 'quero marcar'))
+        .expect(200, { ok: true });
+
+      const messages = await prisma.message.findMany({
+        where: { externalId },
+        select: { id: true },
+      });
+      expect(messages).toHaveLength(1);
+      const jobs = await inspectQueue.getJobs(['waiting', 'active', 'delayed']);
+      expect(
+        jobs.filter((job) => job.data.messageId === messages[0].id),
+      ).toHaveLength(1);
+    } finally {
+      add.mockRestore();
+      await app.close();
+    }
+  });
+
   // ── Ordering and parallelism ──────────────────────────────────────────
 
   it('processes two messages of one conversation in order, without overlap', async () => {
@@ -293,6 +542,18 @@ describe('Point 4 — webhook queue with real Postgres + Redis', () => {
         first.id,
         second.id,
       ]);
+      expect(
+        runner.calls[0].history.some((item) => item.content === 'segunda'),
+      ).toBe(false);
+      expect(runner.calls[1].history).toEqual(
+        expect.arrayContaining([
+          { role: 'user', content: 'primeira' },
+          {
+            role: 'assistant',
+            content: `resposta para ${first.id}`,
+          },
+        ]),
+      );
     } finally {
       await worker.close();
     }
@@ -341,19 +602,31 @@ describe('Point 4 — webhook queue with real Postgres + Redis', () => {
 
     const suffix = randomUUID().slice(0, 8);
     const tenant2 = await prisma.tenant.create({
-      data: { name: `p4b-${suffix}`, slug: `p4b-${suffix}`, vertical: 'HEALTHCARE' },
+      data: {
+        name: `p4b-${suffix}`,
+        slug: `p4b-${suffix}`,
+        vertical: 'HEALTHCARE',
+      },
     });
     try {
       const contact2 = await prisma.contact.create({
         data: { tenantId: tenant2.id, name: 'Outro', phone: `5541${suffix}` },
       });
       const conv2 = await prisma.conversation.create({
-        data: { tenantId: tenant2.id, contactId: contact2.id, channel: 'WHATSAPP' },
+        data: {
+          tenantId: tenant2.id,
+          contactId: contact2.id,
+          channel: 'WHATSAPP',
+        },
       });
 
       const a = await storeInbound('tenant 1');
       const b = await prisma.message.create({
-        data: { conversationId: conv2.id, senderType: 'CONTACT', content: 'tenant 2' },
+        data: {
+          conversationId: conv2.id,
+          senderType: 'CONTACT',
+          content: 'tenant 2',
+        },
         select: { id: true },
       });
 
@@ -424,7 +697,13 @@ describe('Point 4 — webhook queue with real Postgres + Redis', () => {
     const runner = new ControllableRunner();
     const worker = startWorker(buildProcessor(runner));
     try {
-      await waitUntil(() => runner.finished.length === 1, 15_000);
+      await waitUntil(
+        async () =>
+          (await prisma.message.count({
+            where: { conversationId, senderType: 'AGENT' },
+          })) === 1,
+        15_000,
+      );
       const replies = await prisma.message.findMany({
         where: { conversationId, senderType: 'AGENT' },
       });
@@ -437,7 +716,9 @@ describe('Point 4 — webhook queue with real Postgres + Redis', () => {
 
   it('a lost lock fails the job and sends nothing', async () => {
     const runner = new ControllableRunner();
-    runner.run = jest.fn(async () => ({ status: 'lock_lost' as const }));
+    runner.run = jest.fn(() =>
+      Promise.resolve({ status: 'lock_lost' as const }),
+    );
     const sender = { sendText: jest.fn().mockResolvedValue(true) };
     const worker = startWorker(buildProcessor(runner, sender));
 

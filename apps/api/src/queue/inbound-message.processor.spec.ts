@@ -1,9 +1,12 @@
+/* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-call, @typescript-eslint/unbound-method */
 import { ConfigService } from '@nestjs/config';
 import { InboundMessageProcessor } from './inbound-message.processor';
 import { ConversationSequencerService } from './conversation-sequencer.service';
 import type { ConversationAgentRunnerService } from '../conversations/conversation-agent-runner.service';
 import type { PrismaService } from '../prisma/prisma.service';
+import type { WhatsAppInboundAudioService } from '../whatsapp/whatsapp-inbound-audio.service';
 import type { WhatsAppSenderService } from '../whatsapp/whatsapp-sender.service';
+import type { InboundMessageJob } from './agent-queue.constants';
 
 const TENANT = 'tenant-1';
 const CONV = 'conv-1';
@@ -14,6 +17,8 @@ function buildPrisma(overrides: Record<string, unknown> = {}) {
   const messageRow = {
     id: MSG,
     content: 'quero marcar uma consulta',
+    metadata: null,
+    createdAt: new Date('2026-07-28T12:00:00.000Z'),
     conversationId: CONV,
     senderType: 'CONTACT',
     ...(overrides.message as object),
@@ -38,16 +43,19 @@ function buildPrisma(overrides: Record<string, unknown> = {}) {
   };
   return {
     message: {
-      findUnique: jest.fn().mockResolvedValue(
-        overrides.message === null ? null : messageRow,
-      ),
+      findUnique: jest
+        .fn()
+        .mockResolvedValue(overrides.message === null ? null : messageRow),
       findMany: jest.fn().mockResolvedValue([]),
       create: jest.fn().mockResolvedValue({ id: 'agent-msg' }),
+      update: jest.fn().mockResolvedValue({}),
     },
     conversation: {
-      findUnique: jest.fn().mockResolvedValue(
-        overrides.conversation === null ? null : conversationRow,
-      ),
+      findUnique: jest
+        .fn()
+        .mockResolvedValue(
+          overrides.conversation === null ? null : conversationRow,
+        ),
       update: jest.fn().mockResolvedValue({}),
     },
   } as unknown as PrismaService & Record<string, any>;
@@ -66,9 +74,14 @@ function buildRunner(
 
 function buildSequencer() {
   return {
+    getTickets: jest.fn(
+      (_tenantId: string, _conversationId: string, messageIds: string[]) =>
+        Promise.resolve(messageIds.map((id) => (id === MSG ? 1 : null))),
+    ),
     waitForTurn: jest.fn().mockResolvedValue(true),
     complete: jest.fn().mockResolvedValue(undefined),
   } as unknown as ConversationSequencerService & {
+    getTickets: jest.Mock;
     waitForTurn: jest.Mock;
     complete: jest.Mock;
   };
@@ -80,18 +93,24 @@ function buildSender() {
   } as unknown as WhatsAppSenderService & { sendText: jest.Mock };
 }
 
+function buildAudio() {
+  return {
+    transcribe: jest.fn().mockResolvedValue('áudio transcrito'),
+  } as unknown as WhatsAppInboundAudioService & { transcribe: jest.Mock };
+}
+
 const config = {
   get: (_k: string, fallback?: string) => fallback,
 } as unknown as ConfigService;
 
-function job(overrides: Partial<Record<string, unknown>> = {}) {
+function job(overrides: Partial<InboundMessageJob> = {}): InboundMessageJob {
   return {
     messageId: MSG,
     conversationId: CONV,
     tenantId: TENANT,
     seq: 1,
     ...overrides,
-  } as { messageId: string; conversationId: string; tenantId: string; seq: number };
+  };
 }
 
 describe('InboundMessageProcessor', () => {
@@ -103,6 +122,7 @@ describe('InboundMessageProcessor', () => {
       runner,
       buildSequencer(),
       buildSender(),
+      buildAudio(),
       config,
     );
 
@@ -123,6 +143,7 @@ describe('InboundMessageProcessor', () => {
       runner,
       buildSequencer(),
       buildSender(),
+      buildAudio(),
       config,
     );
 
@@ -134,6 +155,7 @@ describe('InboundMessageProcessor', () => {
         tenantId: TENANT,
         conversationId: CONV,
         contactId: CONTACT,
+        vertical: 'HEALTHCARE',
         requestId: MSG,
       }),
     );
@@ -146,6 +168,7 @@ describe('InboundMessageProcessor', () => {
       buildRunner(),
       buildSequencer(),
       buildSender(),
+      buildAudio(),
       config,
     );
 
@@ -161,11 +184,29 @@ describe('InboundMessageProcessor', () => {
       buildRunner(),
       buildSequencer(),
       buildSender(),
+      buildAudio(),
       config,
     );
     await expect(
       p.process(job({ conversationId: 'conv-alheia' })),
     ).rejects.toThrow(/não pertence à conversa/);
+  });
+
+  it('rejects a forged sequence that differs from the official Redis ticket', async () => {
+    const sequencer = buildSequencer();
+    sequencer.getTickets.mockResolvedValueOnce([2]);
+    const runner = buildRunner();
+    const p = new InboundMessageProcessor(
+      buildPrisma(),
+      runner,
+      sequencer,
+      buildSender(),
+      buildAudio(),
+      config,
+    );
+
+    await expect(p.process(job({ seq: 99 }))).rejects.toThrow(/ticket oficial/);
+    expect(runner.run).not.toHaveBeenCalled();
   });
 
   it('rejects a job whose message no longer exists', async () => {
@@ -174,6 +215,7 @@ describe('InboundMessageProcessor', () => {
       buildRunner(),
       buildSequencer(),
       buildSender(),
+      buildAudio(),
       config,
     );
     await expect(p.process(job())).rejects.toThrow(/não existe/);
@@ -187,6 +229,7 @@ describe('InboundMessageProcessor', () => {
       buildRunner(),
       buildSequencer(),
       sender,
+      buildAudio(),
       config,
     );
 
@@ -205,12 +248,14 @@ describe('InboundMessageProcessor', () => {
 
   it('waits for its turn before doing any work', async () => {
     const sequencer = buildSequencer();
+    sequencer.getTickets.mockResolvedValueOnce([7]);
     const runner = buildRunner();
     const p = new InboundMessageProcessor(
       buildPrisma(),
       runner,
       sequencer,
       buildSender(),
+      buildAudio(),
       config,
     );
 
@@ -229,6 +274,7 @@ describe('InboundMessageProcessor', () => {
 
   it('fails rather than running out of order when its turn never comes', async () => {
     const sequencer = buildSequencer();
+    sequencer.getTickets.mockResolvedValueOnce([4]);
     sequencer.waitForTurn.mockResolvedValue(false);
     const runner = buildRunner();
     const p = new InboundMessageProcessor(
@@ -236,6 +282,7 @@ describe('InboundMessageProcessor', () => {
       runner,
       sequencer,
       buildSender(),
+      buildAudio(),
       config,
     );
 
@@ -251,6 +298,7 @@ describe('InboundMessageProcessor', () => {
       buildRunner({ status: 'lock_lost' }),
       buildSequencer(),
       sender,
+      buildAudio(),
       config,
     );
 
@@ -276,6 +324,7 @@ describe('InboundMessageProcessor', () => {
       buildRunner({ status: 'lock_unavailable' }),
       buildSequencer(),
       sender,
+      buildAudio(),
       config,
     );
 
@@ -285,11 +334,13 @@ describe('InboundMessageProcessor', () => {
 
   it('always advances the cursor, even when the turn fails', async () => {
     const sequencer = buildSequencer();
+    sequencer.getTickets.mockResolvedValueOnce([3]);
     const p = new InboundMessageProcessor(
       buildPrisma(),
       buildRunner({ status: 'lock_lost' }),
       sequencer,
       buildSender(),
+      buildAudio(),
       config,
     );
 
@@ -315,6 +366,7 @@ describe('InboundMessageProcessor', () => {
       buildRunner(),
       buildSequencer(),
       sender,
+      buildAudio(),
       config,
     );
 
@@ -326,22 +378,150 @@ describe('InboundMessageProcessor', () => {
     expect(sender.sendText).not.toHaveBeenCalled();
   });
 
-  it('excludes the message being processed from the history it builds', async () => {
+  it('builds history only from messages that precede the current one', async () => {
     const prisma = buildPrisma();
+    prisma.message.findMany.mockResolvedValue([
+      {
+        id: 'agent-reply-to-previous',
+        senderType: 'AGENT',
+        content: 'resposta anterior',
+        createdAt: new Date('2026-07-28T12:00:02.000Z'),
+      },
+      {
+        id: 'future-contact',
+        senderType: 'CONTACT',
+        content: 'mensagem futura',
+        createdAt: new Date('2026-07-28T12:00:01.000Z'),
+      },
+      {
+        id: 'previous-contact',
+        senderType: 'CONTACT',
+        content: 'mensagem anterior',
+        createdAt: new Date('2026-07-28T11:59:59.000Z'),
+      },
+    ]);
+    const sequencer = buildSequencer();
+    sequencer.getTickets
+      .mockResolvedValueOnce([2])
+      .mockResolvedValueOnce([3, 1]);
+    const runner = buildRunner();
     const p = new InboundMessageProcessor(
       prisma,
-      buildRunner(),
-      buildSequencer(),
+      runner,
+      sequencer,
       buildSender(),
+      buildAudio(),
       config,
     );
 
-    await p.process(job());
+    await p.process(job({ seq: 2 }));
 
     expect(prisma.message.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: { conversationId: CONV, id: { not: MSG } },
       }),
     );
+    expect(runner.run).toHaveBeenCalledWith(
+      expect.objectContaining({
+        history: [
+          { role: 'user', content: 'mensagem anterior' },
+          { role: 'assistant', content: 'resposta anterior' },
+        ],
+      }),
+    );
+  });
+
+  it('transcribes stored audio in the worker before calling the runner', async () => {
+    const prisma = buildPrisma({
+      message: {
+        metadata: {
+          messageType: 'audio',
+          mediaId: 'media-1',
+          transcriptionPending: true,
+        },
+      },
+    });
+    const runner = buildRunner();
+    const audio = buildAudio();
+    const p = new InboundMessageProcessor(
+      prisma,
+      runner,
+      buildSequencer(),
+      buildSender(),
+      audio,
+      config,
+    );
+
+    await p.process(job());
+
+    expect(audio.transcribe).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mediaId: 'media-1',
+        tenantId: TENANT,
+        contactId: CONTACT,
+        analyzeAccent: false,
+      }),
+    );
+    expect(prisma.message.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: MSG },
+        data: expect.objectContaining({ content: 'áudio transcrito' }),
+      }),
+    );
+    expect(runner.run).toHaveBeenCalledWith(
+      expect.objectContaining({ message: 'áudio transcrito' }),
+    );
+  });
+
+  it('routes EDUCATION through the shared runner without using healthcare implicitly', async () => {
+    const prisma = buildPrisma({
+      conversation: {
+        id: CONV,
+        tenantId: TENANT,
+        contactId: CONTACT,
+        contact: { id: CONTACT, phone: '5531999999999' },
+        tenant: {
+          id: TENANT,
+          vertical: 'EDUCATION',
+          metadata: {
+            whatsappConfig: {
+              enabled: true,
+              phoneNumberId: 'pnid',
+              apiToken: 'token',
+            },
+          },
+        },
+      },
+    });
+    const runner = buildRunner();
+    const p = new InboundMessageProcessor(
+      prisma,
+      runner,
+      buildSequencer(),
+      buildSender(),
+      buildAudio(),
+      config,
+    );
+
+    await p.process(job());
+
+    expect(runner.run).toHaveBeenCalledWith(
+      expect.objectContaining({ vertical: 'EDUCATION' }),
+    );
+  });
+
+  it('fails the job when WhatsApp reports that delivery failed', async () => {
+    const sender = buildSender();
+    sender.sendText.mockResolvedValue(false);
+    const p = new InboundMessageProcessor(
+      buildPrisma(),
+      buildRunner(),
+      buildSequencer(),
+      sender,
+      buildAudio(),
+      config,
+    );
+
+    await expect(p.process(job())).rejects.toThrow(/envio falhou/);
   });
 });

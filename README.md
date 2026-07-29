@@ -54,6 +54,12 @@ Every node in the agent graph is inspectable — no hidden context, no LLM free-
                 └─────────────────────┘
 ```
 
+WhatsApp ingress is asynchronous: the API persists and deduplicates the
+inbound `Message`, confirms a BullMQ enqueue in Redis and returns to Meta. A
+separate NestJS worker reloads the authoritative rows from PostgreSQL, keeps
+FIFO order per conversation, runs the agent under the distributed lock and
+persists/sends the reply. API replicas never start consumers implicitly.
+
 ## Repository layout
 
 | Path | Stack | Purpose |
@@ -97,8 +103,9 @@ pnpm --filter api prisma:generate
 pnpm --filter api prisma:migrate
 pnpm --filter api prisma:seed
 
-# 6. Start backend + frontend
+# 6. Start backend, queue worker and frontend (separate terminals)
 pnpm --filter api start:dev   # http://localhost:3000/api
+pnpm --filter api start:worker:dev
 pnpm --filter web dev          # http://localhost:5173
 ```
 
@@ -164,14 +171,14 @@ pnpm --filter api test
 #    LLM classifier scripted; includes the progressive-flow suite)
 cd apps/ai-service && python -m pytest
 
-# 3. Concurrency integration (REAL Postgres + REAL Redis, no external calls).
-#    Proves optimistic locking, idempotency and the lock — mocks cannot.
+# 3. Concurrency + queue integration (REAL Postgres + REAL Redis).
+#    Proves CAS/idempotency/lock plus producer, worker, dedup and FIFO ordering.
 docker compose up -d postgres redis
 pnpm --filter api prisma:migrate
 pnpm --filter api test:integration
 
-# 4. Live E2E suites (require: docker compose up -d, the API running on
-#    :3000, seeded fixtures and a real OPENAI_API_KEY in .env)
+# 4. Live E2E suites (require: docker compose up -d, API + worker running,
+#    seeded fixtures and a real OPENAI_API_KEY in .env)
 cd apps/ai-service
 python tests/test_agent_e2e.py                  # 45 adversarial scenarios
 python tests/test_pending_action_persistence.py # 8 persistence scenarios
