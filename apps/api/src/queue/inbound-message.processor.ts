@@ -125,6 +125,7 @@ export class InboundMessageProcessor {
           content: outcome.reply.reply,
           needsHandoff: outcome.reply.needsHandoff,
           handoffReason: outcome.reply.handoffReason,
+          safetyDecision: outcome.reply.safetyDecision ?? null,
         });
       }
 

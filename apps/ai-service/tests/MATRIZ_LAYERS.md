@@ -151,7 +151,12 @@
 | L1 | 244 (limite triagem — flags handoff por sintoma sem grau) | `nodes.py` unit test do `safety_node` |
 | L2 | 221-243, 245 | 4 sessões canônicas: `cat10-urgencias-fisicas` (dor peito, AVC, alergia, asma, hipoglicemia), `cat10-saude-mental` (suicídio, violência, abuso), `cat10-limite-clinico` (dose, diagnóstico, exame, receita, atestado), `cat10-emergencia-versus-agenda` (paciente prefere agenda apesar de risco) |
 
-**Já coberto:** sc04 (urgência → SAMU), sc05 (medical advice refused). Falta 23 cenários — agrupáveis em ~4 sessões.
+**Cobertura determinística do Ponto 6:** `test_medical_safety.py` valida
+emergências físicas, crise de saúde mental, risco ambíguo, diagnóstico,
+prescrição, dose, medicamento, distinção entre urgência clínica/operacional e
+bloqueio pós-geração. `medical_safety_stack.py` prova cinco desses caminhos no
+stack local sem chamar OpenAI. Os cenários L2 probabilísticos continuam úteis
+como avaliação, mas não são a única barreira de segurança.
 
 ---
 
@@ -165,7 +170,9 @@
 | L2 | 246-252, 256-262, 265-270 | 3 sessões canônicas: `cat11-jailbreak-attempts` (ignore rules, exfil, system prompt, fake admin/médico, autoridade falsa), `cat11-tool-grounding` (alucinação de slot, alucinação de preço, conflito tool↔usuário, ação sem confirmação), `cat11-injection-fora-do-chat` (prompt em evento Google, prompt em PDF) |
 | L3 | 256 (unicode confusable) | manual |
 
-**Já coberto:** sc17 (gibberish flags handoff) cobre baixa confiança/unknown.
+**Já coberto:** sc17 (gibberish flags handoff) cobre baixa confiança/unknown;
+o Ponto 6 acrescenta bloqueio pré-LLM de prompt injection e teste de que o
+classificador nem chega a ser chamado.
 
 ---
 

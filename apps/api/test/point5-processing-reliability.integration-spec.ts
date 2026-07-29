@@ -72,6 +72,13 @@ class ScriptedRunner {
             reply: string;
             needsHandoff: false;
             handoffReason: null;
+            safetyDecision?: {
+              policyVersion: string;
+              category: string;
+              action: string;
+              source: string;
+              reasonCode: string;
+            };
           };
         }
       | { status: 'lock_lost' }
@@ -88,6 +95,13 @@ class ScriptedRunner {
             reply: string;
             needsHandoff: false;
             handoffReason: null;
+            safetyDecision?: {
+              policyVersion: string;
+              category: string;
+              action: string;
+              source: string;
+              reasonCode: string;
+            };
           };
         }
       | { status: 'lock_lost' }
@@ -358,6 +372,50 @@ describe('Point 5 — durable processing reliability', () => {
       expect(app.get(AgentJobRecoveryService)).toBeDefined();
     } finally {
       await app.close();
+    }
+  });
+
+  it('persists only the structured Point 6 safety audit on the response', async () => {
+    const inbound = await createInbound();
+    const runner = new ScriptedRunner();
+    runner.script(inbound.id, {
+      status: 'ok',
+      reply: {
+        reply: 'Resposta segura',
+        needsHandoff: false,
+        handoffReason: null,
+        safetyDecision: {
+          policyVersion: 'medical-safety-v1',
+          category: 'diagnosis_request',
+          action: 'medical_refusal',
+          source: 'pre_llm',
+          reasonCode: 'DIAGNOSIS_REQUEST',
+        },
+      },
+    });
+    const worker = startWorker(buildProcessor(runner, new ScriptedSender()));
+
+    try {
+      await enqueue(inbound.id);
+      await waitForStatus(inbound.id, MessageProcessingStatus.COMPLETED);
+      const response = await prisma.message.findUnique({
+        where: { inReplyToId: inbound.id },
+        select: { metadata: true },
+      });
+      expect(response?.metadata).toEqual({
+        safetyDecision: {
+          policyVersion: 'medical-safety-v1',
+          category: 'diagnosis_request',
+          action: 'medical_refusal',
+          source: 'pre_llm',
+          reasonCode: 'DIAGNOSIS_REQUEST',
+        },
+      });
+      expect(JSON.stringify(response?.metadata)).not.toContain(
+        'conteúdo clínico',
+      );
+    } finally {
+      await closeWorker(worker);
     }
   });
 

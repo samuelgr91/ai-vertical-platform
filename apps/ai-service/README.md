@@ -28,11 +28,13 @@ Python service that hosts every AI agent in the platform. The main entrypoint is
 The receptionist is **not** a single LLM call. It's a directed graph where each node is a typed function over [`AgentState`](app/services/verticals/healthcare/agent/state.py):
 
 ```
-classify_intent ──► resolve_doctor ──► availability_node ──┐
+pre_safety ──► classify_intent ──► safety ──► resolve_doctor ──► availability_node ──┐
                                   └──► propose_schedule ───┤
                                   └──► reschedule_node ────┼──► confirmation_node ──► render
                                   └──► cancel_node ────────┤
                                   └──► clinic_info (RAG) ──┘
+
+every reply ──► deterministic output safety guard ──► Core API
 ```
 
 Key files:
@@ -41,6 +43,7 @@ Key files:
 | --- | --- |
 | [`agent/state.py`](app/services/verticals/healthcare/agent/state.py) | `AgentState` TypedDict — every field every node reads/writes |
 | [`agent/intent.py`](app/services/verticals/healthcare/agent/intent.py) | Pydantic classifier (intent, doctor, date, **resolved_query** for pronoun resolution) |
+| [`agent/medical_safety.py`](app/services/verticals/healthcare/agent/medical_safety.py) | Versioned pre-LLM policy, classifier reconciliation and post-output guard |
 | [`agent/nodes.py`](app/services/verticals/healthcare/agent/nodes.py) | All graph nodes — one Python function each |
 | [`agent/graph.py`](app/services/verticals/healthcare/agent/graph.py) | LangGraph wiring + routing edges |
 | [`agent/backend.py`](app/services/verticals/healthcare/agent/backend.py) | HTTP client to NestJS `apps/api` |
@@ -51,6 +54,7 @@ Key files:
 
 - **No hidden context.** The full conversation state lives in `AgentState`. If a node needs something, it must be in state.
 - **LLM only at the boundary.** Intent classification + RAG answer generation. Booking decisions, doctor resolution, slot picking — pure Python.
+- **Medical policy is code.** Evident emergencies and prohibited medical advice bypass the classifier; generated output is independently checked before delivery.
 - **Pydantic guards.** The classifier `with_structured_output(IntentResult)` guarantees shape; downstream nodes can `assert` on fields.
 - **Correference resolved upstream.** The classifier rewrites `"qual a especialidade dela?"` → `"qual a especialidade da Dra. Camila Ramos?"` into `resolved_query`. RAG and lookup nodes consume that, never the raw message.
 - **Pre-reservation, not optimistic create.** Before asking "Posso confirmar?", we reserve the slot with a TTL. If the patient says no (or times out), the slot frees.

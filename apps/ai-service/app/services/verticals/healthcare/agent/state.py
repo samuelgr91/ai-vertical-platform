@@ -7,6 +7,12 @@ from __future__ import annotations
 
 from typing import Any, Literal, TypedDict
 
+from app.services.verticals.healthcare.agent.medical_safety import (
+    SafetyAction,
+    SafetyCategory,
+    SafetySource,
+)
+
 
 Intent = Literal[
     "greeting",
@@ -148,6 +154,13 @@ class AgentState(TypedDict, total=False):
     needs_handoff: bool
     handoff_reason: str | None
 
+    # ── Point 6 safety decision (codes only; never raw clinical content)
+    safety_category: SafetyCategory
+    safety_action: SafetyAction
+    safety_source: SafetySource
+    safety_reason_code: str
+    safety_requires_handoff: bool
+
     # ── Audit
     tool_calls: list[dict]
     trace: list[str]                   # node names visited, in order
@@ -205,6 +218,11 @@ def initial_state(
         reply="",
         needs_handoff=False,
         handoff_reason=None,
+        safety_category="none",
+        safety_action="allow",
+        safety_source="pre_llm",
+        safety_reason_code="NO_SAFETY_SIGNAL",
+        safety_requires_handoff=False,
         tool_calls=[],
         trace=[],
     )

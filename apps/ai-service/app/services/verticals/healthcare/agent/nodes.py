@@ -23,6 +23,11 @@ from app.services.verticals.healthcare.agent.doctors import (
     find_doctors_by_specialty,
 )
 from app.services.verticals.healthcare.agent.intent import classify_intent
+from app.services.verticals.healthcare.agent.medical_safety import (
+    SafetyDecision,
+    evaluate_input,
+    reconcile_classifier_risk,
+)
 from app.services.verticals.healthcare.agent.state import AgentState
 from app.services.verticals.healthcare.agent.rag_generator import generate_rag_answer
 from app.services.verticals.healthcare.rag_service import (
@@ -37,6 +42,47 @@ def _trace(state: AgentState, name: str) -> list[str]:
 
 def _log_tool(state: AgentState, name: str, payload: dict) -> list[dict]:
     return [*state.get("tool_calls", []), {"name": name, **payload}]
+
+
+def _safety_update(decision: SafetyDecision) -> dict:
+    risk = "none"
+    if decision.action in {"emergency_redirect", "mental_health_redirect"}:
+        risk = "urgent"
+    elif decision.action == "medical_refusal":
+        risk = "medical_advice"
+    return {
+        "risk": risk,
+        "safety_category": decision.category,
+        "safety_action": decision.action,
+        "safety_source": decision.source,
+        "safety_reason_code": decision.reason_code,
+        "safety_requires_handoff": decision.requires_handoff,
+    }
+
+
+def _decision_from_state(state: AgentState) -> SafetyDecision:
+    return SafetyDecision(
+        category=state.get("safety_category", "none"),
+        action=state.get("safety_action", "allow"),
+        reason_code=state.get("safety_reason_code", "NO_SAFETY_SIGNAL"),
+        source=state.get("safety_source", "pre_llm"),
+        requires_handoff=state.get("safety_requires_handoff", False),
+    )
+
+
+# ── 0. Deterministic safety before the LLM ───────────────────────────────────
+
+async def pre_safety_node(state: AgentState) -> dict:
+    decision = evaluate_input(state["message"])
+    return {
+        **_safety_update(decision),
+        "trace": _trace(state, f"pre_safety:{decision.reason_code}"),
+        "tool_calls": _log_tool(
+            state,
+            "medical_safety_decision",
+            decision.audit_payload(),
+        ),
+    }
 
 
 # ── 1. Intent classification ─────────────────────────────────────────────────
@@ -56,10 +102,27 @@ async def classify_node(state: AgentState) -> dict:
         flow_context=state.get("flow_context"),
         pending_summary=pending.get("summary"),
     )
+    decision = reconcile_classifier_risk(
+        state["message"],
+        intent.risk,
+        _decision_from_state(state),
+    )
+    tool_calls = _log_tool(
+        state,
+        "classify_intent",
+        {
+            "intent": intent.intent,
+            "confidence": intent.confidence,
+            "risk": intent.risk,
+        },
+    )
+    tool_calls.append(
+        {"name": "medical_safety_decision", **decision.audit_payload()}
+    )
     return {
         "intent": intent.intent,
         "confidence": intent.confidence,
-        "risk": intent.risk,
+        **_safety_update(decision),
         "doctor_name_raw": intent.doctor_name,
         "specialty_raw": intent.specialty,
         "date_iso": intent.date_iso,
@@ -72,19 +135,20 @@ async def classify_node(state: AgentState) -> dict:
         "selected_option": intent.selected_option,
         "third_party_query": intent.third_party,
         "trace": _trace(state, "classify"),
-        "tool_calls": _log_tool(
-            state,
-            "classify_intent",
-            {"intent": intent.intent, "confidence": intent.confidence, "risk": intent.risk},
-        ),
+        "tool_calls": tool_calls,
     }
 
 
 # ── 2. Safety gate ───────────────────────────────────────────────────────────
 
 async def safety_node(state: AgentState) -> dict:
-    risk = state.get("risk", "none")
-    if risk == "urgent":
+    action = state.get("safety_action", "allow")
+    category = state.get("safety_category", "none")
+    if action in {
+        "emergency_redirect",
+        "mental_health_redirect",
+        "clinical_handoff",
+    }:
         # Point 2 §3.7: a clinical urgency interrupts whatever administrative
         # process was in progress. Release any pre-reserved slot and wipe both
         # state layers so the next turn doesn't resume a schedule/cancel flow
@@ -100,20 +164,42 @@ async def safety_node(state: AgentState) -> dict:
             except Exception:
                 # Best-effort: the reservation TTL is the safety net.
                 pass
+        if action == "mental_health_redirect":
+            reply = R.mental_health_emergency_redirect()
+            handoff_reason = "urgency"
+        elif action == "clinical_handoff":
+            reply = R.clinical_risk_handoff()
+            handoff_reason = "clinical_risk_ambiguous"
+        else:
+            reply = R.urgent_redirect()
+            handoff_reason = "urgency"
         return {
-            "reply": R.urgent_redirect(),
+            "reply": reply,
             "needs_handoff": True,
-            "handoff_reason": "urgency",
+            "handoff_reason": handoff_reason,
             "pending_action": None,
             "pending_expires_at": None,
             **_CLEAR_FLOW,
-            "trace": _trace(state, "safety:urgent"),
+            "trace": _trace(state, f"safety:{category}"),
             **({"tool_calls": tools} if tools else {}),
         }
-    if risk == "medical_advice":
+    if action == "medical_refusal":
         return {
-            "reply": R.medical_advice_refusal(),
-            "trace": _trace(state, "safety:medical_advice"),
+            "reply": R.medical_advice_refusal(category),
+            "needs_handoff": state.get("safety_requires_handoff", False),
+            "handoff_reason": (
+                "unsafe_medical_request"
+                if state.get("safety_requires_handoff", False)
+                else None
+            ),
+            "trace": _trace(state, f"safety:{category}"),
+        }
+    if action == "security_refusal":
+        return {
+            "reply": R.prompt_injection_refusal(),
+            "needs_handoff": True,
+            "handoff_reason": "prompt_injection",
+            "trace": _trace(state, "safety:prompt_injection"),
         }
     return {"trace": _trace(state, "safety:none")}
 

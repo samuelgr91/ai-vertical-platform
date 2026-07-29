@@ -4,6 +4,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import type { MedicalSafetyDecision } from '../ai-service/ai-service.service';
 import { Prisma } from '../generated/prisma/client';
 import {
   MessageProcessingAttemptStatus,
@@ -217,6 +218,7 @@ export class InboundMessageProcessingService {
     content: string;
     needsHandoff: boolean;
     handoffReason: string | null;
+    safetyDecision?: MedicalSafetyDecision | null;
   }): Promise<{ id: string; content: string }> {
     try {
       return await this.prisma.$transaction(async (tx) => {
@@ -235,6 +237,9 @@ export class InboundMessageProcessingService {
             senderType: MessageSenderType.AGENT,
             content: params.content,
             inReplyToId: params.inboundMessageId,
+            ...(params.safetyDecision
+              ? { metadata: { safetyDecision: params.safetyDecision } }
+              : {}),
           },
           select: { id: true, content: true },
         });

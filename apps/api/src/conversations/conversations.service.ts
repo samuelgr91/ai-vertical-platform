@@ -1,7 +1,11 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { MessageSenderType } from '../generated/prisma/enums';
 import { PrismaService } from '../prisma/prisma.service';
-import { AiServiceService, RagSource } from '../ai-service/ai-service.service';
+import {
+  AiServiceService,
+  MedicalSafetyDecision,
+  RagSource,
+} from '../ai-service/ai-service.service';
 import { ConversationAgentRunnerService } from './conversation-agent-runner.service';
 import { CreateConversationDto } from './dto/create-conversation.dto';
 
@@ -10,6 +14,7 @@ import { CreateConversationDto } from './dto/create-conversation.dto';
 type MessageMeta = {
   agent?: string;
   sources?: { documentId: string; title: string; score: number }[];
+  safetyDecision?: MedicalSafetyDecision;
 };
 
 @Injectable()
@@ -159,6 +164,7 @@ export class ConversationsService {
     let sources: RagSource[] = [];
     let needsHandoff = false;
     let handoffReason: string | null = null;
+    let safetyDecision: MedicalSafetyDecision | null = null;
 
     try {
       if (conv.contactId) {
@@ -185,6 +191,7 @@ export class ConversationsService {
           replyContent = outcome.reply.reply;
           needsHandoff = outcome.reply.needsHandoff;
           handoffReason = outcome.reply.handoffReason;
+          safetyDecision = outcome.reply.safetyDecision ?? null;
         } else {
           replyContent =
             'Não foi possível processar sua pergunta no momento. Tente novamente em instantes.';
@@ -208,6 +215,7 @@ export class ConversationsService {
         title: s.title,
         score: s.score,
       })),
+      ...(safetyDecision ? { safetyDecision } : {}),
     };
 
     const agentMsg = await this.prisma.message.create({
@@ -271,6 +279,7 @@ export class ConversationsService {
           documentId: s.documentId,
           title: s.title,
         })) ?? [],
+      safetyDecision: meta.safetyDecision ?? null,
     };
   }
 }

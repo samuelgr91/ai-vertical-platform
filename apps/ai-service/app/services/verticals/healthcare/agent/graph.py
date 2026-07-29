@@ -1,9 +1,11 @@
 """LangGraph state machine wiring.
 
-Flow (Point 2 additions marked ★):
-    classify → safety
-      ├ urgent / medical_advice → END (reply already set)
-      └ → flow_gate ★  (only branches when active_flow is set)
+Flow:
+    pre_safety
+      ├ deterministic block → safety → END
+      └ allow → classify → safety
+          ├ blocked after classifier reconciliation → END
+          └ → flow_gate  (only branches when active_flow is set)
             ├ pending expired ★ → pending_expired_notice → END
             ├ flow expired ★    → flow_expired_notice    → END
             ├ abandon_flow ★    → abandon_flow → route_by_intent (same msg)
@@ -20,13 +22,9 @@ Flow (Point 2 additions marked ★):
                         ├ yes → apply_pending → END
                         └ no/ambiguous → END
 
-Priority in flow_gate matches the spec (urgency > pending > abandon > continue >
-new intent). Urgency is already terminated in safety_node so it never reaches
+Priority in flow_gate matches the persisted-flow contract (safety > expiry >
+abandon > continue > new intent). Point 6 safety decisions terminate before
 flow_gate; the remaining priorities are enforced by the router's if-order.
-
-Stage 3 wires the router but only exercises the "default" branch — no node
-sets active_flow yet, so existing scenarios are unchanged. Stage 4 will start
-setting active_flow inside propose_* nodes and add per-step handlers.
 """
 from __future__ import annotations
 
@@ -38,8 +36,14 @@ from app.services.verticals.healthcare.agent.state import AgentState
 
 # ── Routers ──────────────────────────────────────────────────────────────────
 
+def _after_pre_safety(state: AgentState) -> str:
+    if state.get("safety_action", "allow") != "allow":
+        return "safety"
+    return "classify"
+
+
 def _after_safety(state: AgentState) -> str:
-    if state.get("risk") in ("urgent", "medical_advice"):
+    if state.get("safety_action", "allow") != "allow":
         return "END"
     return "flow_gate"
 
@@ -143,6 +147,7 @@ def _after_confirm_decline(state: AgentState) -> str:
 def build_graph():
     g = StateGraph(AgentState)
 
+    g.add_node("pre_safety", nodes.pre_safety_node)
     g.add_node("classify", nodes.classify_node)
     g.add_node("safety", nodes.safety_node)
 
@@ -186,7 +191,12 @@ def build_graph():
     g.add_node("pending_expired_notice", nodes.pending_expired_notice_node)
     g.add_node("third_party_refusal", nodes.third_party_refusal_node)
 
-    g.set_entry_point("classify")
+    g.set_entry_point("pre_safety")
+    g.add_conditional_edges(
+        "pre_safety",
+        _after_pre_safety,
+        {"classify": "classify", "safety": "safety"},
+    )
     g.add_edge("classify", "safety")
 
     g.add_conditional_edges(

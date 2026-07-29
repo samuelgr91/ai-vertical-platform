@@ -193,11 +193,29 @@ describe('InboundMessageProcessingService', () => {
         content: 'resposta',
         needsHandoff: false,
         handoffReason: null,
+        safetyDecision: {
+          policyVersion: 'medical-safety-v1',
+          category: 'none',
+          action: 'allow',
+          source: 'pre_llm',
+          reasonCode: 'NO_SAFETY_SIGNAL',
+        },
       }),
     ).resolves.toEqual({ id: 'reply-1', content: 'resposta' });
     expect(tx.message.create).toHaveBeenCalledWith(
       expect.objectContaining({
-        data: expect.objectContaining({ inReplyToId: 'message-1' }),
+        data: expect.objectContaining({
+          inReplyToId: 'message-1',
+          metadata: {
+            safetyDecision: {
+              policyVersion: 'medical-safety-v1',
+              category: 'none',
+              action: 'allow',
+              source: 'pre_llm',
+              reasonCode: 'NO_SAFETY_SIGNAL',
+            },
+          },
+        }),
       }),
     );
   });

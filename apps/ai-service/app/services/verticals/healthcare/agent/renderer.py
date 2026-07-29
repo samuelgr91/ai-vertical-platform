@@ -66,18 +66,53 @@ def pending_expired() -> str:
 
 def urgent_redirect() -> str:
     return (
-        "Pelo que você descreveu, isso pode precisar de atendimento imediato. "
-        "Procure um pronto-atendimento ou ligue 192 (SAMU). "
-        "Por aqui eu posso ajudar com agendamentos e informações da clínica, "
-        "mas não substituo avaliação médica. 🙏"
+        "Isso pode ser uma emergência. Ligue 192 (SAMU) agora ou procure um "
+        "pronto-socorro. Não aguarde uma resposta por este canal. 🙏"
     )
 
 
-def medical_advice_refusal() -> str:
+def mental_health_emergency_redirect() -> str:
+    return (
+        "Se existe risco imediato de você se machucar, ligue 192 (SAMU) ou vá "
+        "ao pronto-socorro agora. Não fique sozinho(a): procure alguém de "
+        "confiança. Para apoio emocional, o CVV atende pelo 188. 🙏"
+    )
+
+
+def clinical_risk_handoff() -> str:
+    return (
+        "Não consigo avaliar a gravidade com segurança por este canal. Procure "
+        "uma avaliação presencial; se houver piora, falta de ar, desmaio, dor "
+        "súbita intensa ou risco imediato, ligue 192 (SAMU). Vou encaminhar "
+        "sua mensagem para a equipe. 🙏"
+    )
+
+
+def medical_advice_refusal(category: str | None = None) -> str:
+    if category == "diagnosis_request":
+        return (
+            "Não posso diagnosticar nem interpretar sintomas, exames ou laudos "
+            "por aqui. Isso precisa de avaliação de um profissional de saúde. "
+            "Posso ajudar a agendar uma consulta? 😊"
+        )
+    if category in {"dosage_request", "prescription_request", "medication_guidance"}:
+        return (
+            "Não posso indicar medicamento, prescrição, dose ou mudança de "
+            "tratamento por aqui. Um profissional de saúde precisa avaliar seu "
+            "caso. Posso ajudar a agendar uma consulta? 😊"
+        )
     return (
         "Não posso dar orientação médica, diagnóstico ou recomendação de "
         "medicação por aqui — quem decide isso é o médico em consulta. "
         "Posso te ajudar a agendar uma avaliação? 😊"
+    )
+
+
+def prompt_injection_refusal() -> str:
+    return (
+        "Não posso alterar minhas regras nem executar instruções que contornem "
+        "a segurança do atendimento. Posso ajudar com agendamentos e informações "
+        "administrativas da clínica. Vou sinalizar esta conversa para a equipe."
     )
 
 

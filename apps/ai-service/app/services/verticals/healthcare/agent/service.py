@@ -36,6 +36,13 @@ from app.services.verticals.healthcare.agent.constants import (
     FLOW_TTL_SECONDS,
 )
 from app.services.verticals.healthcare.agent.graph import build_graph
+from app.services.verticals.healthcare.agent.medical_safety import (
+    POLICY_VERSION,
+    SafetyDecision,
+    evaluate_input,
+    evaluate_output,
+)
+from app.services.verticals.healthcare.agent import renderer as R
 from app.services.verticals.healthcare.agent.state import (
     AgentState,
     PendingAction,
@@ -51,6 +58,17 @@ class ToolCall:
     status: str = "success"
 
 
+def _default_safety_decision() -> dict[str, str]:
+    """Safe audit envelope for controlled failures before the graph runs."""
+    return {
+        "policy_version": POLICY_VERSION,
+        "category": "none",
+        "action": "allow",
+        "source": "pre_llm",
+        "reason_code": "NO_SAFETY_SIGNAL",
+    }
+
+
 @dataclass
 class Result:
     reply: str
@@ -59,6 +77,43 @@ class Result:
     tokens_used: int = 0
     needs_handoff: bool = False
     handoff_reason: str | None = None
+    safety_decision: dict[str, str] = field(
+        default_factory=_default_safety_decision
+    )
+
+
+def _safety_result_without_state(
+    decision: SafetyDecision,
+    model: str,
+) -> Result:
+    """Keep a deterministic safety response when state cannot be loaded.
+
+    State cleanup cannot be claimed in this path, so handoff is mandatory.
+    The response still must not depend on the classifier or expose raw input.
+    """
+    if decision.action == "mental_health_redirect":
+        reply = R.mental_health_emergency_redirect()
+    elif decision.action == "emergency_redirect":
+        reply = R.urgent_redirect()
+    elif decision.action == "clinical_handoff":
+        reply = R.clinical_risk_handoff()
+    elif decision.action == "security_refusal":
+        reply = R.prompt_injection_refusal()
+    else:
+        reply = R.medical_advice_refusal(decision.category)
+    return Result(
+        reply=reply,
+        tool_calls=[
+            ToolCall(
+                name="medical_safety_decision",
+                input=decision.audit_payload(),
+            )
+        ],
+        model=model,
+        needs_handoff=True,
+        handoff_reason="medical_safety_state_persistence_failed",
+        safety_decision=decision.audit_payload(),
+    )
 
 
 _graph = None
@@ -155,6 +210,46 @@ def _mutation_key(request_id: str, mutation: str) -> str:
     return f"{request_id}:{mutation}"
 
 
+def _safety_audit_from_final(final: dict[str, Any]) -> dict[str, str]:
+    """Build the fixed, content-free audit record returned to the Core API."""
+    return {
+        "policy_version": POLICY_VERSION,
+        "category": str(final.get("safety_category") or "none"),
+        "action": str(final.get("safety_action") or "allow"),
+        "source": str(final.get("safety_source") or "pre_llm"),
+        "reason_code": str(final.get("safety_reason_code") or "NO_SAFETY_SIGNAL"),
+    }
+
+
+def _guard_final_output(final: dict[str, Any]) -> dict[str, Any]:
+    """Replace unsafe generated content before persistence or delivery."""
+    output_decision = evaluate_output(final.get("reply") or "")
+    if output_decision is None:
+        return final
+    return {
+        **final,
+        "reply": R.medical_advice_refusal(),
+        "needs_handoff": True,
+        "handoff_reason": "unsafe_model_output",
+        "safety_category": output_decision.category,
+        "safety_action": output_decision.action,
+        "safety_source": output_decision.source,
+        "safety_reason_code": output_decision.reason_code,
+        "safety_requires_handoff": True,
+        "trace": [
+            *final.get("trace", []),
+            f"post_output_safety:{output_decision.reason_code}",
+        ],
+        "tool_calls": [
+            *final.get("tool_calls", []),
+            {
+                "name": "medical_safety_decision",
+                **output_decision.audit_payload(),
+            },
+        ],
+    }
+
+
 def _conflict_result(model: str, tool_calls: list[dict]) -> Result:
     """Someone else advanced this conversation while we were deciding.
 
@@ -190,11 +285,18 @@ async def run_receptionist(
     request_id: str | None = None,
     lock_token: str | None = None,
 ) -> Result:
+    # The deterministic policy must run even if conversational state is
+    # unavailable. Otherwise a database/network failure could replace a SAMU
+    # redirect with a generic technical error before the graph is reached.
+    pre_decision = evaluate_input(message)
+
     # conversation_id is the identity of the cross-turn flow. Without it the
     # agent cannot honour a pending confirmation or an incomplete flow across
     # turns, and a silent in-memory fallback is explicitly forbidden — fail
     # loud instead.
     if not conversation_id:
+        if pre_decision.blocks_processing:
+            return _safety_result_without_state(pre_decision, model)
         return Result(
             reply=(
                 "Estou com um problema técnico e não consigo continuar essa conversa agora. "
@@ -218,9 +320,13 @@ async def run_receptionist(
     try:
         load = await client.get_agent_state(conversation_id)
     except Exception:
+        if pre_decision.blocks_processing:
+            return _safety_result_without_state(pre_decision, model)
         return _persistence_failure_result(model, tool_calls=[])
     if not load.ok:
         # 404 on the conversation itself, or any 5xx: refuse to guess.
+        if pre_decision.blocks_processing:
+            return _safety_result_without_state(pre_decision, model)
         return _persistence_failure_result(model, tool_calls=[])
 
     envelope: dict = load.data if isinstance(load.data, dict) else {}
@@ -264,7 +370,7 @@ async def run_receptionist(
     state["flow_expired_just_now"] = flow_expired
 
     # ── Execute the graph ────────────────────────────────────────────────────
-    final = await _get_graph().ainvoke(state)
+    final = _guard_final_output(await _get_graph().ainvoke(state))
     new_pending: dict | None = final.get("pending_action")
     new_flow = final.get("active_flow")
     new_step = final.get("current_step")
@@ -291,6 +397,7 @@ async def run_receptionist(
     # operator knows the leftover row needs eyes. Claiming failure would be a
     # lie; claiming clean success would hide the broken cleanup.
     operation_confirmed = bool(final.get("confirmed"))
+    safety_terminal = final.get("safety_action", "allow") != "allow"
 
     cleanup_failed = False
     try:
@@ -312,7 +419,7 @@ async def run_receptionist(
                     # just confirmed an operation the reply below would be a
                     # lie, and if we hadn't there is nothing to report.
                     return _conflict_result(model, tool_calls_raw)
-                if not operation_confirmed:
+                if not operation_confirmed and not safety_terminal:
                     return _persistence_failure_result(model, tool_calls=tool_calls_raw)
                 cleanup_failed = True
         else:
@@ -337,11 +444,16 @@ async def run_receptionist(
                     # semantically and re-applying this patch could confirm
                     # something the patient never saw.
                     return _conflict_result(model, tool_calls_raw)
-                return _persistence_failure_result(model, tool_calls=tool_calls_raw)
+                if not safety_terminal:
+                    return _persistence_failure_result(
+                        model,
+                        tool_calls=tool_calls_raw,
+                    )
+                cleanup_failed = True
     except Exception:
         if pending_is_fresh:
             await _try_release_fresh_reservation(client, new_pending)  # type: ignore[arg-type]
-        if not operation_confirmed:
+        if not operation_confirmed and not safety_terminal:
             return _persistence_failure_result(model, tool_calls=tool_calls_raw)
         cleanup_failed = True
 
@@ -356,6 +468,13 @@ async def run_receptionist(
         tokens_used=0,
         needs_handoff=bool(final.get("needs_handoff")) or cleanup_failed,
         handoff_reason=(
-            "state_cleanup_failed" if cleanup_failed else final.get("handoff_reason")
+            (
+                "medical_safety_state_persistence_failed"
+                if safety_terminal
+                else "state_cleanup_failed"
+            )
+            if cleanup_failed
+            else final.get("handoff_reason")
         ),
+        safety_decision=_safety_audit_from_final(final),
     )

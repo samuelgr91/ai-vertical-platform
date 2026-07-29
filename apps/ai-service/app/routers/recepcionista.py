@@ -66,4 +66,5 @@ async def recepcionista_run(req: RecepcionistaRequest):
         "tokens_used": result.tokens_used,
         "needs_handoff": result.needs_handoff,
         "handoff_reason": result.handoff_reason,
+        "safety_decision": result.safety_decision,
     }

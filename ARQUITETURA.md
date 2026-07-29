@@ -88,8 +88,10 @@ Paciente recebe resposta
 Definido em [graph.py:72-162](apps/ai-service/app/services/verticals/healthcare/agent/graph.py#L72-L162).
 
 ```
-classify ─► safety ─┬─► (urgente/medical_advice) END   [resposta de segurança já setada]
-                    └─► ROUTER_PROXY ─► _route_by_intent
+pre_safety ─┬─► bloqueio determinístico ─► safety ─► END
+            └─► classify ─► reconciliação de risco ─► safety
+                                                      ├─► risco bloqueado ─► END
+                                                      └─► ROUTER_PROXY ─► _route_by_intent
                           │
                           ├─► greeting / out_of_scope / unknown ─► END
                           ├─► clinic_info ─► (RAG) ─► END
@@ -102,12 +104,19 @@ classify ─► safety ─┬─► (urgente/medical_advice) END   [resposta de 
                           └─► confirm / decline ─► confirm_or_decline
                                                        ├─► (sim) ─► apply_pending ─► END
                                                        └─► (não/ambíguo) ─► END
+
+qualquer saída ─► validador pós-geração ─► persistência/envio
 ```
 
 ### Padrão arquitetural: **LLM-as-router / code-as-renderer**
 
-- O LLM é chamado **uma única vez por turno** — no `classify_node` — e produz **apenas JSON estruturado** (Pydantic schema em [intent.py:18-103](apps/ai-service/app/services/verticals/healthcare/agent/intent.py#L18-L103)).
-- O LLM **nunca** redige a resposta final, **nunca** decide ações, **nunca** escolhe médico.
+- Emergência evidente, pedido de dose/prescrição/diagnóstico e prompt injection
+  são resolvidos antes do classificador em
+  [`medical_safety.py`](apps/ai-service/app/services/verticals/healthcare/agent/medical_safety.py).
+- Quando permitido, o classificador produz apenas JSON estruturado. O RAG pode
+  gerar texto administrativo, mas a saída passa por um validador determinístico
+  antes de persistência ou envio.
+- O LLM **nunca** decide ações, escolhe médico ou define a política médica.
 - Cada nó é uma função Python determinística que:
   - chama APIs internas (api/events, RAG)
   - aplica regras de negócio
@@ -119,16 +128,21 @@ classify ─► safety ─┬─► (urgente/medical_advice) END   [resposta de 
 
 ## 5. Nó por nó — funções chamadas
 
-### 5.1 `classify_node` ([nodes.py](apps/ai-service/app/services/verticals/healthcare/agent/nodes.py))
+### 5.1 `pre_safety_node` e `classify_node` ([nodes.py](apps/ai-service/app/services/verticals/healthcare/agent/nodes.py))
 
-→ chama `classify_intent` em [intent.py:191-211](apps/ai-service/app/services/verticals/healthcare/agent/intent.py#L191-L211)
+`pre_safety_node` aplica a política determinística antes de qualquer LLM. Se a
+mensagem for permitida, `classify_node` chama `classify_intent` e reconcilia o
+`risk` estruturado novamente em código.
 - modelo: `gpt-4o-mini`, temperature=0.0, structured output via Pydantic
 - entrada: últimas 6 mensagens do histórico + mensagem atual
 - saída: `IntentResult` (intent, confidence, risk, doctor_name, specialty, date_iso, time_brt, period, user_choice, affirmative)
-- **único ponto onde o LLM toca a entrada do usuário**
+- urgência operacional de agenda não é promovida a emergência clínica
 
 ### 5.2 `safety_node`
-- Se `risk ∈ {urgent, medical_advice}`: seta `reply` com mensagem de redirecionamento ao 192/profissional + `needs_handoff=true`, `handoff_reason='urgency'|'medical_advice'`
+- Renderiza somente templates validados para emergência, crise de saúde mental,
+  risco clínico ambíguo, limite médico e prompt injection.
+- Emergência e risco clínico ambíguo interrompem o fluxo administrativo e
+  acionam handoff.
 - Termina grafo (curto-circuito)
 
 ### 5.3 `clinic_info_node` (RAG)

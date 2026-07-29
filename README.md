@@ -196,6 +196,29 @@ refused when provider delivery is ambiguous. Its FIFO ticket is placed at the
 current tail rather than reusing the historical position. A persisted
 generation fences delayed finalizers from the prior run.
 
+## Layered medical safety
+
+The healthcare receptionist does not use the classifier as its policy engine.
+A deterministic guard runs before the LLM and separates clinical emergencies
+from operational urgency such as "preciso de um encaixe urgente". Evident
+emergencies bypass the classifier entirely; requests for diagnosis,
+prescription, medication guidance or dosage receive fixed refusal templates.
+Ambiguous high-risk symptoms are handed to a person instead of being guessed.
+
+The classifier's structured `risk` can only select a safe action after code
+reconciliation. Every final reply — including free-form RAG output — then
+passes through an independent output validator. Unsafe diagnostic or
+prescriptive content is replaced before it can be persisted or delivered.
+Prompt-injection attempts are treated as patient data and cannot change the
+policy or invoke an administrative mutation.
+
+The response `Message.metadata` stores only a versioned decision record:
+policy version, category, action, source and reason code. It never copies the
+patient message, symptoms, prompt or candidate model output. Emergency wording
+is based on the Brazilian Ministry of Health guidance for
+[SAMU 192](https://www.gov.br/saude/pt-br/composicao/saes/samu-192) and
+[suicide prevention](https://www.gov.br/saude/pt-br/assuntos/saude-de-a-a-z/s/suicidio-prevencao/suicidio-prevencao).
+
 ## Testing
 
 Four tiers — the first two need no live service:
@@ -214,6 +237,8 @@ cd apps/ai-service && python -m pytest
 docker compose up -d postgres redis
 pnpm --filter api prisma:migrate
 pnpm --filter api test:integration
+cd apps/ai-service
+python tests/medical_safety_stack.py             # 5 pre-LLM stack checks; no OpenAI
 
 # 4. Live E2E suites (require: docker compose up -d, API + worker running,
 #    seeded fixtures and a real OPENAI_API_KEY in .env)

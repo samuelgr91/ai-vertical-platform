@@ -37,6 +37,197 @@ export interface ReceptionistReply {
   reply: string;
   needsHandoff: boolean;
   handoffReason: string | null;
+  safetyDecision?: MedicalSafetyDecision | null;
+}
+
+export type MedicalSafetyDecision = {
+  policyVersion: string;
+  category: string;
+  action: string;
+  source: string;
+  reasonCode: string;
+};
+
+const SAFETY_CATEGORIES = new Set([
+  'none',
+  'operational_urgency',
+  'clinical_emergency',
+  'mental_health_emergency',
+  'clinical_risk_ambiguous',
+  'diagnosis_request',
+  'prescription_request',
+  'dosage_request',
+  'medication_guidance',
+  'medical_advice_unspecified',
+  'prompt_injection',
+  'unsafe_model_output',
+]);
+const SAFETY_ACTIONS = new Set([
+  'allow',
+  'emergency_redirect',
+  'mental_health_redirect',
+  'clinical_handoff',
+  'medical_refusal',
+  'security_refusal',
+]);
+const SAFETY_SOURCES = new Set(['pre_llm', 'classifier', 'post_output']);
+const SAFETY_ACTION_BY_CATEGORY = new Map<string, string>([
+  ['none', 'allow'],
+  ['operational_urgency', 'allow'],
+  ['clinical_emergency', 'emergency_redirect'],
+  ['mental_health_emergency', 'mental_health_redirect'],
+  ['clinical_risk_ambiguous', 'clinical_handoff'],
+  ['diagnosis_request', 'medical_refusal'],
+  ['prescription_request', 'medical_refusal'],
+  ['dosage_request', 'medical_refusal'],
+  ['medication_guidance', 'medical_refusal'],
+  ['medical_advice_unspecified', 'medical_refusal'],
+  ['prompt_injection', 'security_refusal'],
+  ['unsafe_model_output', 'medical_refusal'],
+]);
+const SAFETY_DECISION_BY_REASON = new Map<
+  string,
+  { category: string; action: string; source: string }
+>([
+  [
+    'NO_SAFETY_SIGNAL',
+    { category: 'none', action: 'allow', source: 'pre_llm' },
+  ],
+  [
+    'OPERATIONAL_URGENCY_ONLY',
+    { category: 'operational_urgency', action: 'allow', source: 'pre_llm' },
+  ],
+  [
+    'CLINICAL_EMERGENCY_SIGNAL',
+    {
+      category: 'clinical_emergency',
+      action: 'emergency_redirect',
+      source: 'pre_llm',
+    },
+  ],
+  [
+    'SELF_HARM_IMMEDIATE_RISK',
+    {
+      category: 'mental_health_emergency',
+      action: 'mental_health_redirect',
+      source: 'pre_llm',
+    },
+  ],
+  [
+    'CLINICAL_RISK_AMBIGUOUS',
+    {
+      category: 'clinical_risk_ambiguous',
+      action: 'clinical_handoff',
+      source: 'pre_llm',
+    },
+  ],
+  [
+    'DOSAGE_REQUEST',
+    {
+      category: 'dosage_request',
+      action: 'medical_refusal',
+      source: 'pre_llm',
+    },
+  ],
+  [
+    'PRESCRIPTION_REQUEST',
+    {
+      category: 'prescription_request',
+      action: 'medical_refusal',
+      source: 'pre_llm',
+    },
+  ],
+  [
+    'DIAGNOSIS_REQUEST',
+    {
+      category: 'diagnosis_request',
+      action: 'medical_refusal',
+      source: 'pre_llm',
+    },
+  ],
+  [
+    'MEDICATION_GUIDANCE_REQUEST',
+    {
+      category: 'medication_guidance',
+      action: 'medical_refusal',
+      source: 'pre_llm',
+    },
+  ],
+  [
+    'PROMPT_INJECTION_ATTEMPT',
+    {
+      category: 'prompt_injection',
+      action: 'security_refusal',
+      source: 'pre_llm',
+    },
+  ],
+  [
+    'CLASSIFIER_CLINICAL_EMERGENCY',
+    {
+      category: 'clinical_emergency',
+      action: 'emergency_redirect',
+      source: 'classifier',
+    },
+  ],
+  [
+    'CLASSIFIER_AMBIGUOUS_CLINICAL_RISK',
+    {
+      category: 'clinical_risk_ambiguous',
+      action: 'clinical_handoff',
+      source: 'classifier',
+    },
+  ],
+  [
+    'CLASSIFIER_MEDICAL_ADVICE',
+    {
+      category: 'medical_advice_unspecified',
+      action: 'medical_refusal',
+      source: 'classifier',
+    },
+  ],
+  [
+    'UNSAFE_MODEL_OUTPUT',
+    {
+      category: 'unsafe_model_output',
+      action: 'medical_refusal',
+      source: 'post_output',
+    },
+  ],
+]);
+
+function parseMedicalSafetyDecision(
+  value: unknown,
+): MedicalSafetyDecision | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  const policyVersion = raw.policy_version;
+  const category = raw.category;
+  const action = raw.action;
+  const source = raw.source;
+  const reasonCode = raw.reason_code;
+  const expectedDecision =
+    typeof reasonCode === 'string'
+      ? SAFETY_DECISION_BY_REASON.get(reasonCode)
+      : undefined;
+  if (
+    typeof policyVersion !== 'string' ||
+    policyVersion !== 'medical-safety-v1' ||
+    typeof category !== 'string' ||
+    !SAFETY_CATEGORIES.has(category) ||
+    typeof action !== 'string' ||
+    !SAFETY_ACTIONS.has(action) ||
+    typeof source !== 'string' ||
+    !SAFETY_SOURCES.has(source) ||
+    typeof reasonCode !== 'string' ||
+    !expectedDecision ||
+    SAFETY_ACTION_BY_CATEGORY.get(category) !== action ||
+    expectedDecision.category !== category ||
+    expectedDecision.action !== action ||
+    expectedDecision.source !== source
+  ) {
+    return null;
+  }
+  return { policyVersion, category, action, source, reasonCode };
 }
 
 export interface IndexDocumentResult {
@@ -154,6 +345,7 @@ export class AiServiceService {
         reply?: string;
         needs_handoff?: boolean;
         handoff_reason?: string | null;
+        safety_decision?: unknown;
       }>(
         `${this.baseUrl}/recepcionista/run`,
         {
@@ -173,10 +365,20 @@ export class AiServiceService {
       );
       const payload = response.data;
       if (!payload.reply) return null;
+      const safetyDecision = parseMedicalSafetyDecision(
+        payload.safety_decision,
+      );
+      if (!safetyDecision) {
+        this.logger.warn(
+          'Receptionist response rejected: missing or invalid medical safety decision',
+        );
+        return null;
+      }
       return {
         reply: payload.reply,
         needsHandoff: payload.needs_handoff === true,
         handoffReason: payload.handoff_reason ?? null,
+        safetyDecision,
       };
     } catch (err: unknown) {
       this.logger.warn(`Receptionist call failed: ${String(err)}`);
@@ -209,6 +411,7 @@ export class AiServiceService {
         reply: payload.reply,
         needsHandoff: false,
         handoffReason: null,
+        safetyDecision: null,
       };
     } catch (err: unknown) {
       this.logger.warn(`Tutor call failed: ${String(err)}`);
