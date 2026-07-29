@@ -26,6 +26,9 @@ import { PrismaClient } from '../src/generated/prisma/client';
 import { AgentQueueService } from '../src/queue/agent-queue.service';
 import { ConversationSequencerService } from '../src/queue/conversation-sequencer.service';
 import { InboundMessageProcessor } from '../src/queue/inbound-message.processor';
+import { InboundMessageProcessingService } from '../src/queue/inbound-message-processing.service';
+import { OutboundDeliveryService } from '../src/queue/outbound-delivery.service';
+import { processAgentJob } from '../src/queue/agent-job-handler';
 import {
   InboundMessageJob,
   inboundMessageJobId,
@@ -106,6 +109,7 @@ describe('Point 4 — webhook queue with real Postgres + Redis', () => {
   let redis: RedisService;
   let sequencer: ConversationSequencerService;
   let queueService: AgentQueueService;
+  let processing: InboundMessageProcessingService;
   let inspectQueue: Queue<InboundMessageJob>;
 
   let tenantId: string;
@@ -126,9 +130,14 @@ describe('Point 4 — webhook queue with real Postgres + Redis', () => {
     await new Promise((r) => setTimeout(r, 300));
 
     sequencer = new ConversationSequencerService(redis);
+    processing = new InboundMessageProcessingService(
+      prisma as unknown as PrismaService,
+      makeConfig({ AGENT_JOB_MAX_ATTEMPTS: '3' }),
+    );
     queueService = new AgentQueueService(
       makeConfig({ AGENT_QUEUE_NAME: QUEUE }),
       sequencer,
+      processing,
     );
     queueService.onModuleInit();
     inspectQueue = queueService.getQueue();
@@ -215,20 +224,30 @@ describe('Point 4 — webhook queue with real Postgres + Redis', () => {
     return new WebhooksService(
       prisma as unknown as PrismaService,
       queueService,
+      processing,
     );
   }
 
   function buildProcessor(
     runner: ControllableRunner,
-    sender?: { sendText: jest.Mock },
+    sender?: { sendChunk: jest.Mock },
   ) {
+    const whatsappSender = sender ?? {
+      sendChunk: jest.fn().mockResolvedValue({
+        outcome: 'sent',
+        providerMessageId: 'wamid-test',
+      }),
+    };
     return new InboundMessageProcessor(
       prisma as unknown as PrismaService,
       runner as unknown as ConversationAgentRunnerService,
       sequencer,
-      (sender ?? {
-        sendText: jest.fn().mockResolvedValue(true),
-      }) as unknown as WhatsAppSenderService,
+      processing,
+      new OutboundDeliveryService(
+        prisma as unknown as PrismaService,
+        whatsappSender as unknown as WhatsAppSenderService,
+        makeConfig(),
+      ),
       {
         transcribe: jest.fn().mockResolvedValue('áudio transcrito'),
       } as unknown as WhatsAppInboundAudioService,
@@ -242,7 +261,7 @@ describe('Point 4 — webhook queue with real Postgres + Redis', () => {
   ): Worker<InboundMessageJob> {
     return new Worker<InboundMessageJob>(
       QUEUE,
-      async (job) => processor.process(job.data),
+      async (job) => processAgentJob(processor, job, 3),
       {
         connection: {
           host: process.env.REDIS_HOST ?? 'localhost',
@@ -270,6 +289,7 @@ describe('Point 4 — webhook queue with real Postgres + Redis', () => {
       conversationId,
       tenantId,
       seq: 1,
+      reprocessGeneration: 0,
     });
     // No history, no clinical text, no credentials landed in Redis.
     expect(JSON.stringify(job!.data)).not.toContain('oi');
@@ -606,6 +626,13 @@ describe('Point 4 — webhook queue with real Postgres + Redis', () => {
         name: `p4b-${suffix}`,
         slug: `p4b-${suffix}`,
         vertical: 'HEALTHCARE',
+        metadata: {
+          whatsappConfig: {
+            enabled: true,
+            phoneNumberId: 'test-phone-id',
+            apiToken: 'test-token',
+          },
+        },
       },
     });
     try {
@@ -719,7 +746,12 @@ describe('Point 4 — webhook queue with real Postgres + Redis', () => {
     runner.run = jest.fn(() =>
       Promise.resolve({ status: 'lock_lost' as const }),
     );
-    const sender = { sendText: jest.fn().mockResolvedValue(true) };
+    const sender = {
+      sendChunk: jest.fn().mockResolvedValue({
+        outcome: 'sent',
+        providerMessageId: 'wamid-test',
+      }),
+    };
     const worker = startWorker(buildProcessor(runner, sender));
 
     try {
@@ -741,7 +773,7 @@ describe('Point 4 — webhook queue with real Postgres + Redis', () => {
           where: { conversationId, senderType: 'AGENT' },
         }),
       ).toBe(0);
-      expect(sender.sendText).not.toHaveBeenCalled();
+      expect(sender.sendChunk).not.toHaveBeenCalled();
       const conv = await prisma.conversation.findUnique({
         where: { id: conversationId },
       });

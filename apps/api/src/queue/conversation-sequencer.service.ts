@@ -27,11 +27,9 @@ import { RedisService } from '../redis/redis.service';
  * work. Tickets are per conversation, so different conversations — and
  * different tenants — never wait on each other.
  *
- * The cursor advances in a `finally`, including on failure: otherwise one bad
- * job would wedge every later message of that conversation forever. The
- * consequence is that a RETRIED job may run out of order; retry policy is
- * Point 5, and this trade-off is documented there rather than silently
- * blocking the queue here.
+ * Point 5 keeps the cursor fixed across transient failures and advances only
+ * after success or terminal fallback. BullMQ retries therefore retain their
+ * original place and later messages cannot overtake them.
  */
 @Injectable()
 export class ConversationSequencerService {
@@ -55,6 +53,19 @@ export class ConversationSequencerService {
     return `agent-cursor:${tenantId}:${conversationId}`;
   }
 
+  private settledKey(tenantId: string, conversationId: string): string {
+    return `agent-settled:${tenantId}:${conversationId}`;
+  }
+
+  private reprocessTicketKey(
+    tenantId: string,
+    conversationId: string,
+    messageId: string,
+    generation: number,
+  ): string {
+    return `agent-reprocess-ticket:${tenantId}:${conversationId}:${messageId}:${generation}`;
+  }
+
   /**
    * Reserve this message's place in line.
    *
@@ -66,7 +77,37 @@ export class ConversationSequencerService {
     tenantId: string,
     conversationId: string,
     messageId: string,
+    reprocessGeneration = 0,
   ): Promise<{ seq: number; settled: boolean }> {
+    if (reprocessGeneration > 0) {
+      const result = (await this.redis.getClient().eval(
+        `
+          local ticket = redis.call('GET', KEYS[4])
+          if not ticket then
+            ticket = redis.call('INCR', KEYS[2])
+            redis.call('SET', KEYS[4], ticket)
+          end
+          redis.call('SET', KEYS[1], ticket)
+          local cursor = tonumber(redis.call('GET', KEYS[3]) or '0')
+          return { tonumber(ticket), cursor }
+        `,
+        4,
+        this.ticketKey(tenantId, conversationId, messageId),
+        this.sequenceKey(tenantId, conversationId),
+        this.cursorKey(tenantId, conversationId),
+        this.reprocessTicketKey(
+          tenantId,
+          conversationId,
+          messageId,
+          reprocessGeneration,
+        ),
+      )) as [number, number];
+      return {
+        seq: Number(result[0]),
+        settled: Number(result[1]) >= Number(result[0]),
+      };
+    }
+
     const result = (await this.redis.getClient().eval(
       `
         local ticket = redis.call('GET', KEYS[1])
@@ -142,9 +183,12 @@ export class ConversationSequencerService {
   /**
    * Mark this ticket as settled so the next one may start.
    *
-   * Uses a max() rather than a plain SET: a retried job carrying an older
-   * ticket must never move the cursor backwards and let an already-finished
-   * message run again.
+   * A terminal job can be settled before its turn (for example, after
+   * exhausting retries while an older job still owns the head of the line).
+   * Such tickets are recorded in a set, but the cursor advances only through
+   * a contiguous settled prefix. This prevents ticket 3 from releasing ticket
+   * 4 while ticket 2 is still unfinished, and also lets ticket 1 cascade over
+   * tickets 2/3 that had already reached a terminal outcome.
    */
   async complete(
     tenantId: string,
@@ -155,14 +199,27 @@ export class ConversationSequencerService {
       `
         local cursor = tonumber(redis.call('GET', KEYS[1]) or '0')
         local candidate = tonumber(ARGV[1])
-        if candidate > cursor then
-          redis.call('SET', KEYS[1], candidate)
-          return candidate
+        if candidate <= cursor then
+          return cursor
+        end
+
+        redis.call('SADD', KEYS[2], tostring(candidate))
+        local next = cursor + 1
+        while redis.call('SISMEMBER', KEYS[2], tostring(next)) == 1 do
+          redis.call('SREM', KEYS[2], tostring(next))
+          cursor = next
+          next = cursor + 1
+        end
+
+        redis.call('SET', KEYS[1], cursor)
+        if redis.call('SCARD', KEYS[2]) == 0 then
+          redis.call('DEL', KEYS[2])
         end
         return cursor
       `,
-      1,
+      2,
       this.cursorKey(tenantId, conversationId),
+      this.settledKey(tenantId, conversationId),
       String(seq),
     );
   }

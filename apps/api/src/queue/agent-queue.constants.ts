@@ -17,14 +17,16 @@ export const INBOUND_MESSAGE_JOB = 'inbound-message';
  * everything it needs from Postgres, which is also what stops a forged or
  * stale payload from steering execution.
  *
- * `seq` is the per-conversation ordering ticket handed out at enqueue time —
- * see ConversationSequencerService.
+ * `seq` is the per-conversation ordering ticket handed out at enqueue time.
+ * `reprocessGeneration` fences delayed events from an older Bull job after an
+ * operator deliberately requeues the same logical Message.
  */
 export interface InboundMessageJob {
   messageId: string;
   conversationId: string;
   tenantId: string;
   seq: number;
+  reprocessGeneration?: number;
 }
 
 /**

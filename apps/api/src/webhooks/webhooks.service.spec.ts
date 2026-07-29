@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-unsafe-assignment */
 import { AgentQueueService } from '../queue/agent-queue.service';
+import type { InboundMessageProcessingService } from '../queue/inbound-message-processing.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { WebhookEnqueueError, WebhooksService } from './webhooks.service';
 
@@ -110,21 +111,34 @@ function buildQueueMock() {
   };
 }
 
+function buildProcessingMock() {
+  return {
+    initialProcessingData: jest.fn().mockReturnValue({
+      processingStatus: 'PENDING_ENQUEUE',
+      processingMaxAttempts: 3,
+    }),
+  };
+}
+
 function build(
   prisma = buildPrismaMock(),
   queue = buildQueueMock(),
+  processing = buildProcessingMock(),
 ): {
   service: WebhooksService;
   prisma: ReturnType<typeof buildPrismaMock>;
   queue: ReturnType<typeof buildQueueMock>;
+  processing: ReturnType<typeof buildProcessingMock>;
 } {
   return {
     service: new WebhooksService(
       prisma as unknown as PrismaService,
       queue as unknown as AgentQueueService,
+      processing as unknown as InboundMessageProcessingService,
     ),
     prisma,
     queue,
+    processing,
   };
 }
 
@@ -139,6 +153,8 @@ describe('WebhooksService — Point 4 producer', () => {
         data: expect.objectContaining({
           externalId: 'wamid-1',
           senderType: 'CONTACT',
+          processingStatus: 'PENDING_ENQUEUE',
+          processingMaxAttempts: 3,
         }),
       }),
     );

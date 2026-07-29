@@ -5,8 +5,10 @@ import { ConversationsModule } from '../conversations/conversations.module';
 import { PrismaModule } from '../prisma/prisma.module';
 import { RedisModule } from '../redis/redis.module';
 import { WhatsAppModule } from '../whatsapp/whatsapp.module';
-import { ConversationSequencerService } from './conversation-sequencer.service';
+import { AgentJobRecoveryService } from './agent-job-recovery.service';
+import { AgentQueueModule } from './agent-queue.module';
 import { InboundMessageProcessor } from './inbound-message.processor';
+import { OutboundDeliveryService } from './outbound-delivery.service';
 
 /**
  * Point 4 — the consumer side, bootstrapped by `src/worker.ts`.
@@ -27,10 +29,15 @@ import { InboundMessageProcessor } from './inbound-message.processor';
     }),
     PrismaModule,
     RedisModule,
+    AgentQueueModule,
     WhatsAppModule,
     ConversationsModule,
   ],
-  providers: [InboundMessageProcessor, ConversationSequencerService],
-  exports: [InboundMessageProcessor, ConversationSequencerService],
+  providers: [
+    AgentJobRecoveryService,
+    InboundMessageProcessor,
+    OutboundDeliveryService,
+  ],
+  exports: [AgentJobRecoveryService, InboundMessageProcessor],
 })
 export class AgentWorkerModule {}

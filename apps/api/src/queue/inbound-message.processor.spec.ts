@@ -1,12 +1,14 @@
 /* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-call, @typescript-eslint/unbound-method */
 import { ConfigService } from '@nestjs/config';
-import { InboundMessageProcessor } from './inbound-message.processor';
-import { ConversationSequencerService } from './conversation-sequencer.service';
 import type { ConversationAgentRunnerService } from '../conversations/conversation-agent-runner.service';
 import type { PrismaService } from '../prisma/prisma.service';
 import type { WhatsAppInboundAudioService } from '../whatsapp/whatsapp-inbound-audio.service';
-import type { WhatsAppSenderService } from '../whatsapp/whatsapp-sender.service';
+import { AgentJobError } from './agent-job.errors';
 import type { InboundMessageJob } from './agent-queue.constants';
+import type { ConversationSequencerService } from './conversation-sequencer.service';
+import { InboundMessageProcessor } from './inbound-message.processor';
+import type { InboundMessageProcessingService } from './inbound-message-processing.service';
+import type { OutboundDeliveryService } from './outbound-delivery.service';
 
 const TENANT = 'tenant-1';
 const CONV = 'conv-1';
@@ -21,6 +23,7 @@ function buildPrisma(overrides: Record<string, unknown> = {}) {
     createdAt: new Date('2026-07-28T12:00:00.000Z'),
     conversationId: CONV,
     senderType: 'CONTACT',
+    processingReprocessCount: 0,
     ...(overrides.message as object),
   };
   const conversationRow = {
@@ -47,7 +50,6 @@ function buildPrisma(overrides: Record<string, unknown> = {}) {
         .fn()
         .mockResolvedValue(overrides.message === null ? null : messageRow),
       findMany: jest.fn().mockResolvedValue([]),
-      create: jest.fn().mockResolvedValue({ id: 'agent-msg' }),
       update: jest.fn().mockResolvedValue({}),
     },
     conversation: {
@@ -56,7 +58,6 @@ function buildPrisma(overrides: Record<string, unknown> = {}) {
         .mockResolvedValue(
           overrides.conversation === null ? null : conversationRow,
         ),
-      update: jest.fn().mockResolvedValue({}),
     },
   } as unknown as PrismaService & Record<string, any>;
 }
@@ -87,10 +88,42 @@ function buildSequencer() {
   };
 }
 
-function buildSender() {
+function buildProcessing(
+  beginResult: {
+    id: string;
+    number: number;
+    alreadyCompleted: boolean;
+    response: { id: string; content: string } | null;
+  } = {
+    id: 'attempt-1',
+    number: 1,
+    alreadyCompleted: false,
+    response: null,
+  },
+) {
   return {
-    sendText: jest.fn().mockResolvedValue(true),
-  } as unknown as WhatsAppSenderService & { sendText: jest.Mock };
+    beginAttempt: jest.fn().mockResolvedValue(beginResult),
+    persistResponse: jest
+      .fn()
+      .mockResolvedValue({ id: 'agent-msg', content: 'Olá!' }),
+    completeAttempt: jest.fn().mockResolvedValue(true),
+    failAttempt: jest.fn().mockResolvedValue(true),
+    finalizeOrphanedAttempt: jest.fn().mockResolvedValue(undefined),
+  } as unknown as InboundMessageProcessingService & {
+    beginAttempt: jest.Mock;
+    persistResponse: jest.Mock;
+    completeAttempt: jest.Mock;
+    failAttempt: jest.Mock;
+    finalizeOrphanedAttempt: jest.Mock;
+  };
+}
+
+function buildOutbound() {
+  return {
+    deliverWhatsApp: jest.fn().mockResolvedValue(undefined),
+  } as unknown as OutboundDeliveryService & {
+    deliverWhatsApp: jest.Mock;
+  };
 }
 
 function buildAudio() {
@@ -113,20 +146,46 @@ function job(overrides: Partial<InboundMessageJob> = {}): InboundMessageJob {
   };
 }
 
-describe('InboundMessageProcessor', () => {
-  it('re-reads Message and Conversation from Postgres instead of trusting the job', async () => {
-    const prisma = buildPrisma();
-    const runner = buildRunner();
-    const p = new InboundMessageProcessor(
+function buildSubject(
+  options: {
+    prisma?: ReturnType<typeof buildPrisma>;
+    runner?: ReturnType<typeof buildRunner>;
+    sequencer?: ReturnType<typeof buildSequencer>;
+    processing?: ReturnType<typeof buildProcessing>;
+    outbound?: ReturnType<typeof buildOutbound>;
+    audio?: ReturnType<typeof buildAudio>;
+  } = {},
+) {
+  const prisma = options.prisma ?? buildPrisma();
+  const runner = options.runner ?? buildRunner();
+  const sequencer = options.sequencer ?? buildSequencer();
+  const processing = options.processing ?? buildProcessing();
+  const outbound = options.outbound ?? buildOutbound();
+  const audio = options.audio ?? buildAudio();
+  return {
+    subject: new InboundMessageProcessor(
       prisma,
       runner,
-      buildSequencer(),
-      buildSender(),
-      buildAudio(),
+      sequencer,
+      processing,
+      outbound,
+      audio,
       config,
-    );
+    ),
+    prisma,
+    runner,
+    sequencer,
+    processing,
+    outbound,
+    audio,
+  };
+}
 
-    await p.process(job());
+describe('InboundMessageProcessor', () => {
+  it('re-reads Message and Conversation from Postgres instead of trusting the job', async () => {
+    const { subject, prisma } = buildSubject();
+
+    await subject.process(job());
 
     expect(prisma.message.findUnique).toHaveBeenCalledWith(
       expect.objectContaining({ where: { id: MSG } }),
@@ -137,17 +196,9 @@ describe('InboundMessageProcessor', () => {
   });
 
   it('calls the Point 3 coordinator exactly once, with Message.id as request_id', async () => {
-    const runner = buildRunner();
-    const p = new InboundMessageProcessor(
-      buildPrisma(),
-      runner,
-      buildSequencer(),
-      buildSender(),
-      buildAudio(),
-      config,
-    );
+    const { subject, runner } = buildSubject();
 
-    await p.process(job());
+    await subject.process(job());
 
     expect(runner.run).toHaveBeenCalledTimes(1);
     expect(runner.run).toHaveBeenCalledWith(
@@ -162,104 +213,82 @@ describe('InboundMessageProcessor', () => {
   });
 
   it('takes the tenant from the CONVERSATION row, not from the job payload', async () => {
-    const prisma = buildPrisma();
-    const p = new InboundMessageProcessor(
-      prisma,
-      buildRunner(),
-      buildSequencer(),
-      buildSender(),
-      buildAudio(),
-      config,
-    );
+    const { subject, processing } = buildSubject();
 
-    // A payload claiming another tenant must be refused outright.
     await expect(
-      p.process(job({ tenantId: 'tenant-invasor' })),
-    ).rejects.toThrow(/não pertence ao tenant/);
+      subject.process(job({ tenantId: 'tenant-invasor' })),
+    ).rejects.toMatchObject({ code: 'INVALID_JOB' });
+    expect(processing.beginAttempt).not.toHaveBeenCalled();
   });
 
   it('rejects a job whose message belongs to another conversation', async () => {
-    const p = new InboundMessageProcessor(
-      buildPrisma(),
-      buildRunner(),
-      buildSequencer(),
-      buildSender(),
-      buildAudio(),
-      config,
-    );
+    const { subject, processing } = buildSubject();
+
     await expect(
-      p.process(job({ conversationId: 'conv-alheia' })),
-    ).rejects.toThrow(/não pertence à conversa/);
+      subject.process(job({ conversationId: 'conv-alheia' })),
+    ).rejects.toMatchObject({ code: 'INVALID_JOB' });
+    expect(processing.beginAttempt).not.toHaveBeenCalled();
+  });
+
+  it('rejects a delayed job from an older administrative generation', async () => {
+    const prisma = buildPrisma({
+      message: { processingReprocessCount: 1 },
+    });
+    const { subject, processing, runner } = buildSubject({ prisma });
+
+    await expect(
+      subject.process(job({ reprocessGeneration: 0 })),
+    ).rejects.toMatchObject({ code: 'INVALID_JOB' });
+    expect(processing.beginAttempt).not.toHaveBeenCalled();
+    expect(runner.run).not.toHaveBeenCalled();
   });
 
   it('rejects a forged sequence that differs from the official Redis ticket', async () => {
     const sequencer = buildSequencer();
     sequencer.getTickets.mockResolvedValueOnce([2]);
-    const runner = buildRunner();
-    const p = new InboundMessageProcessor(
-      buildPrisma(),
-      runner,
-      sequencer,
-      buildSender(),
-      buildAudio(),
-      config,
-    );
+    const { subject, runner, processing } = buildSubject({ sequencer });
 
-    await expect(p.process(job({ seq: 99 }))).rejects.toThrow(/ticket oficial/);
+    await expect(subject.process(job({ seq: 99 }))).rejects.toMatchObject({
+      code: 'INVALID_JOB',
+    });
     expect(runner.run).not.toHaveBeenCalled();
+    expect(processing.beginAttempt).not.toHaveBeenCalled();
   });
 
   it('rejects a job whose message no longer exists', async () => {
-    const p = new InboundMessageProcessor(
-      buildPrisma({ message: null }),
-      buildRunner(),
-      buildSequencer(),
-      buildSender(),
-      buildAudio(),
-      config,
-    );
-    await expect(p.process(job())).rejects.toThrow(/não existe/);
+    const { subject, processing } = buildSubject({
+      prisma: buildPrisma({ message: null }),
+    });
+
+    await expect(subject.process(job())).rejects.toMatchObject({
+      code: 'MESSAGE_NOT_FOUND',
+    });
+    expect(processing.beginAttempt).not.toHaveBeenCalled();
   });
 
   it('persists the reply BEFORE sending it', async () => {
-    const prisma = buildPrisma();
-    const sender = buildSender();
-    const p = new InboundMessageProcessor(
-      prisma,
-      buildRunner(),
-      buildSequencer(),
-      sender,
-      buildAudio(),
-      config,
-    );
+    const { subject, processing, outbound } = buildSubject();
 
-    await p.process(job());
+    await subject.process(job());
 
-    expect(prisma.message.create).toHaveBeenCalledWith(
+    expect(processing.persistResponse).toHaveBeenCalledWith(
       expect.objectContaining({
-        data: expect.objectContaining({ senderType: 'AGENT', content: 'Olá!' }),
+        inboundMessageId: MSG,
+        conversationId: CONV,
+        content: 'Olá!',
       }),
     );
-    const persistOrder = (prisma.message.create as jest.Mock).mock
-      .invocationCallOrder[0];
-    const sendOrder = sender.sendText.mock.invocationCallOrder[0];
+    const persistOrder = processing.persistResponse.mock.invocationCallOrder[0];
+    const sendOrder = outbound.deliverWhatsApp.mock.invocationCallOrder[0];
     expect(persistOrder).toBeLessThan(sendOrder);
   });
 
   it('waits for its turn before doing any work', async () => {
     const sequencer = buildSequencer();
     sequencer.getTickets.mockResolvedValueOnce([7]);
-    const runner = buildRunner();
-    const p = new InboundMessageProcessor(
-      buildPrisma(),
-      runner,
-      sequencer,
-      buildSender(),
-      buildAudio(),
-      config,
-    );
+    const { subject, runner } = buildSubject({ sequencer });
 
-    await p.process(job({ seq: 7 }));
+    await subject.process(job({ seq: 7 }));
 
     expect(sequencer.waitForTurn).toHaveBeenCalledWith(
       TENANT,
@@ -268,7 +297,7 @@ describe('InboundMessageProcessor', () => {
       expect.any(Object),
     );
     const waitOrder = sequencer.waitForTurn.mock.invocationCallOrder[0];
-    const runOrder = (runner.run as jest.Mock).mock.invocationCallOrder[0];
+    const runOrder = runner.run.mock.invocationCallOrder[0];
     expect(waitOrder).toBeLessThan(runOrder);
   });
 
@@ -276,81 +305,73 @@ describe('InboundMessageProcessor', () => {
     const sequencer = buildSequencer();
     sequencer.getTickets.mockResolvedValueOnce([4]);
     sequencer.waitForTurn.mockResolvedValue(false);
-    const runner = buildRunner();
-    const p = new InboundMessageProcessor(
-      buildPrisma(),
-      runner,
-      sequencer,
-      buildSender(),
-      buildAudio(),
-      config,
-    );
+    const { subject, runner, processing } = buildSubject({ sequencer });
 
-    await expect(p.process(job({ seq: 4 }))).rejects.toThrow(/ordem/);
+    await expect(
+      subject.process(job({ seq: 4 }), {
+        queueAttempt: 1,
+        maxAttempts: 3,
+        jobId: 'job-4',
+      }),
+    ).rejects.toMatchObject({ code: 'ORDER_WAIT_TIMEOUT', retryable: true });
     expect(runner.run).not.toHaveBeenCalled();
+    expect(processing.failAttempt).toHaveBeenCalledWith(
+      expect.objectContaining({ final: false }),
+    );
+    expect(sequencer.complete).not.toHaveBeenCalled();
   });
 
   it('lock_lost fails the job, sends nothing and records the handoff', async () => {
-    const prisma = buildPrisma();
-    const sender = buildSender();
-    const p = new InboundMessageProcessor(
-      prisma,
-      buildRunner({ status: 'lock_lost' }),
-      buildSequencer(),
-      sender,
-      buildAudio(),
-      config,
-    );
+    const { subject, outbound, processing } = buildSubject({
+      runner: buildRunner({ status: 'lock_lost' }),
+    });
 
-    await expect(p.process(job())).rejects.toThrow(/lock perdido/);
-    // The stale worker's answer never reaches the patient…
-    expect(sender.sendText).not.toHaveBeenCalled();
-    expect(prisma.message.create).not.toHaveBeenCalled();
-    // …and an operator can see why.
-    expect(prisma.conversation.update).toHaveBeenCalledWith(
+    await expect(subject.process(job())).rejects.toMatchObject({
+      code: 'LOCK_LOST',
+      retryable: false,
+    });
+    expect(outbound.deliverWhatsApp).not.toHaveBeenCalled();
+    expect(processing.persistResponse).not.toHaveBeenCalled();
+    expect(processing.failAttempt).toHaveBeenCalledWith(
       expect.objectContaining({
-        data: expect.objectContaining({
-          needsHandoff: true,
-          handoffReason: 'conversation_lock_lost',
-        }),
+        final: true,
+        handoffReason: 'conversation_lock_lost',
       }),
     );
   });
 
   it('lock_unavailable fails the job instead of dropping the message', async () => {
-    const sender = buildSender();
-    const p = new InboundMessageProcessor(
-      buildPrisma(),
-      buildRunner({ status: 'lock_unavailable' }),
-      buildSequencer(),
-      sender,
-      buildAudio(),
-      config,
-    );
+    const { subject, outbound, processing, sequencer } = buildSubject({
+      runner: buildRunner({ status: 'lock_unavailable' }),
+    });
 
-    await expect(p.process(job())).rejects.toThrow(/lock indisponível/);
-    expect(sender.sendText).not.toHaveBeenCalled();
+    await expect(
+      subject.process(job(), {
+        queueAttempt: 1,
+        maxAttempts: 3,
+        jobId: 'job-lock',
+      }),
+    ).rejects.toMatchObject({ code: 'LOCK_UNAVAILABLE', retryable: true });
+    expect(outbound.deliverWhatsApp).not.toHaveBeenCalled();
+    expect(processing.failAttempt).toHaveBeenCalledWith(
+      expect.objectContaining({ final: false }),
+    );
+    expect(sequencer.complete).not.toHaveBeenCalled();
   });
 
-  it('always advances the cursor, even when the turn fails', async () => {
+  it('advances the cursor after a terminal failure', async () => {
     const sequencer = buildSequencer();
     sequencer.getTickets.mockResolvedValueOnce([3]);
-    const p = new InboundMessageProcessor(
-      buildPrisma(),
-      buildRunner({ status: 'lock_lost' }),
+    const { subject } = buildSubject({
+      runner: buildRunner({ status: 'lock_lost' }),
       sequencer,
-      buildSender(),
-      buildAudio(),
-      config,
-    );
+    });
 
-    await expect(p.process(job({ seq: 3 }))).rejects.toThrow();
-    // Otherwise one bad job would block every later message of this
-    // conversation forever.
+    await expect(subject.process(job({ seq: 3 }))).rejects.toThrow();
     expect(sequencer.complete).toHaveBeenCalledWith(TENANT, CONV, 3);
   });
 
-  it('skips the WhatsApp send when the tenant has no WhatsApp configured', async () => {
+  it('records a terminal failure when the tenant has no WhatsApp configured', async () => {
     const prisma = buildPrisma({
       conversation: {
         id: CONV,
@@ -360,22 +381,20 @@ describe('InboundMessageProcessor', () => {
         tenant: { id: TENANT, vertical: 'HEALTHCARE', metadata: {} },
       },
     });
-    const sender = buildSender();
-    const p = new InboundMessageProcessor(
+    const { subject, runner, outbound, processing, sequencer } = buildSubject({
       prisma,
-      buildRunner(),
-      buildSequencer(),
-      sender,
-      buildAudio(),
-      config,
+    });
+
+    await expect(subject.process(job())).rejects.toMatchObject({
+      code: 'WHATSAPP_CONFIG_MISSING',
+      retryable: false,
+    });
+    expect(runner.run).not.toHaveBeenCalled();
+    expect(outbound.deliverWhatsApp).not.toHaveBeenCalled();
+    expect(processing.failAttempt).toHaveBeenCalledWith(
+      expect.objectContaining({ final: true }),
     );
-
-    await p.process(job());
-
-    // The reply is still recorded for the dashboard…
-    expect(prisma.message.create).toHaveBeenCalled();
-    // …but nothing is pushed to Meta.
-    expect(sender.sendText).not.toHaveBeenCalled();
+    expect(sequencer.complete).toHaveBeenCalledWith(TENANT, CONV, 1);
   });
 
   it('builds history only from messages that precede the current one', async () => {
@@ -404,17 +423,9 @@ describe('InboundMessageProcessor', () => {
     sequencer.getTickets
       .mockResolvedValueOnce([2])
       .mockResolvedValueOnce([3, 1]);
-    const runner = buildRunner();
-    const p = new InboundMessageProcessor(
-      prisma,
-      runner,
-      sequencer,
-      buildSender(),
-      buildAudio(),
-      config,
-    );
+    const { subject, runner } = buildSubject({ prisma, sequencer });
 
-    await p.process(job({ seq: 2 }));
+    await subject.process(job({ seq: 2 }));
 
     expect(prisma.message.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -441,18 +452,10 @@ describe('InboundMessageProcessor', () => {
         },
       },
     });
-    const runner = buildRunner();
     const audio = buildAudio();
-    const p = new InboundMessageProcessor(
-      prisma,
-      runner,
-      buildSequencer(),
-      buildSender(),
-      audio,
-      config,
-    );
+    const { subject, runner } = buildSubject({ prisma, audio });
 
-    await p.process(job());
+    await subject.process(job());
 
     expect(audio.transcribe).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -493,17 +496,9 @@ describe('InboundMessageProcessor', () => {
         },
       },
     });
-    const runner = buildRunner();
-    const p = new InboundMessageProcessor(
-      prisma,
-      runner,
-      buildSequencer(),
-      buildSender(),
-      buildAudio(),
-      config,
-    );
+    const { subject, runner } = buildSubject({ prisma });
 
-    await p.process(job());
+    await subject.process(job());
 
     expect(runner.run).toHaveBeenCalledWith(
       expect.objectContaining({ vertical: 'EDUCATION' }),
@@ -511,17 +506,85 @@ describe('InboundMessageProcessor', () => {
   });
 
   it('fails the job when WhatsApp reports that delivery failed', async () => {
-    const sender = buildSender();
-    sender.sendText.mockResolvedValue(false);
-    const p = new InboundMessageProcessor(
-      buildPrisma(),
-      buildRunner(),
-      buildSequencer(),
-      sender,
-      buildAudio(),
-      config,
+    const outbound = buildOutbound();
+    outbound.deliverWhatsApp.mockRejectedValue(
+      new AgentJobError('WHATSAPP_RETRYABLE', true),
     );
+    const { subject, processing, sequencer } = buildSubject({ outbound });
 
-    await expect(p.process(job())).rejects.toThrow(/envio falhou/);
+    await expect(
+      subject.process(job(), {
+        queueAttempt: 1,
+        maxAttempts: 3,
+        jobId: 'job-send',
+      }),
+    ).rejects.toMatchObject({ code: 'WHATSAPP_RETRYABLE', retryable: true });
+    expect(processing.failAttempt).toHaveBeenCalledWith(
+      expect.objectContaining({ final: false }),
+    );
+    expect(sequencer.complete).not.toHaveBeenCalled();
+  });
+
+  it('reuses a response persisted by an earlier attempt without rerunning the agent', async () => {
+    const processing = buildProcessing({
+      id: 'attempt-2',
+      number: 2,
+      alreadyCompleted: false,
+      response: { id: 'agent-existing', content: 'resposta persistida' },
+    });
+    const { subject, runner, outbound } = buildSubject({ processing });
+
+    await subject.process(job(), {
+      queueAttempt: 2,
+      maxAttempts: 3,
+      jobId: 'job-retry',
+    });
+
+    expect(runner.run).not.toHaveBeenCalled();
+    expect(processing.persistResponse).not.toHaveBeenCalled();
+    expect(outbound.deliverWhatsApp).toHaveBeenCalledWith(
+      expect.objectContaining({
+        messageId: 'agent-existing',
+        content: 'resposta persistida',
+      }),
+    );
+  });
+
+  it('does not finalize state or FIFO from a superseded worker attempt', async () => {
+    const processing = buildProcessing();
+    processing.completeAttempt.mockResolvedValue(false);
+    const { subject, sequencer } = buildSubject({ processing });
+
+    await expect(
+      subject.process(job(), {
+        queueAttempt: 3,
+        maxAttempts: 3,
+        jobId: 'stale-worker',
+      }),
+    ).rejects.toMatchObject({
+      code: 'ATTEMPT_SUPERSEDED',
+      retryable: true,
+    });
+
+    expect(processing.failAttempt).not.toHaveBeenCalled();
+    expect(sequencer.complete).not.toHaveBeenCalled();
+  });
+
+  it('treats a replay of a completed message as a no-op and settles its cursor', async () => {
+    const processing = buildProcessing({
+      id: '',
+      number: 1,
+      alreadyCompleted: true,
+      response: { id: 'agent-existing', content: 'resposta persistida' },
+    });
+    const { subject, runner, outbound, sequencer } = buildSubject({
+      processing,
+    });
+
+    await subject.process(job());
+
+    expect(runner.run).not.toHaveBeenCalled();
+    expect(outbound.deliverWhatsApp).not.toHaveBeenCalled();
+    expect(sequencer.complete).toHaveBeenCalledWith(TENANT, CONV, 1);
   });
 });

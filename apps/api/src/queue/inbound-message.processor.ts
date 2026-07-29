@@ -1,40 +1,219 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ConversationAgentRunnerService } from '../conversations/conversation-agent-runner.service';
 import { MessageSenderType } from '../generated/prisma/enums';
 import { PrismaService } from '../prisma/prisma.service';
 import { WhatsAppInboundAudioService } from '../whatsapp/whatsapp-inbound-audio.service';
-import { WhatsAppSenderService } from '../whatsapp/whatsapp-sender.service';
 import type { TenantMeta } from '../tenants/tenants.service';
-import { InboundMessageJob } from './agent-queue.constants';
+import { AgentJobError, normalizeAgentJobError } from './agent-job.errors';
+import {
+  InboundMessageJob,
+  inboundMessageJobId,
+} from './agent-queue.constants';
 import { ConversationSequencerService } from './conversation-sequencer.service';
+import { InboundMessageProcessingService } from './inbound-message-processing.service';
+import { OutboundDeliveryService } from './outbound-delivery.service';
+
+export interface JobExecutionContext {
+  queueAttempt: number;
+  maxAttempts: number;
+  jobId: string;
+}
 
 /**
- * Point 4 — everything the webhook used to do inline, now off the request.
+ * Executes one durable inbound-message attempt.
  *
- * The job carries only ids. Every fact this processor acts on is re-read from
- * Postgres, so a stale or forged payload cannot steer execution: the tenant
- * comes from the Conversation row, never from the job body.
- *
- * The conversation lock is NOT re-implemented here. This delegates to the
- * Point 3 runner, which owns acquisition, renewal, the ownership token and
- * the lock_lost semantics.
+ * The processor reuses a response already linked to the inbound Message and
+ * delegates each outbound chunk to its PostgreSQL delivery ledger. It only
+ * advances the FIFO cursor after success or a terminal failure; a transient
+ * failure keeps later messages behind this one while BullMQ retries it.
  */
 @Injectable()
 export class InboundMessageProcessor {
-  private readonly logger = new Logger(InboundMessageProcessor.name);
-
   constructor(
     private readonly prisma: PrismaService,
     private readonly runner: ConversationAgentRunnerService,
     private readonly sequencer: ConversationSequencerService,
-    private readonly whatsapp: WhatsAppSenderService,
+    private readonly processing: InboundMessageProcessingService,
+    private readonly outbound: OutboundDeliveryService,
     private readonly inboundAudio: WhatsAppInboundAudioService,
     private readonly config: ConfigService,
   ) {}
 
-  async process(job: InboundMessageJob): Promise<void> {
-    // ── Re-read the authoritative rows ───────────────────────────────────
+  async process(
+    job: InboundMessageJob,
+    execution: JobExecutionContext = {
+      queueAttempt: 1,
+      maxAttempts: 1,
+      jobId: inboundMessageJobId(job.messageId),
+    },
+  ): Promise<void> {
+    const authoritative = await this.loadAuthoritativeJob(job);
+    await this.assertOfficialSequence(authoritative, job.seq);
+
+    const attempt = await this.processing.beginAttempt({
+      messageId: authoritative.message.id,
+      queueAttempt: execution.queueAttempt,
+      maxAttempts: execution.maxAttempts,
+      jobId: execution.jobId,
+    });
+    if (attempt.alreadyCompleted) {
+      await this.sequencer.complete(
+        authoritative.tenantId,
+        authoritative.conversationId,
+        job.seq,
+      );
+      return;
+    }
+
+    let terminal = false;
+    try {
+      const executionConfig = this.requireExecutionConfig(authoritative);
+      const ordered = await this.sequencer.waitForTurn(
+        authoritative.tenantId,
+        authoritative.conversationId,
+        job.seq,
+        {
+          timeoutMs: Number(
+            this.config.get<string>('AGENT_ORDER_WAIT_MS', '60000'),
+          ),
+        },
+      );
+      if (!ordered) {
+        throw new AgentJobError('ORDER_WAIT_TIMEOUT', true);
+      }
+
+      let response = attempt.response;
+      if (!response) {
+        const messageContent = await this.resolveMessageContent({
+          id: authoritative.message.id,
+          content: authoritative.message.content,
+          metadata: authoritative.message.metadata,
+          tenantId: authoritative.tenantId,
+          contactId: authoritative.contactId,
+          vertical: executionConfig.vertical,
+          apiToken: executionConfig.whatsapp.apiToken,
+        });
+        const history = await this.buildHistory(
+          authoritative.tenantId,
+          authoritative.conversationId,
+          authoritative.message.id,
+          authoritative.message.createdAt,
+          job.seq,
+        );
+        const outcome = await this.runner.run({
+          tenantId: authoritative.tenantId,
+          conversationId: authoritative.conversationId,
+          contactId: authoritative.contactId,
+          vertical: executionConfig.vertical,
+          message: messageContent,
+          history,
+          requestId: authoritative.message.id,
+        });
+        if (outcome.status === 'lock_unavailable') {
+          throw new AgentJobError('LOCK_UNAVAILABLE', true);
+        }
+        if (outcome.status === 'lock_lost') {
+          throw new AgentJobError('LOCK_LOST', false);
+        }
+        if (!outcome.reply?.reply) {
+          throw new AgentJobError('AGENT_UNAVAILABLE', true);
+        }
+        response = await this.processing.persistResponse({
+          inboundMessageId: authoritative.message.id,
+          conversationId: authoritative.conversationId,
+          content: outcome.reply.reply,
+          needsHandoff: outcome.reply.needsHandoff,
+          handoffReason: outcome.reply.handoffReason,
+        });
+      }
+
+      await this.outbound.deliverWhatsApp({
+        messageId: response.id,
+        phoneNumberId: executionConfig.whatsapp.phoneNumberId,
+        apiToken: executionConfig.whatsapp.apiToken,
+        recipient: executionConfig.recipient,
+        content: response.content,
+      });
+      const completed = await this.processing.completeAttempt({
+        messageId: authoritative.message.id,
+        attemptId: attempt.id,
+      });
+      if (!completed) {
+        throw new AgentJobError('ATTEMPT_SUPERSEDED', true);
+      }
+      terminal = true;
+    } catch (error: unknown) {
+      const failure = normalizeAgentJobError(error);
+      if (failure.code === 'ATTEMPT_SUPERSEDED') {
+        terminal = false;
+        throw failure;
+      }
+      terminal =
+        !failure.retryable || execution.queueAttempt >= execution.maxAttempts;
+      await this.processing.failAttempt({
+        messageId: authoritative.message.id,
+        conversationId: authoritative.conversationId,
+        attemptId: attempt.id,
+        error: failure,
+        final: terminal,
+        handoffReason:
+          failure.code === 'LOCK_LOST'
+            ? 'conversation_lock_lost'
+            : failure.code === 'WHATSAPP_AMBIGUOUS'
+              ? 'whatsapp_delivery_ambiguous'
+              : undefined,
+      });
+      throw failure;
+    } finally {
+      if (terminal) {
+        await this.sequencer.complete(
+          authoritative.tenantId,
+          authoritative.conversationId,
+          job.seq,
+        );
+      }
+    }
+  }
+
+  async finalizeQueueFailure(
+    job: InboundMessageJob,
+    code: 'JOB_STALLED' | 'PROCESSING_INFRASTRUCTURE' = 'JOB_STALLED',
+  ): Promise<void> {
+    const authoritative = await this.loadAuthoritativeJob(job);
+    await this.assertOfficialSequence(authoritative, job.seq);
+    await this.processing.finalizeOrphanedAttempt({
+      messageId: authoritative.message.id,
+      conversationId: authoritative.conversationId,
+      code,
+    });
+    await this.sequencer.complete(
+      authoritative.tenantId,
+      authoritative.conversationId,
+      job.seq,
+    );
+  }
+
+  private async loadAuthoritativeJob(job: InboundMessageJob): Promise<{
+    message: {
+      id: string;
+      content: string;
+      metadata: unknown;
+      createdAt: Date;
+    };
+    conversationId: string;
+    tenantId: string;
+    contactId: string;
+    vertical: string;
+    recipient: string | null;
+    whatsapp:
+      | {
+          enabled?: boolean;
+          phoneNumberId?: string;
+          apiToken?: string;
+        }
+      | undefined;
+  }> {
     const message = await this.prisma.message.findUnique({
       where: { id: job.messageId },
       select: {
@@ -44,19 +223,18 @@ export class InboundMessageProcessor {
         createdAt: true,
         conversationId: true,
         senderType: true,
+        processingReprocessCount: true,
       },
     });
-    if (!message) {
-      throw new Error(`Message ${job.messageId} não existe`);
-    }
+    if (!message) throw new AgentJobError('MESSAGE_NOT_FOUND', false);
     if (message.senderType !== MessageSenderType.CONTACT) {
-      throw new Error(`Message ${job.messageId} não é de um contato`);
+      throw new AgentJobError('UNSUPPORTED_MESSAGE', false);
+    }
+    if (message.processingReprocessCount !== (job.reprocessGeneration ?? 0)) {
+      throw new AgentJobError('INVALID_JOB', false);
     }
     if (message.conversationId !== job.conversationId) {
-      // The payload disagrees with the database — refuse rather than trust it.
-      throw new Error(
-        `Message ${job.messageId} não pertence à conversa ${job.conversationId}`,
-      );
+      throw new AgentJobError('INVALID_JOB', false);
     }
 
     const conversation = await this.prisma.conversation.findUnique({
@@ -66,157 +244,90 @@ export class InboundMessageProcessor {
         tenantId: true,
         contactId: true,
         contact: { select: { id: true, phone: true } },
-        tenant: { select: { id: true, vertical: true, metadata: true } },
+        tenant: { select: { vertical: true, metadata: true } },
       },
     });
-    if (!conversation) {
-      throw new Error(`Conversa ${message.conversationId} não existe`);
-    }
-    if (conversation.tenantId !== job.tenantId) {
-      throw new Error(
-        `Conversa ${conversation.id} não pertence ao tenant informado no job`,
-      );
-    }
-    if (!conversation.contactId || !conversation.contact) {
-      throw new Error(`Conversa ${conversation.id} não tem contato associado`);
-    }
-
     if (
-      conversation.tenant.vertical !== 'HEALTHCARE' &&
-      conversation.tenant.vertical !== 'EDUCATION'
+      !conversation ||
+      conversation.tenantId !== job.tenantId ||
+      !conversation.contactId ||
+      !conversation.contact
     ) {
-      throw new Error(
-        `Conversa ${conversation.id}: vertical sem agente de WhatsApp`,
-      );
+      throw new AgentJobError('INVALID_JOB', false);
     }
-
     const waConfig = ((conversation.tenant.metadata ?? {}) as TenantMeta)
       .whatsappConfig;
-
-    const [officialSeq] = await this.sequencer.getTickets(
-      conversation.tenantId,
-      conversation.id,
-      [message.id],
-    );
-    if (officialSeq !== job.seq) {
-      throw new Error(
-        `Message ${message.id}: ordem do job não corresponde ao ticket oficial`,
-      );
-    }
-
-    // ── Wait for this conversation's turn ────────────────────────────────
-    // The lock prevents overlap; this preserves ORDER. Without it, job B
-    // could win the lock before job A of the same conversation.
-    const ordered = await this.sequencer.waitForTurn(
-      conversation.tenantId,
-      conversation.id,
-      job.seq,
-      {
-        timeoutMs: Number(
-          this.config.get<string>('AGENT_ORDER_WAIT_MS', '60000'),
-        ),
-      },
-    );
-    if (!ordered) {
-      // Failing is correct: processing out of order would answer the patient's
-      // second message before the first.
-      throw new Error(
-        `Conversa ${conversation.id}: ordem ${job.seq} não pôde ser respeitada`,
-      );
-    }
-
-    try {
-      // ── History is loaded HERE, not in the HTTP request ────────────────
-      const messageContent = await this.resolveMessageContent({
+    return {
+      message: {
         id: message.id,
         content: message.content,
         metadata: message.metadata,
-        tenantId: conversation.tenantId,
-        contactId: conversation.contactId,
-        vertical: conversation.tenant.vertical,
-        apiToken: waConfig?.apiToken,
-      });
-      const history = await this.buildHistory(
-        conversation.tenantId,
-        conversation.id,
-        message.id,
-        message.createdAt,
-        job.seq,
-      );
+        createdAt: message.createdAt,
+      },
+      conversationId: conversation.id,
+      tenantId: conversation.tenantId,
+      contactId: conversation.contactId,
+      vertical: conversation.tenant.vertical,
+      recipient: conversation.contact.phone,
+      whatsapp: waConfig,
+    };
+  }
 
-      const outcome = await this.runner.run({
-        tenantId: conversation.tenantId,
-        conversationId: conversation.id,
-        contactId: conversation.contactId,
-        vertical: conversation.tenant.vertical,
-        message: messageContent,
-        history,
-        // Point 3 contract: the Message id is the request id, so every state
-        // mutation keeps its idempotency key across retries of this job.
-        requestId: message.id,
-      });
-
-      if (outcome.status === 'lock_unavailable') {
-        // Another execution owns the conversation. Surfacing the failure lets
-        // the queue decide; silently completing would drop the message.
-        throw new Error(
-          `Conversa ${conversation.id}: lock indisponível — job será reprocessado`,
-        );
-      }
-
-      if (outcome.status === 'lock_lost') {
-        // The reply may describe work done by a worker that no longer owned
-        // the conversation. It must not be sent, and the job must not be
-        // marked done.
-        await this.persistHandoff(conversation.id, 'conversation_lock_lost');
-        throw new Error(
-          `Conversa ${conversation.id}: lock perdido durante a execução — resposta descartada`,
-        );
-      }
-
-      const reply = outcome.reply;
-      if (!reply?.reply) {
-        throw new Error(
-          `Conversa ${conversation.id}: agente não produziu resposta`,
-        );
-      }
-
-      // ── Persist BEFORE sending, so the job never completes with an
-      //    unrecorded answer.
-      await this.prisma.message.create({
-        data: {
-          conversationId: conversation.id,
-          senderType: MessageSenderType.AGENT,
-          content: reply.reply,
-        },
-      });
-      if (reply.needsHandoff) {
-        await this.persistHandoff(conversation.id, reply.handoffReason ?? null);
-      }
-
-      if (waConfig?.enabled && waConfig.phoneNumberId && waConfig.apiToken) {
-        const sent = await this.whatsapp.sendText(
-          waConfig.phoneNumberId,
-          waConfig.apiToken,
-          conversation.contact.phone ?? '',
-          reply.reply,
-        );
-        if (!sent) {
-          throw new Error(
-            `Conversa ${conversation.id}: resposta persistida, mas envio falhou`,
-          );
-        }
-      }
-    } finally {
-      // Always advance, even on failure: otherwise one bad job would block
-      // every later message of this conversation indefinitely. Retry policy
-      // is Point 5.
-      await this.sequencer.complete(
-        conversation.tenantId,
-        conversation.id,
-        job.seq,
-      );
+  private async assertOfficialSequence(
+    authoritative: {
+      tenantId: string;
+      conversationId: string;
+      message: { id: string };
+    },
+    claimedSequence: number,
+  ): Promise<void> {
+    const [officialSequence] = await this.sequencer.getTickets(
+      authoritative.tenantId,
+      authoritative.conversationId,
+      [authoritative.message.id],
+    );
+    if (officialSequence !== claimedSequence) {
+      throw new AgentJobError('INVALID_JOB', false);
     }
+  }
+
+  private requireExecutionConfig(authoritative: {
+    vertical: string;
+    recipient: string | null;
+    whatsapp:
+      | {
+          enabled?: boolean;
+          phoneNumberId?: string;
+          apiToken?: string;
+        }
+      | undefined;
+  }): {
+    vertical: 'HEALTHCARE' | 'EDUCATION';
+    recipient: string;
+    whatsapp: { phoneNumberId: string; apiToken: string };
+  } {
+    if (
+      authoritative.vertical !== 'HEALTHCARE' &&
+      authoritative.vertical !== 'EDUCATION'
+    ) {
+      throw new AgentJobError('UNSUPPORTED_VERTICAL', false);
+    }
+    if (
+      !authoritative.whatsapp?.enabled ||
+      !authoritative.whatsapp.phoneNumberId ||
+      !authoritative.whatsapp.apiToken ||
+      !authoritative.recipient
+    ) {
+      throw new AgentJobError('WHATSAPP_CONFIG_MISSING', false);
+    }
+    return {
+      vertical: authoritative.vertical,
+      recipient: authoritative.recipient,
+      whatsapp: {
+        phoneNumberId: authoritative.whatsapp.phoneNumberId,
+        apiToken: authoritative.whatsapp.apiToken,
+      },
+    };
   }
 
   /** Prior turns, excluding the message being processed. */
@@ -228,7 +339,7 @@ export class InboundMessageProcessor {
     currentSeq: number,
     limit = 10,
   ): Promise<{ role: string; content: string }[]> {
-    const msgs = await this.prisma.message.findMany({
+    const messages = await this.prisma.message.findMany({
       where: {
         conversationId,
         id: { not: currentMessageId },
@@ -242,25 +353,25 @@ export class InboundMessageProcessor {
         createdAt: true,
       },
     });
-    const contacts = msgs.filter(
+    const contactMessages = messages.filter(
       (message) => message.senderType === MessageSenderType.CONTACT,
     );
     const ticketValues = await this.sequencer.getTickets(
       tenantId,
       conversationId,
-      contacts.map((message) => message.id),
+      contactMessages.map((message) => message.id),
     );
     const tickets = new Map(
-      contacts.map((message, index) => [message.id, ticketValues[index]]),
+      contactMessages.map((message, index) => [
+        message.id,
+        ticketValues[index],
+      ]),
     );
-
-    return msgs
+    return messages
       .reverse()
       .filter((message) => {
         if (message.senderType !== MessageSenderType.CONTACT) return true;
         const ticket = tickets.get(message.id);
-        // Legacy/non-WhatsApp contact messages have no queue ticket; only
-        // include them when they were persisted before this inbound turn.
         return ticket !== null && ticket !== undefined
           ? ticket < currentSeq
           : message.createdAt < currentCreatedAt;
@@ -282,7 +393,7 @@ export class InboundMessageProcessor {
     tenantId: string;
     contactId: string;
     vertical: string;
-    apiToken?: string;
+    apiToken: string;
   }): Promise<string> {
     const metadata =
       params.metadata &&
@@ -290,20 +401,17 @@ export class InboundMessageProcessor {
       !Array.isArray(params.metadata)
         ? (params.metadata as Record<string, unknown>)
         : {};
-
     if (
       metadata.messageType !== 'audio' ||
       metadata.transcriptionPending !== true
     ) {
       return params.content;
     }
-
     const mediaId =
       typeof metadata.mediaId === 'string' ? metadata.mediaId : null;
-    if (!mediaId || !params.apiToken) {
-      throw new Error(`Message ${params.id}: áudio sem configuração válida`);
+    if (!mediaId) {
+      throw new AgentJobError('UNSUPPORTED_MESSAGE', false);
     }
-
     const transcribed = await this.inboundAudio.transcribe({
       mediaId,
       apiToken: params.apiToken,
@@ -313,7 +421,6 @@ export class InboundMessageProcessor {
     });
     const content =
       transcribed ?? '[Áudio recebido — não foi possível transcrever]';
-
     await this.prisma.message.update({
       where: { id: params.id },
       data: {
@@ -325,16 +432,5 @@ export class InboundMessageProcessor {
       },
     });
     return content;
-  }
-
-  /** Sticky audit flag — a later success never clears a prior failure. */
-  private async persistHandoff(
-    conversationId: string,
-    reason: string | null,
-  ): Promise<void> {
-    await this.prisma.conversation.update({
-      where: { id: conversationId },
-      data: { needsHandoff: true, handoffReason: reason },
-    });
   }
 }

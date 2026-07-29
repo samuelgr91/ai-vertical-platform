@@ -58,7 +58,10 @@ WhatsApp ingress is asynchronous: the API persists and deduplicates the
 inbound `Message`, confirms a BullMQ enqueue in Redis and returns to Meta. A
 separate NestJS worker reloads the authoritative rows from PostgreSQL, keeps
 FIFO order per conversation, runs the agent under the distributed lock and
-persists/sends the reply. API replicas never start consumers implicitly.
+persists/sends the reply. PostgreSQL also records every processing attempt and
+outbound chunk, so BullMQ retries or worker restarts reuse the same response
+instead of invoking the agent or messaging the patient twice. API replicas
+never start consumers implicitly.
 
 ## Repository layout
 
@@ -159,6 +162,40 @@ Two properties worth knowing:
   `version` never restarts; otherwise a stale `expectedVersion` could look
   valid again (the ABA problem).
 
+## Asynchronous processing reliability
+
+Each inbound WhatsApp `Message` is the durable identity of one logical job.
+Its processing state moves through `PENDING_ENQUEUE`, `QUEUED`, `PROCESSING`,
+`RETRY_SCHEDULED` and finally `COMPLETED` or `FAILED`. Attempts are append-only
+rows with sanitized error codes; PostgreSQL remains authoritative if Redis or
+a worker restarts.
+
+BullMQ retries only transient failures, with an explicit attempt budget and
+exponential backoff. Permanent failures stop immediately. While a message is
+retrying, its FIFO cursor does not advance, so later messages in the same
+conversation cannot overtake it. After terminal failure, handoff is claimed
+once. Out-of-order terminal results are retained as settled markers, but the
+FIFO cursor advances only through a contiguous prefix, so a later failure can
+never skip an older turn.
+
+The agent response has a unique `inReplyToId`, and every WhatsApp chunk has a
+delivery-ledger row. Confirmed chunks are skipped on retry. A fresh `SENDING`
+claim is treated as another worker still in flight; a stale indeterminate
+claim becomes `AMBIGUOUS` and is not blindly resent. This favors a controlled
+handoff over sending a duplicate to the patient.
+
+Authenticated operators can inspect or safely retry a failed message:
+
+| Route | Effect |
+| --- | --- |
+| `GET /conversations/:id/messages/:messageId/processing` | attempt/final status |
+| `POST /conversations/:id/messages/:messageId/reprocess` | reuses the same Message, reply and stable job id |
+
+Reprocessing requires an audit reason, is tenant/conversation scoped, and is
+refused when provider delivery is ambiguous. Its FIFO ticket is placed at the
+current tail rather than reusing the historical position. A persisted
+generation fences delayed finalizers from the prior run.
+
 ## Testing
 
 Four tiers — the first two need no live service:
@@ -171,8 +208,9 @@ pnpm --filter api test
 #    LLM classifier scripted; includes the progressive-flow suite)
 cd apps/ai-service && python -m pytest
 
-# 3. Concurrency + queue integration (REAL Postgres + REAL Redis).
-#    Proves CAS/idempotency/lock plus producer, worker, dedup and FIFO ordering.
+# 3. Concurrency + queue reliability (REAL Postgres + REAL Redis).
+#    Proves CAS/idempotency/lock, retry/backoff, crash recovery, deduplicated
+#    response delivery, producer/worker separation and FIFO during retries.
 docker compose up -d postgres redis
 pnpm --filter api prisma:migrate
 pnpm --filter api test:integration

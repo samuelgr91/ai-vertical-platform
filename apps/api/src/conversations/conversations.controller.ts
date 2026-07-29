@@ -1,7 +1,6 @@
 import {
   Body,
   Controller,
-
   Get,
   HttpCode,
   HttpStatus,
@@ -12,6 +11,8 @@ import {
   Request,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import { AgentQueueService } from '../queue/agent-queue.service';
+import { InboundMessageProcessingService } from '../queue/inbound-message-processing.service';
 import {
   ConversationAgentStateService,
   MutationOptions,
@@ -20,6 +21,7 @@ import {
 import { ConversationsService } from './conversations.service';
 import { CreateConversationDto } from './dto/create-conversation.dto';
 import { MutationEnvelopeDto } from './dto/mutation-envelope.dto';
+import { ReprocessMessageDto } from './dto/reprocess-message.dto';
 import { SendMessageDto } from './dto/send-message.dto';
 import { UpsertAgentStateDto } from './dto/upsert-agent-state.dto';
 import { UpsertPendingActionDto } from './dto/upsert-pending-action.dto';
@@ -35,6 +37,8 @@ export class ConversationsController {
   constructor(
     private readonly conversationsService: ConversationsService,
     private readonly agentStateService: ConversationAgentStateService,
+    private readonly agentQueueService: AgentQueueService,
+    private readonly processingService: InboundMessageProcessingService,
   ) {}
 
   @Get()
@@ -80,6 +84,36 @@ export class ConversationsController {
       req.user.sub,
       dto.content,
     );
+  }
+
+  @Get(':id/messages/:messageId/processing')
+  getMessageProcessing(
+    @Param('id') id: string,
+    @Param('messageId') messageId: string,
+    @Request() req: AuthRequest,
+  ) {
+    return this.processingService.getProcessingStatus({
+      tenantId: req.user.tenantId,
+      conversationId: id,
+      messageId,
+    });
+  }
+
+  @Post(':id/messages/:messageId/reprocess')
+  @HttpCode(HttpStatus.ACCEPTED)
+  reprocessMessage(
+    @Param('id') id: string,
+    @Param('messageId') messageId: string,
+    @Body() dto: ReprocessMessageDto,
+    @Request() req: AuthRequest,
+  ) {
+    return this.agentQueueService.reprocessInboundMessage({
+      tenantId: req.user.tenantId,
+      conversationId: id,
+      messageId,
+      reason: dto.reason,
+      reprocessedBy: req.user.sub,
+    });
   }
 
   // ── Agent cross-turn state (pending action for schedule/cancel/reschedule) ──

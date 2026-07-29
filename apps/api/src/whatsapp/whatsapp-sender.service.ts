@@ -1,6 +1,18 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { HttpService } from '@nestjs/axios';
 
+export type WhatsAppSendOutcome =
+  | 'sent'
+  | 'retryable_failure'
+  | 'permanent_failure'
+  | 'ambiguous_failure';
+
+export interface WhatsAppChunkSendResult {
+  outcome: WhatsAppSendOutcome;
+  providerMessageId?: string;
+  errorCode?: string;
+}
+
 /**
  * WhatsApp text.body has a hard 4096-character limit; anything longer is
  * rejected with HTTP 400 and the patient receives nothing. Split on
@@ -30,14 +42,90 @@ export function chunkForWhatsApp(text: string, limit = 4000): string[] {
  * need it. Keeping it private to the webhook service would have forced the
  * worker to duplicate the chunking and error handling.
  *
- * Behaviour is unchanged: chunked, ordered, and a failed chunk stops the
- * sequence rather than scrambling the message.
+ * Point 5 adds a structured outcome per chunk so the durable delivery ledger
+ * can retry only failures known to be safe and refuse ambiguous resends.
  */
 @Injectable()
 export class WhatsAppSenderService {
   private readonly logger = new Logger(WhatsAppSenderService.name);
 
   constructor(private readonly httpService: HttpService) {}
+
+  /**
+   * Sends exactly one persisted delivery chunk and classifies whether a retry
+   * is safe. A timeout after the request left this process is ambiguous: the
+   * provider may have accepted it, so retrying would risk a duplicate.
+   */
+  async sendChunk(
+    phoneNumberId: string,
+    token: string,
+    to: string,
+    text: string,
+  ): Promise<WhatsAppChunkSendResult> {
+    try {
+      const response = await this.httpService.axiosRef.post<{
+        messages?: { id?: string }[];
+      }>(
+        `https://graph.facebook.com/v19.0/${phoneNumberId}/messages`,
+        {
+          messaging_product: 'whatsapp',
+          to,
+          type: 'text',
+          text: { body: text },
+        },
+        {
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          timeout: 10_000,
+        },
+      );
+      return {
+        outcome: 'sent',
+        providerMessageId: response.data.messages?.[0]?.id,
+      };
+    } catch (err: unknown) {
+      const axiosErr = err as {
+        code?: string;
+        response?: { status?: number };
+      };
+      const status = axiosErr.response?.status;
+      const code = axiosErr.code;
+      let outcome: WhatsAppSendOutcome;
+      if (
+        status === 408 ||
+        status === 429 ||
+        (typeof status === 'number' && status >= 500)
+      ) {
+        outcome = 'retryable_failure';
+      } else if (typeof status === 'number') {
+        outcome = 'permanent_failure';
+      } else if (
+        code === 'ECONNREFUSED' ||
+        code === 'ENOTFOUND' ||
+        code === 'EAI_AGAIN'
+      ) {
+        outcome = 'retryable_failure';
+      } else {
+        outcome = 'ambiguous_failure';
+      }
+
+      // Never log token, recipient or text. Status/code are sufficient.
+      this.logger.warn(
+        `WhatsApp chunk failed: outcome=${outcome}, status=${status ?? 'none'}, code=${code ?? 'none'}`,
+      );
+      return {
+        outcome,
+        errorCode:
+          typeof status === 'number'
+            ? `HTTP_${status}`
+            : code
+              ? `NETWORK_${code}`
+              : 'NETWORK_UNKNOWN',
+      };
+    }
+  }
 
   async sendText(
     phoneNumberId: string,
@@ -47,35 +135,8 @@ export class WhatsAppSenderService {
   ): Promise<boolean> {
     const chunks = chunkForWhatsApp(text);
     for (let i = 0; i < chunks.length; i++) {
-      try {
-        await this.httpService.axiosRef.post(
-          `https://graph.facebook.com/v19.0/${phoneNumberId}/messages`,
-          {
-            messaging_product: 'whatsapp',
-            to,
-            type: 'text',
-            text: { body: chunks[i] },
-          },
-          {
-            headers: {
-              Authorization: `Bearer ${token}`,
-              'Content-Type': 'application/json',
-            },
-            timeout: 10_000,
-          },
-        );
-      } catch (err: unknown) {
-        const axiosErr = err as {
-          response?: { data?: unknown; status?: number };
-        };
-        // Never log the token or the full payload — only what is needed to
-        // diagnose the delivery.
-        this.logger.warn(
-          `WhatsApp send failed (chunk ${i + 1}/${chunks.length}, ${chunks[i].length} chars): ` +
-            `status ${axiosErr?.response?.status}`,
-        );
-        return false;
-      }
+      const result = await this.sendChunk(phoneNumberId, token, to, chunks[i]);
+      if (result.outcome !== 'sent') return false;
       if (i < chunks.length - 1) {
         await new Promise((r) => setTimeout(r, 150));
       }

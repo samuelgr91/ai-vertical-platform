@@ -8,6 +8,11 @@ import {
   queueName,
 } from './queue/agent-queue.constants';
 import { AgentWorkerModule } from './queue/agent-worker.module';
+import {
+  isTerminalQueueFailure,
+  processAgentJob,
+} from './queue/agent-job-handler';
+import { AgentJobRecoveryService } from './queue/agent-job-recovery.service';
 import { InboundMessageProcessor } from './queue/inbound-message.processor';
 
 /**
@@ -30,10 +35,12 @@ async function bootstrap(): Promise<void> {
 
   const config = app.get(ConfigService);
   const processor = app.get(InboundMessageProcessor);
+  const recovery = app.get(AgentJobRecoveryService);
 
   const concurrency = Number(
     config.get<string>('AGENT_WORKER_CONCURRENCY', '4'),
   );
+  await recovery.start();
 
   const worker = new Worker<InboundMessageJob>(
     queueName(config),
@@ -41,17 +48,33 @@ async function bootstrap(): Promise<void> {
       // Ordering across conversations is handled inside the processor via the
       // per-conversation sequencer, so concurrency > 1 is safe here: two jobs
       // of DIFFERENT conversations may run at once, two of the SAME cannot.
-      await processor.process(job.data);
+      await processAgentJob(
+        processor,
+        job,
+        Number(config.get<string>('AGENT_JOB_MAX_ATTEMPTS', '3')),
+      );
     },
     {
       connection: queueConnection(config),
       concurrency,
+      maxStalledCount: Number(
+        config.get<string>('AGENT_JOB_MAX_STALLED_COUNT', '2'),
+      ),
+      stalledInterval: Number(
+        config.get<string>('AGENT_JOB_STALLED_INTERVAL_MS', '30000'),
+      ),
     },
   );
 
   worker.on('failed', (job, err) => {
     // Ids only — never the message content.
     logger.warn(`Job ${job?.id ?? '?'} falhou: ${err.message}`);
+    if (!job) return;
+    if (isTerminalQueueFailure(job, err)) {
+      void processor.finalizeQueueFailure(job.data).catch(() => {
+        logger.error(`Falha ao finalizar job ${job.id} no PostgreSQL`);
+      });
+    }
   });
   worker.on('completed', (job) => {
     logger.log(`Job ${job.id} concluído`);

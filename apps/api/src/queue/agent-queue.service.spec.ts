@@ -1,13 +1,15 @@
 import { ConfigService } from '@nestjs/config';
-import { ServiceUnavailableException } from '@nestjs/common';
+import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
 import { AgentQueueService } from './agent-queue.service';
 import { ConversationSequencerService } from './conversation-sequencer.service';
 import { inboundMessageJobId } from './agent-queue.constants';
 import { RedisService } from '../redis/redis.service';
+import type { InboundMessageProcessingService } from './inbound-message-processing.service';
 
 /** In-memory stand-in for the Redis counters the sequencer uses. */
 class FakeRedis {
   store = new Map<string, string>();
+  sets = new Map<string, Set<string>>();
   failing = false;
 
   incr(key: string): Promise<number> {
@@ -47,11 +49,33 @@ class FakeRedis {
         Number(this.store.get(cursorKey) ?? '0'),
       ]);
     }
-    const [cursorKey, candidateRaw] = args;
+    if (numberOfKeys === 4) {
+      const [ticketKey, sequenceKey, cursorKey, generationKey] = args;
+      let ticket = this.store.get(generationKey);
+      if (!ticket) {
+        ticket = String(Number(this.store.get(sequenceKey) ?? '0') + 1);
+        this.store.set(sequenceKey, ticket);
+        this.store.set(generationKey, ticket);
+      }
+      this.store.set(ticketKey, ticket);
+      return Promise.resolve([
+        Number(ticket),
+        Number(this.store.get(cursorKey) ?? '0'),
+      ]);
+    }
+    const [cursorKey, settledKey, candidateRaw] = args;
     const cursor = Number(this.store.get(cursorKey) ?? '0');
     const candidate = Number(candidateRaw);
-    if (candidate > cursor) this.store.set(cursorKey, String(candidate));
-    return Promise.resolve(Math.max(cursor, candidate));
+    if (candidate <= cursor) return Promise.resolve(cursor);
+
+    const settled = this.sets.get(settledKey) ?? new Set<string>();
+    settled.add(String(candidate));
+    let contiguous = cursor;
+    while (settled.delete(String(contiguous + 1))) contiguous += 1;
+    this.store.set(cursorKey, String(contiguous));
+    if (settled.size > 0) this.sets.set(settledKey, settled);
+    else this.sets.delete(settledKey);
+    return Promise.resolve(contiguous);
   }
 }
 
@@ -111,6 +135,23 @@ describe('ConversationSequencerService — per-conversation ordering', () => {
     });
   });
 
+  it('gives each administrative reprocess generation one new stable tail ticket', async () => {
+    const seq = new ConversationSequencerService(
+      makeRedisService(new FakeRedis()),
+    );
+    expect((await seq.takeTicket('t1', 'c1', 'm1')).seq).toBe(1);
+    await seq.complete('t1', 'c1', 1);
+
+    const reprocess = await seq.takeTicket('t1', 'c1', 'm1', 1);
+    const retry = await seq.takeTicket('t1', 'c1', 'm1', 1);
+    const next = await seq.takeTicket('t1', 'c1', 'm2');
+
+    expect(reprocess.seq).toBe(2);
+    expect(reprocess.settled).toBe(false);
+    expect(retry.seq).toBe(2);
+    expect(next.seq).toBe(3);
+  });
+
   it('lets the first ticket start immediately', async () => {
     const seq = new ConversationSequencerService(
       makeRedisService(new FakeRedis()),
@@ -150,10 +191,21 @@ describe('ConversationSequencerService — per-conversation ordering', () => {
     ).resolves.toBe(false);
   });
 
-  it('never moves the cursor backwards (a retried older ticket cannot rewind)', async () => {
+  it('does not skip gaps and cascades contiguous out-of-order settlements', async () => {
     const fake = new FakeRedis();
     const seq = new ConversationSequencerService(makeRedisService(fake));
+
     await seq.complete('t1', 'c1', 5);
+    expect(fake.store.get('agent-cursor:t1:c1')).toBe('0');
+
+    await seq.complete('t1', 'c1', 2);
+    await seq.complete('t1', 'c1', 3);
+    await seq.complete('t1', 'c1', 4);
+    expect(fake.store.get('agent-cursor:t1:c1')).toBe('0');
+
+    await seq.complete('t1', 'c1', 1);
+    expect(fake.store.get('agent-cursor:t1:c1')).toBe('5');
+
     await seq.complete('t1', 'c1', 3); // stale retry
     expect(fake.store.get('agent-cursor:t1:c1')).toBe('5');
   });
@@ -162,7 +214,27 @@ describe('ConversationSequencerService — per-conversation ordering', () => {
 describe('AgentQueueService — producer', () => {
   function build(fake = new FakeRedis()) {
     const sequencer = new ConversationSequencerService(makeRedisService(fake));
-    const service = new AgentQueueService(config, sequencer);
+    const processing = {
+      configuredMaxAttempts: jest.fn().mockReturnValue(3),
+      prepareForEnqueue: jest.fn().mockResolvedValue({
+        shouldEnqueue: true,
+        reprocessGeneration: 0,
+      }),
+      markQueued: jest.fn().mockResolvedValue(undefined),
+      markEnqueueFailed: jest.fn().mockResolvedValue(undefined),
+      getProcessingStatus: jest.fn().mockResolvedValue({}),
+      assertManualReprocessAllowed: jest.fn().mockResolvedValue(undefined),
+      resetForManualReprocess: jest.fn().mockResolvedValue(undefined),
+    } as unknown as InboundMessageProcessingService & {
+      configuredMaxAttempts: jest.Mock;
+      prepareForEnqueue: jest.Mock;
+      markQueued: jest.Mock;
+      markEnqueueFailed: jest.Mock;
+      getProcessingStatus: jest.Mock;
+      assertManualReprocessAllowed: jest.Mock;
+      resetForManualReprocess: jest.Mock;
+    };
+    const service = new AgentQueueService(config, sequencer, processing);
     const added: { name: string; data: unknown; opts: { jobId?: string } }[] =
       [];
     const add = jest.fn(
@@ -175,8 +247,9 @@ describe('AgentQueueService — producer', () => {
     (service as unknown as { queue: unknown }).queue = {
       add,
       close: jest.fn(),
+      getJob: jest.fn().mockResolvedValue(null),
     };
-    return { service, added, fake, add };
+    return { service, added, fake, add, processing };
   }
 
   it('enqueues a minimal payload carrying only identifiers', async () => {
@@ -194,6 +267,7 @@ describe('AgentQueueService — producer', () => {
       conversationId: 'conv-1',
       tenantId: 'tenant-1',
       seq: 1,
+      reprocessGeneration: 0,
     });
   });
 
@@ -226,14 +300,22 @@ describe('AgentQueueService — producer', () => {
     expect(added[0].opts.jobId).toBe(added[1].opts.jobId);
   });
 
-  it('does not recreate a job whose stable ticket already settled', async () => {
-    const { service, added, fake } = build();
+  it('does not recreate a job whose durable processing state already settled', async () => {
+    const { service, added, processing } = build();
+    processing.prepareForEnqueue
+      .mockResolvedValueOnce({
+        shouldEnqueue: true,
+        reprocessGeneration: 0,
+      })
+      .mockResolvedValueOnce({
+        shouldEnqueue: false,
+        reprocessGeneration: 0,
+      });
     await service.enqueueInboundMessage({
       messageId: 'msg-done',
       conversationId: 'conv-1',
       tenantId: 'tenant-1',
     });
-    fake.store.set('agent-cursor:tenant-1:conv-1', '1');
 
     const replay = await service.enqueueInboundMessage({
       messageId: 'msg-done',
@@ -243,7 +325,7 @@ describe('AgentQueueService — producer', () => {
 
     expect(replay).toEqual({
       jobId: 'inbound-message-msg-done',
-      seq: 1,
+      seq: 0,
       queued: false,
     });
     expect(added).toHaveLength(1);
@@ -269,7 +351,10 @@ describe('AgentQueueService — producer', () => {
     const sequencer = new ConversationSequencerService(
       makeRedisService(new FakeRedis()),
     );
-    const service = new AgentQueueService(config, sequencer);
+    const processing = {
+      configuredMaxAttempts: () => 3,
+    } as unknown as InboundMessageProcessingService;
+    const service = new AgentQueueService(config, sequencer, processing);
     await expect(
       service.enqueueInboundMessage({
         messageId: 'm1',
@@ -293,7 +378,7 @@ describe('AgentQueueService — producer', () => {
   });
 
   it('reuses the original sequence after queue.add fails', async () => {
-    const { service, add, added } = build();
+    const { service, add, added, processing } = build();
     add.mockRejectedValueOnce(new Error('bullmq down'));
 
     await expect(
@@ -317,5 +402,48 @@ describe('AgentQueueService — producer', () => {
 
     expect((added[0].data as { seq: number }).seq).toBe(1);
     expect((added[1].data as { seq: number }).seq).toBe(2);
+    expect(processing.markEnqueueFailed).toHaveBeenCalledWith('m1');
+    expect(processing.markQueued).toHaveBeenCalledTimes(2);
+  });
+
+  it('marks the durable row as queued only after BullMQ acknowledges the job', async () => {
+    const { service, add, processing } = build();
+
+    await service.enqueueInboundMessage({
+      messageId: 'msg-state',
+      conversationId: 'conv-1',
+      tenantId: 'tenant-1',
+    });
+
+    expect(processing.prepareForEnqueue).toHaveBeenCalledWith({
+      messageId: 'msg-state',
+      conversationId: 'conv-1',
+      tenantId: 'tenant-1',
+    });
+    expect(add.mock.invocationCallOrder[0]).toBeLessThan(
+      processing.markQueued.mock.invocationCallOrder[0],
+    );
+  });
+
+  it('refuses an unsafe manual reprocess before deleting its failed BullMQ artifact', async () => {
+    const { service, processing } = build();
+    processing.assertManualReprocessAllowed.mockRejectedValue(
+      new ConflictException({ code: 'AMBIGUOUS_DELIVERY' }),
+    );
+    const bullQueue = service.getQueue() as unknown as {
+      getJob: jest.Mock;
+    };
+
+    await expect(
+      service.reprocessInboundMessage({
+        messageId: 'msg-ambiguous',
+        conversationId: 'conv-1',
+        tenantId: 'tenant-1',
+        reason: 'auditoria',
+        reprocessedBy: 'admin-1',
+      }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(bullQueue.getJob).not.toHaveBeenCalled();
+    expect(processing.resetForManualReprocess).not.toHaveBeenCalled();
   });
 });

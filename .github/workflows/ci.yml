@@ -61,12 +61,12 @@ jobs:
       - name: Jest (unit)
         run: pnpm --filter api test
 
-  # Point 3 — concurrency cannot be proven with mocks, so this job runs the
+  # Points 3–5 cannot be proven with mocks, so this job runs the
   # integration suite against REAL PostgreSQL and REAL Redis. No external
   # service is contacted: the LLM, Google Calendar and WhatsApp are never
   # involved, and no real credential exists in this file.
   concurrency-integration:
-    name: Point 3 — concurrency (real Postgres + Redis)
+    name: Points 3–5 — state and queue reliability (real Postgres + Redis)
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -97,11 +97,19 @@ jobs:
       CONVERSATION_LOCK_TTL_MS: '5000'
       CONVERSATION_LOCK_WAIT_MS: '2000'
       CONVERSATION_LOCK_RETRY_MS: '50'
-      # Point 4 — the integration suite starts its own in-process workers, so
+      # Points 4–5 — integration starts controlled in-process workers, so
       # no separate worker container is needed here; these only tune timing.
       AGENT_QUEUE_NAME: agent-inbound-ci
       AGENT_WORKER_CONCURRENCY: '4'
       AGENT_ORDER_WAIT_MS: '20000'
+      AGENT_JOB_MAX_ATTEMPTS: '3'
+      AGENT_JOB_BACKOFF_MS: '30'
+      AGENT_FAILED_JOB_RETENTION_HOURS: '1'
+      AGENT_JOB_MAX_STALLED_COUNT: '2'
+      AGENT_JOB_STALLED_INTERVAL_MS: '1000'
+      AGENT_RECOVERY_INTERVAL_MS: '1000'
+      AGENT_PROCESSING_STALE_MS: '100'
+      AGENT_DELIVERY_IN_FLIGHT_MS: '0'
     steps:
       - uses: actions/checkout@v4
 
@@ -126,9 +134,9 @@ jobs:
       - name: Build (API + worker entrypoints)
         run: pnpm --filter api build
 
-      - name: Integration tests (locking, idempotency, queue ordering)
-        # Covers Point 3 (CAS/idempotency/lock) and Point 4 (producer, worker,
-        # per-conversation FIFO) against the real Postgres and Redis above.
+      - name: Integration tests (locking, queue ordering and recovery)
+        # Also covers Point 5 attempt history, retry/backoff, response/output
+        # idempotency, orphan recovery and terminal fallback.
         run: pnpm --filter api test:integration
 
   ai-service:

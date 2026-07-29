@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { AgentQueueService } from './agent-queue.service';
 import { ConversationSequencerService } from './conversation-sequencer.service';
+import { InboundMessageProcessingService } from './inbound-message-processing.service';
 
 /**
  * Producer-only module, imported by the HTTP API.
@@ -14,7 +15,15 @@ import { ConversationSequencerService } from './conversation-sequencer.service';
  * one connection configuration, no competing client.
  */
 @Module({
-  providers: [AgentQueueService, ConversationSequencerService],
-  exports: [AgentQueueService, ConversationSequencerService],
+  providers: [
+    AgentQueueService,
+    ConversationSequencerService,
+    InboundMessageProcessingService,
+  ],
+  exports: [
+    AgentQueueService,
+    ConversationSequencerService,
+    InboundMessageProcessingService,
+  ],
 })
 export class AgentQueueModule {}

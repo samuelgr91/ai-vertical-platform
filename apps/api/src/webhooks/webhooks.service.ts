@@ -11,6 +11,7 @@ import {
 import type { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { AgentQueueService } from '../queue/agent-queue.service';
+import { InboundMessageProcessingService } from '../queue/inbound-message-processing.service';
 import type { TenantMeta } from '../tenants/tenants.service';
 
 /** The inbound Message was committed, but Redis did not confirm its job. */
@@ -52,6 +53,7 @@ export class WebhooksService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly agentQueue: AgentQueueService,
+    private readonly processing: InboundMessageProcessingService,
   ) {}
 
   async verifyWhatsAppChallenge(
@@ -109,6 +111,7 @@ export class WebhooksService {
     const waConfig = ((tenant.metadata ?? {}) as TenantMeta).whatsappConfig as
       | WhatsAppConfig
       | undefined;
+    const shouldProcess = this.startsAgent(tenant.vertical, waConfig);
 
     // A prior attempt may have committed the Message and failed only while
     // adding the BullMQ job. Redelivery must retry that same Message/jobId.
@@ -205,6 +208,7 @@ export class WebhooksService {
           senderType: MessageSenderType.CONTACT,
           content,
           externalId,
+          ...(shouldProcess ? this.processing.initialProcessingData() : {}),
           ...(metadata ? { metadata: metadata as Prisma.InputJsonValue } : {}),
         },
         select: { id: true },
@@ -231,7 +235,7 @@ export class WebhooksService {
       data: { updatedAt: new Date() },
     });
 
-    if (this.startsAgent(tenant.vertical, waConfig)) {
+    if (shouldProcess) {
       await this.enqueueOrThrow({
         messageId: inboundMessageId,
         conversationId: conversation.id,

@@ -69,6 +69,33 @@ enum MessageSenderType {
   SYSTEM
 }
 
+enum MessageProcessingStatus {
+  PENDING_ENQUEUE
+  ENQUEUE_FAILED
+  QUEUED
+  PROCESSING
+  RETRY_SCHEDULED
+  COMPLETED
+  FAILED
+}
+
+enum MessageProcessingAttemptStatus {
+  STARTED
+  SUCCEEDED
+  RETRY_SCHEDULED
+  FAILED
+  ABANDONED
+}
+
+enum OutboundDeliveryStatus {
+  PENDING
+  SENDING
+  RETRY_SCHEDULED
+  SENT
+  AMBIGUOUS
+  FAILED
+}
+
 enum ApprovalStatus {
   PENDING
   APPROVED
@@ -505,13 +532,89 @@ model Message {
   externalId      String?           @unique
   metadata        Json?
 
+  // Point 5 — durable processing state for inbound jobs. Null means this
+  // Message does not start the asynchronous WhatsApp agent.
+  processingStatus              MessageProcessingStatus?
+  processingAttemptCount        Int                      @default(0)
+  processingMaxAttempts         Int?
+  processingLastErrorCode       String?                  @db.VarChar(64)
+  processingLastErrorMessage    String?                  @db.VarChar(256)
+  processingStartedAt           DateTime?
+  processingCompletedAt         DateTime?
+  processingFailedAt            DateTime?
+  processingFallbackAt          DateTime?
+  processingReprocessCount      Int                      @default(0)
+  processingLastReprocessReason String?                  @db.VarChar(200)
+  processingLastReprocessedBy   String?                  @db.VarChar(100)
+  processingLastReprocessedAt   DateTime?
+
+  // One persisted agent response per inbound Message. A retry reuses this row
+  // instead of invoking the agent or creating another visible answer.
+  inReplyToId String?  @unique @db.Uuid
+  inReplyTo   Message? @relation("MessageReply", fields: [inReplyToId], references: [id], onDelete: SetNull)
+  reply       Message? @relation("MessageReply")
+
   conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
   user         User?        @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  processingAttempts MessageProcessingAttempt[]
+  outboundDeliveries OutboundMessageDelivery[]
 
   createdAt DateTime @default(now())
 
   @@index([conversationId])
+  @@index([processingStatus, createdAt])
   @@map("messages")
+}
+
+// Point 5 — append-only audit of each worker attempt. Error details are
+// sanitized domain codes/messages; provider payloads, tokens and clinical
+// content are never copied here.
+model MessageProcessingAttempt {
+  id            String                         @id @default(uuid()) @db.Uuid
+  messageId     String                         @db.Uuid
+  attemptNumber Int
+  queueAttempt  Int
+  jobId         String                         @db.VarChar(200)
+  status        MessageProcessingAttemptStatus @default(STARTED)
+  errorCode     String?                        @db.VarChar(64)
+  errorMessage  String?                        @db.VarChar(256)
+  startedAt     DateTime                       @default(now())
+  finishedAt    DateTime?
+
+  message Message @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@unique([messageId, attemptNumber])
+  @@index([messageId, status])
+  @@index([status, startedAt])
+  @@map("message_processing_attempts")
+}
+
+// Point 5 — idempotency ledger for each WhatsApp output chunk. The content
+// itself remains only in Message; this table stores a deterministic hash and
+// delivery outcome so retries skip chunks already accepted by Meta.
+model OutboundMessageDelivery {
+  id                String                 @id @default(uuid()) @db.Uuid
+  messageId         String                 @db.Uuid
+  channel           String                 @db.VarChar(24)
+  chunkIndex        Int
+  contentHash       String                 @db.VarChar(64)
+  status            OutboundDeliveryStatus @default(PENDING)
+  attemptCount      Int                    @default(0)
+  providerMessageId String?                @db.VarChar(200)
+  lastErrorCode     String?                @db.VarChar(64)
+  lastErrorMessage  String?                @db.VarChar(256)
+  sendingStartedAt  DateTime?
+  sentAt            DateTime?
+
+  message Message @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([messageId, channel, chunkIndex])
+  @@index([status, updatedAt])
+  @@map("outbound_message_deliveries")
 }
 
 model Agent {
