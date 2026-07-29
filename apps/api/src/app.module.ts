@@ -4,6 +4,7 @@ import { ScheduleModule } from '@nestjs/schedule';
 import { APP_GUARD } from '@nestjs/core';
 import { AiServiceModule } from './ai-service/ai-service.module';
 import { AuthModule } from './auth/auth.module';
+import { AgentQueueModule } from './queue/agent-queue.module';
 import { RedisModule } from './redis/redis.module';
 import { StorageModule } from './storage/storage.module';
 import { JwtAuthGuard } from './auth/guards/jwt-auth.guard';
@@ -45,6 +46,9 @@ import { EducationSchedulerModule } from './education/education-scheduler.module
     StorageModule,
     // Global: one Redis connection + the per-conversation lock (Point 3).
     RedisModule,
+    // Point 4: producer only. The consumer lives in AgentWorkerModule, which
+    // this module deliberately does NOT import.
+    AgentQueueModule,
     AuthModule,
     AiServiceModule,
     HealthModule,

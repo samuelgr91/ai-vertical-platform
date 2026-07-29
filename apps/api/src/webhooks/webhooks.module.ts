@@ -1,14 +1,14 @@
 import { Module } from '@nestjs/common';
 import { HttpModule } from '@nestjs/axios';
 import { ConfigModule } from '@nestjs/config';
-import { ConversationsModule } from '../conversations/conversations.module';
+import { AgentQueueModule } from '../queue/agent-queue.module';
 import { WebhooksController } from './webhooks.controller';
 import { WebhooksService } from './webhooks.service';
 
 @Module({
-  // ConversationsModule exports the shared agent runner (Point 3): both the
-  // webhook and the dashboard must go through the same locked path.
-  imports: [HttpModule, ConfigModule, ConversationsModule],
+  // Point 4: the webhook is a PRODUCER only. It no longer imports the agent
+  // runner — the worker process owns that path now.
+  imports: [HttpModule, ConfigModule, AgentQueueModule],
   controllers: [WebhooksController],
   providers: [WebhooksService],
 })

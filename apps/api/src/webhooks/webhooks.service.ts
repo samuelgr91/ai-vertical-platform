@@ -1,10 +1,36 @@
-import { Injectable, Logger } from '@nestjs/common';
+import {
+  HttpException,
+  HttpStatus,
+  Injectable,
+  Logger,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { HttpService } from '@nestjs/axios';
-import { ConversationAgentRunnerService } from '../conversations/conversation-agent-runner.service';
 import { ConversationChannel, MessageSenderType } from '../generated/prisma/enums';
 import { PrismaService } from '../prisma/prisma.service';
+import { AgentQueueService } from '../queue/agent-queue.service';
 import type { TenantMeta } from '../tenants/tenants.service';
+
+/**
+ * Point 4 — the message was stored but could not be queued.
+ *
+ * 503 tells Meta to redeliver. The stored Message is intentionally kept: the
+ * redelivery finds it by externalId and enqueues that same row under the same
+ * stable jobId, so a retry never produces a second Message or a second
+ * execution.
+ */
+export class WebhookEnqueueError extends HttpException {
+  constructor() {
+    super(
+      {
+        code: 'WEBHOOK_ENQUEUE_FAILED',
+        message: 'Mensagem registrada, mas não foi possível enfileirar o processamento.',
+      },
+      HttpStatus.SERVICE_UNAVAILABLE,
+    );
+  }
+}
 
 interface AgentRouteResult {
   reply: string;
@@ -39,7 +65,7 @@ export class WebhooksService {
     private readonly prisma: PrismaService,
     private readonly httpService: HttpService,
     private readonly config: ConfigService,
-    private readonly agentRunner: ConversationAgentRunnerService,
+    private readonly agentQueue: AgentQueueService,
   ) {}
 
   async verifyWhatsAppChallenge(
@@ -142,12 +168,10 @@ export class WebhooksService {
         });
       }
 
-      // Build history BEFORE saving current message so it is not included twice
+      // Point 4: history is NOT loaded here any more — the worker builds it
+      // right before calling the agent, so the request stays light.
       const meta = (tenant.metadata ?? {}) as TenantMeta;
       const waConfig = meta.whatsappConfig;
-      const history = (waConfig?.enabled && waConfig.phoneNumberId && waConfig.apiToken)
-        ? await this._buildHistory(conversation.id)
-        : [];
 
       // Resolve message text — transcribe audio if needed
       let messageText = rawText;
@@ -201,77 +225,34 @@ export class WebhooksService {
 
       this.logger.log(`WhatsApp ${isAudio ? 'audio' : 'text'} message from ${from} (tenant: ${tenantSlug}) saved`);
 
-      // Route to vertical agent if WhatsApp is configured
+      // ── Point 4: hand the heavy work to the worker ────────────────────
+      //
+      // Everything slow and external — history, the AI service, LangGraph,
+      // the LLM and the WhatsApp reply — now happens in the worker process.
+      // This request ends as soon as Redis has durably accepted the job.
+      //
+      // Only the path that actually starts the agent is enqueued; a tenant
+      // without WhatsApp enabled still just stores the message.
       if (waConfig?.enabled && waConfig.phoneNumberId && waConfig.apiToken) {
-        const agentResult = await this._routeToVerticalAgent(
-          tenant.vertical,
-          tenant.id,
-          contact.id,
-          messageText,
-          conversation.id,
-          history,
-          inboundMessageId,
-        );
-        if (agentResult?.reply) {
-          await this.prisma.message.create({
-            data: {
-              conversationId: conversation.id,
-              senderType: MessageSenderType.AGENT,
-              content: agentResult.reply,
-            },
-          });
-          // Persist agent's "I cannot handle this safely" signal for audit. A
-          // True flag is sticky for the conversation; a False from a later turn
-          // does NOT clear it (the prior fail still happened — operator should
-          // be able to see the history).
-          if (agentResult.needsHandoff) {
-            await this.prisma.conversation.update({
-              where: { id: conversation.id },
-              data: {
-                needsHandoff: true,
-                handoffReason: agentResult.handoffReason ?? null,
-              },
-            });
-          }
-          await this._sendWhatsAppText(waConfig.phoneNumberId, waConfig.apiToken, from, agentResult.reply);
-          this.logger.log(`Vertical agent reply sent to ${from}`);
-        }
+        // Throws on failure. The caller must NOT report success to Meta when
+        // nothing will ever process the message; the Message row stays, so a
+        // redelivery of the same externalId enqueues it again under the same
+        // stable jobId instead of creating a second one.
+        await this.agentQueue.enqueueInboundMessage({
+          messageId: inboundMessageId,
+          conversationId: conversation.id,
+          tenantId: tenant.id,
+        });
       }
     } catch (err: unknown) {
+      // Enqueue failures must reach the controller so Meta sees a retryable
+      // error. Parse problems stay swallowed, as before: a malformed payload
+      // is not worth a redelivery.
+      if (err instanceof WebhookEnqueueError) throw err;
+      if (err instanceof ServiceUnavailableException) {
+        throw new WebhookEnqueueError();
+      }
       this.logger.warn(`WhatsApp payload parse error: ${String(err)}`);
-    }
-  }
-
-  private async _buildHistory(conversationId: string, limit = 10): Promise<{ role: string; content: string }[]> {
-    const msgs = await this.prisma.message.findMany({
-      where: { conversationId },
-      orderBy: { createdAt: 'desc' },
-      take: limit,
-      select: { senderType: true, content: true },
-    });
-    return msgs.reverse().map((m) => ({
-      role: m.senderType === MessageSenderType.CONTACT ? 'user' : 'assistant',
-      content: m.content,
-    }));
-  }
-
-  private async _routeToVerticalAgent(
-    vertical: string,
-    tenantId: string,
-    contactId: string,
-    message: string,
-    conversationId: string,
-    history: unknown[],
-    requestId: string,
-  ): Promise<AgentRouteResult | null> {
-    switch (vertical) {
-      case 'HEALTHCARE':
-        return this._callReceptionistAgent(tenantId, contactId, message, conversationId, history as { role: string; content: string }[], requestId);
-      case 'EDUCATION':
-        return this._callEducationAgent(tenantId, contactId, message, conversationId, history as { role: string; content: string }[]);
-      default:
-        this.logger.log(`[VerticalRouter] No agent configured for vertical "${vertical}" (tenant ${tenantId})`);
-        return null;
     }
   }
 
@@ -293,62 +274,6 @@ export class WebhooksService {
       return reply ? { reply } : null;
     } catch (err: unknown) {
       this.logger.warn(`Tutor agent call failed: ${String(err)}`);
-      return null;
-    }
-  }
-
-  /**
-   * Point 3 — delegates to the shared runner so this entry point and the
-   * dashboard one cannot run the same conversation concurrently. The runner
-   * owns the Redis lock and forwards request_id + lock_token.
-   */
-  private async _callReceptionistAgent(
-    tenantId: string,
-    contactId: string,
-    message: string,
-    conversationId: string,
-    history: { role: string; content: string }[] = [],
-    requestId?: string,
-  ): Promise<AgentRouteResult | null> {
-    try {
-      const outcome = await this.agentRunner.run({
-        tenantId,
-        conversationId,
-        contactId,
-        message,
-        history,
-        requestId: requestId ?? conversationId,
-      });
-      if (outcome.status === 'lock_lost') {
-        // The AI result may describe an operation completed by a worker that
-        // no longer owned the conversation. Never send that result as success.
-        this.logger.warn(
-          `Conversa ${conversationId} perdeu o lock durante a execução — resposta descartada`,
-        );
-        return {
-          reply:
-            'Não consegui concluir sua solicitação com segurança. A equipe vai verificar o atendimento.',
-          needsHandoff: true,
-          handoffReason: 'conversation_lock_lost',
-        };
-      }
-      if (outcome.status === 'lock_unavailable') {
-        // Another execution owns this conversation. Staying silent is the
-        // safe outcome — replying without the lock could double-book.
-        this.logger.warn(
-          `Conversa ${conversationId} ocupada por outra execução — sem resposta neste turno`,
-        );
-        return null;
-      }
-      const reply = outcome.reply;
-      if (!reply?.reply) return null;
-      return {
-        reply: reply.reply,
-        needsHandoff: reply.needsHandoff === true,
-        handoffReason: reply.handoffReason ?? null,
-      };
-    } catch (err: unknown) {
-      this.logger.warn(`Receptionist agent call failed: ${String(err)}`);
       return null;
     }
   }
@@ -411,43 +336,6 @@ export class WebhooksService {
     } catch (err: unknown) {
       this.logger.warn(`Audio processing failed: ${String(err)}`);
       return null;
-    }
-  }
-
-  private async _sendWhatsAppText(
-    phoneNumberId: string,
-    token: string,
-    to: string,
-    text: string,
-  ): Promise<void> {
-    // WhatsApp text.body has a hard limit of 4096 characters. Anything over
-    // that gets rejected with HTTP 400 and the user receives nothing. Split
-    // long replies into ordered chunks so even a long RAG passthrough or
-    // doctor list still delivers.
-    const chunks = chunkForWhatsApp(text);
-    for (let i = 0; i < chunks.length; i++) {
-      try {
-        await this.httpService.axiosRef.post(
-          `https://graph.facebook.com/v19.0/${phoneNumberId}/messages`,
-          {
-            messaging_product: 'whatsapp',
-            to,
-            type: 'text',
-            text: { body: chunks[i] },
-          },
-          {
-            headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-            timeout: 10_000,
-          },
-        );
-      } catch (err: unknown) {
-        const axiosErr = err as { response?: { data?: unknown; status?: number } };
-        this.logger.warn(`WhatsApp send failed (chunk ${i + 1}/${chunks.length}, ${chunks[i].length} chars): ${String(err)} | status: ${axiosErr?.response?.status} | body: ${JSON.stringify(axiosErr?.response?.data)}`);
-        return;
-      }
-      if (i < chunks.length - 1) {
-        await new Promise((r) => setTimeout(r, 150));
-      }
     }
   }
 

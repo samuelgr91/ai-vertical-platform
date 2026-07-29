@@ -97,6 +97,11 @@ jobs:
       CONVERSATION_LOCK_TTL_MS: '5000'
       CONVERSATION_LOCK_WAIT_MS: '2000'
       CONVERSATION_LOCK_RETRY_MS: '50'
+      # Point 4 — the integration suite starts its own in-process workers, so
+      # no separate worker container is needed here; these only tune timing.
+      AGENT_QUEUE_NAME: agent-inbound-ci
+      AGENT_WORKER_CONCURRENCY: '4'
+      AGENT_ORDER_WAIT_MS: '20000'
     steps:
       - uses: actions/checkout@v4
 
@@ -118,7 +123,12 @@ jobs:
           pnpm exec prisma generate
           pnpm exec prisma migrate deploy
 
-      - name: Integration tests (optimistic locking, idempotency, Redis lock)
+      - name: Build (API + worker entrypoints)
+        run: pnpm --filter api build
+
+      - name: Integration tests (locking, idempotency, queue ordering)
+        # Covers Point 3 (CAS/idempotency/lock) and Point 4 (producer, worker,
+        # per-conversation FIFO) against the real Postgres and Redis above.
         run: pnpm --filter api test:integration
 
   ai-service:
