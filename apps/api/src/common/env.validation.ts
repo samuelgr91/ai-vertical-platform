@@ -1,19 +1,119 @@
-export function validateEnv(config: Record<string, unknown>) {
-  const requiredVariables = [
-    'NODE_ENV',
-    'API_PORT',
-    'API_PREFIX',
-    'FRONTEND_URL',
-    'JWT_SECRET',
-    'DATABASE_URL',
-    'AI_SERVICE_URL',
-  ];
+const COMMON_REQUIRED_VARIABLES = [
+  'NODE_ENV',
+  'API_PORT',
+  'API_PREFIX',
+  'FRONTEND_URL',
+  'JWT_SECRET',
+  'DATABASE_URL',
+  'AI_SERVICE_URL',
+  'INTERNAL_SERVICE_TOKEN',
+] as const;
 
+const API_REQUIRED_VARIABLES = [
+  ...COMMON_REQUIRED_VARIABLES,
+  'WHATSAPP_APP_SECRET',
+] as const;
+
+const WORKER_REQUIRED_VARIABLES = COMMON_REQUIRED_VARIABLES;
+
+const POSITIVE_INTEGER_DEFAULTS = {
+  WEBHOOK_MAX_BODY_BYTES: '262144',
+  WEBHOOK_RATE_LIMIT_MAX: '120',
+  WEBHOOK_RATE_LIMIT_WINDOW_MS: '60000',
+} as const;
+
+const DEVELOPMENT_SECRET_PLACEHOLDERS = new Set([
+  'change-me',
+  'dev-internal-token-change-in-production',
+  'replace-with-a-random-32-plus-character-token',
+  'replace-with-your-meta-app-secret',
+]);
+
+function requireVariables(
+  config: Record<string, unknown>,
+  requiredVariables: readonly string[],
+): void {
   for (const variable of requiredVariables) {
-    if (!config[variable]) {
+    const value = config[variable];
+    if (typeof value !== 'string' || value.trim().length === 0) {
       throw new Error(`Missing environment variable: ${variable}`);
     }
   }
+}
 
+function validateSharedSecrets(config: Record<string, unknown>): void {
+  const internalToken = String(config.INTERNAL_SERVICE_TOKEN);
+  if (internalToken.length < 32) {
+    throw new Error(
+      'Invalid environment variable: INTERNAL_SERVICE_TOKEN must contain at least 32 characters',
+    );
+  }
+
+  if (config.NODE_ENV === 'production') {
+    const jwtSecret = String(config.JWT_SECRET);
+    if (
+      jwtSecret.length < 32 ||
+      DEVELOPMENT_SECRET_PLACEHOLDERS.has(jwtSecret)
+    ) {
+      throw new Error(
+        'Invalid environment variable: JWT_SECRET is not production-safe',
+      );
+    }
+    if (DEVELOPMENT_SECRET_PLACEHOLDERS.has(internalToken)) {
+      throw new Error(
+        'Invalid environment variable: INTERNAL_SERVICE_TOKEN is not production-safe',
+      );
+    }
+  }
+}
+
+function withApiDefaults(
+  config: Record<string, unknown>,
+): Record<string, unknown> {
+  const result = { ...config };
+  for (const [name, fallback] of Object.entries(POSITIVE_INTEGER_DEFAULTS)) {
+    const raw = result[name] ?? fallback;
+    const numeric = Number(raw);
+    if (!Number.isSafeInteger(numeric) || numeric <= 0) {
+      throw new Error(
+        `Invalid environment variable: ${name} must be a positive integer`,
+      );
+    }
+    result[name] = String(numeric);
+  }
+  return result;
+}
+
+/** Configuration for the HTTP API, including provider-facing secrets. */
+export function validateEnv(config: Record<string, unknown>) {
+  const normalized = withApiDefaults(config);
+  requireVariables(normalized, API_REQUIRED_VARIABLES);
+  validateSharedSecrets(normalized);
+
+  if (String(normalized.WHATSAPP_APP_SECRET).length < 16) {
+    throw new Error(
+      'Invalid environment variable: WHATSAPP_APP_SECRET must contain at least 16 characters',
+    );
+  }
+  if (
+    normalized.NODE_ENV === 'production' &&
+    DEVELOPMENT_SECRET_PLACEHOLDERS.has(String(normalized.WHATSAPP_APP_SECRET))
+  ) {
+    throw new Error(
+      'Invalid environment variable: WHATSAPP_APP_SECRET is not production-safe',
+    );
+  }
+
+  return normalized;
+}
+
+/**
+ * The queue worker has no provider-facing HTTP endpoint and therefore must
+ * not receive the Meta app secret. It still needs the internal service token
+ * for authenticated NestJS -> FastAPI calls.
+ */
+export function validateWorkerEnv(config: Record<string, unknown>) {
+  requireVariables(config, WORKER_REQUIRED_VARIABLES);
+  validateSharedSecrets(config);
   return config;
 }

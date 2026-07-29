@@ -43,6 +43,8 @@ import {
   WebhookEnqueueError,
   WebhooksService,
 } from '../src/webhooks/webhooks.service';
+import { MetaWebhookSignatureGuard } from '../src/webhooks/meta-webhook-signature.guard';
+import { WebhookRateLimitGuard } from '../src/webhooks/webhook-rate-limit.guard';
 
 const DATABASE_URL = process.env.DATABASE_URL;
 const QUEUE = `p4-test-${randomUUID().slice(0, 8)}`;
@@ -413,7 +415,12 @@ describe('Point 4 — webhook queue with real Postgres + Redis', () => {
     const module = await Test.createTestingModule({
       controllers: [WebhooksController],
       providers: [{ provide: WebhooksService, useValue: buildWebhooks() }],
-    }).compile();
+    })
+      .overrideGuard(MetaWebhookSignatureGuard)
+      .useValue({ canActivate: () => true })
+      .overrideGuard(WebhookRateLimitGuard)
+      .useValue({ canActivate: () => true })
+      .compile();
     const app: INestApplication = module.createNestApplication();
     await app.init();
 
@@ -491,7 +498,12 @@ describe('Point 4 — webhook queue with real Postgres + Redis', () => {
     const module = await Test.createTestingModule({
       controllers: [WebhooksController],
       providers: [{ provide: WebhooksService, useValue: buildWebhooks() }],
-    }).compile();
+    })
+      .overrideGuard(MetaWebhookSignatureGuard)
+      .useValue({ canActivate: () => true })
+      .overrideGuard(WebhookRateLimitGuard)
+      .useValue({ canActivate: () => true })
+      .compile();
     const app: INestApplication = module.createNestApplication();
     await app.init();
     const externalId = `wamid-http-retry-${randomUUID()}`;

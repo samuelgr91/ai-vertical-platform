@@ -26,6 +26,19 @@ on:
 env:
   # Dummy — prisma generate/validate never connect, they only require the var.
   DATABASE_URL: "postgresql://ci:ci@localhost:5432/ci"
+  NODE_ENV: "test"
+  API_PORT: "3000"
+  API_PREFIX: "api"
+  FRONTEND_URL: "http://localhost:8080"
+  JWT_SECRET: "ci-jwt-placeholder-not-a-real-secret"
+  AI_SERVICE_URL: "http://localhost:8000"
+  # Throwaway test-only credentials. They authenticate only processes inside
+  # this ephemeral runner and are not valid for any external account.
+  INTERNAL_SERVICE_TOKEN: "ci-internal-token-not-a-real-secret-32chars"
+  WHATSAPP_APP_SECRET: "ci-meta-app-secret-not-a-real-secret"
+  WEBHOOK_MAX_BODY_BYTES: "262144"
+  WEBHOOK_RATE_LIMIT_MAX: "120"
+  WEBHOOK_RATE_LIMIT_WINDOW_MS: "60000"
   # corepack must install the exact pnpm from `packageManager` without stopping
   # to ask; the prompt is interactive and would hang/fail the runner.
   COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
@@ -61,12 +74,12 @@ jobs:
       - name: Jest (unit)
         run: pnpm --filter api test
 
-  # Points 3–5 cannot be proven with mocks, so this job runs the
+  # Points 3–7 cannot be proven with mocks, so this job runs the
   # integration suite against REAL PostgreSQL and REAL Redis. No external
   # service is contacted: the LLM, Google Calendar and WhatsApp are never
   # involved, and no real credential exists in this file.
   concurrency-integration:
-    name: Points 3–5 — state and queue reliability (real Postgres + Redis)
+    name: Points 3–7 — state, queue and ingress security (real Postgres + Redis)
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -134,7 +147,7 @@ jobs:
       - name: Build (API + worker entrypoints)
         run: pnpm --filter api build
 
-      - name: Integration tests (locking, queue ordering and recovery)
+      - name: Integration tests (locking, queue, recovery and webhook security)
         # Also covers Point 5 attempt history, retry/backoff, response/output
         # idempotency, orphan recovery and terminal fallback.
         run: pnpm --filter api test:integration

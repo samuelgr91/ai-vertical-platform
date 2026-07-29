@@ -1,0 +1,74 @@
+import { validateEnv, validateWorkerEnv } from './env.validation';
+
+const BASE = {
+  NODE_ENV: 'test',
+  API_PORT: '3000',
+  API_PREFIX: 'api',
+  FRONTEND_URL: 'http://localhost:8080',
+  JWT_SECRET: 'test-jwt-secret',
+  DATABASE_URL: 'postgresql://test:test@localhost:5432/test',
+  AI_SERVICE_URL: 'http://localhost:8000',
+  INTERNAL_SERVICE_TOKEN: 'internal-test-token-with-at-least-32-chars',
+  WHATSAPP_APP_SECRET: 'meta-test-secret-with-enough-entropy',
+};
+
+function withoutMetaSecret(): Record<string, string> {
+  const result: Record<string, string> = { ...BASE };
+  delete result.WHATSAPP_APP_SECRET;
+  return result;
+}
+
+describe('environment security validation', () => {
+  it('refuses to start the HTTP API without the Meta app secret', () => {
+    const missing = withoutMetaSecret();
+    expect(() => validateEnv(missing)).toThrow(
+      'Missing environment variable: WHATSAPP_APP_SECRET',
+    );
+  });
+
+  it('refuses short internal tokens and invalid abuse-control limits', () => {
+    expect(() =>
+      validateEnv({ ...BASE, INTERNAL_SERVICE_TOKEN: 'short' }),
+    ).toThrow('INTERNAL_SERVICE_TOKEN');
+    expect(() => validateEnv({ ...BASE, WEBHOOK_RATE_LIMIT_MAX: '0' })).toThrow(
+      'WEBHOOK_RATE_LIMIT_MAX',
+    );
+  });
+
+  it('applies bounded HTTP defaults and keeps the Meta secret out of workers', () => {
+    expect(validateEnv(BASE)).toMatchObject({
+      WEBHOOK_MAX_BODY_BYTES: '262144',
+      WEBHOOK_RATE_LIMIT_MAX: '120',
+      WEBHOOK_RATE_LIMIT_WINDOW_MS: '60000',
+    });
+
+    const worker = withoutMetaSecret();
+    expect(validateWorkerEnv(worker)).toEqual(worker);
+  });
+
+  it('rejects development placeholders in production', () => {
+    expect(() =>
+      validateEnv({
+        ...BASE,
+        NODE_ENV: 'production',
+        JWT_SECRET: 'change-me',
+      }),
+    ).toThrow('JWT_SECRET');
+    expect(() =>
+      validateEnv({
+        ...BASE,
+        NODE_ENV: 'production',
+        JWT_SECRET: 'production-jwt-secret-with-at-least-32-chars',
+        INTERNAL_SERVICE_TOKEN: 'dev-internal-token-change-in-production',
+      }),
+    ).toThrow('INTERNAL_SERVICE_TOKEN');
+    expect(() =>
+      validateEnv({
+        ...BASE,
+        NODE_ENV: 'production',
+        JWT_SECRET: 'production-jwt-secret-with-at-least-32-chars',
+        WHATSAPP_APP_SECRET: 'replace-with-your-meta-app-secret',
+      }),
+    ).toThrow('WHATSAPP_APP_SECRET');
+  });
+});

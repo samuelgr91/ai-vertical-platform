@@ -3,6 +3,8 @@ import type { ConfigService } from '@nestjs/config';
 import { WhatsAppInboundAudioService } from './whatsapp-inbound-audio.service';
 
 describe('WhatsAppInboundAudioService', () => {
+  const internalToken = 'internal-test-token-with-at-least-32-chars';
+
   function build() {
     const http = {
       axiosRef: {
@@ -14,7 +16,9 @@ describe('WhatsAppInboundAudioService', () => {
       },
     };
     const config = {
-      get: jest.fn((_key: string, fallback: string) => fallback),
+      get: jest.fn((key: string, fallback?: string) =>
+        key === 'INTERNAL_SERVICE_TOKEN' ? internalToken : fallback,
+      ),
     };
     return {
       service: new WhatsAppInboundAudioService(
@@ -45,7 +49,10 @@ describe('WhatsAppInboundAudioService', () => {
         tenant_id: 'tenant-1',
         contact_id: 'contact-1',
       }),
-      { timeout: 60_000 },
+      {
+        headers: { 'x-internal-token': internalToken },
+        timeout: 60_000,
+      },
     );
   });
 
@@ -75,7 +82,10 @@ describe('WhatsAppInboundAudioService', () => {
         tenant_id: 'tenant-1',
         contact_id: 'contact-1',
       }),
-      { timeout: 90_000 },
+      {
+        headers: { 'x-internal-token': internalToken },
+        timeout: 90_000,
+      },
     );
     expect(result).toContain('[Áudio transcrito]: hello');
     expect(result).toContain('[Fluência]: 8/10');

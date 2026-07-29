@@ -31,7 +31,7 @@ TENANT_ID = "eecb4c0b-19da-4cb7-a91d-8e1fd82c1206"
 CONTACT_ID = "b9a6b9fd-6b7e-4cfe-8b26-2f30740eed90"
 # A tenant id that definitely doesn't own the created conversation. It doesn't
 # even need to exist — the guard rejects on the (id, tenantId) mismatch first.
-FOREIGN_TENANT_ID = "00000000-0000-0000-0000-0000000000ff"
+FOREIGN_TENANT_ID = "00000000-0000-4000-8000-0000000000ff"
 TOKEN = "dev-internal-token-change-in-production"
 
 

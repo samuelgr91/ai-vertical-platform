@@ -67,11 +67,16 @@ python -m venv .venv && source .venv/bin/activate   # or .venv\Scripts\activate 
 pip install -r requirements.txt
 
 # Env
-cp .env.example .env  # OPENAI_API_KEY, DATABASE_URL, API_BASE_URL, INTERNAL_SERVICE_TOKEN
+cp .env.example .env  # OPENAI_API_KEY, DATABASE_URL, CORE_API_URL, INTERNAL_SERVICE_TOKEN
 
 # Run (or use docker compose up ai-service from repo root)
 uvicorn main:app --reload --port 8000
 ```
+
+All routes except `GET /health` require `X-Internal-Token`. Startup fails when
+`INTERNAL_SERVICE_TOKEN` is missing or shorter than 32 characters; use the same
+environment-specific value in the Core API and worker. See
+[`../../docs/SECURITY_OPERATIONS.md`](../../docs/SECURITY_OPERATIONS.md).
 
 ## Testing
 
@@ -81,7 +86,7 @@ The agent's primary test is end-to-end against a running stack (Docker ai-servic
 python tests/test_agent_e2e.py
 ```
 
-The suite covers **38 adversarial scenarios** including:
+The suite covers **45 adversarial scenarios** including:
 
 - Doctor-name disambiguation ("doutor carlos" must not become Dra. Camila).
 - Urgent symptoms → SAMU redirect, no booking attempt.

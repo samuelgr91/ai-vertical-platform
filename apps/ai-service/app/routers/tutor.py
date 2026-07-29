@@ -17,6 +17,7 @@ from openai import AsyncOpenAI
 from pydantic import BaseModel
 
 from app.config import get_settings
+from app.security import INTERNAL_ERROR_MESSAGE
 from app.services.verticals.education.tutor_service import run_tutor
 
 router = APIRouter(tags=["Tutor de Inglês"])
@@ -54,7 +55,7 @@ async def tutor_run(req: TutorRequest):
             model=req.model,
         )
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        raise HTTPException(status_code=500, detail=INTERNAL_ERROR_MESSAGE) from exc
 
     return {
         "reply": result.reply,
@@ -112,7 +113,7 @@ async def slice_audio(
     try:
         clip = await _slice_audio(raw, max(0.0, start), end)
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Slice failed: {exc}")
+        raise HTTPException(status_code=500, detail=INTERNAL_ERROR_MESSAGE) from exc
 
     base = os.path.splitext(file.filename or "audio")[0] or "audio"
     s, e = int(start), int(end)
@@ -138,7 +139,7 @@ async def extract_audio_only(file: UploadFile = File(...)):
     try:
         audio_bytes, _ = await _extract_audio(raw, filename)
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Audio extraction failed: {exc}")
+        raise HTTPException(status_code=500, detail=INTERNAL_ERROR_MESSAGE) from exc
 
     base = os.path.splitext(filename)[0] or "audio"
     return StreamingResponse(
@@ -318,8 +319,8 @@ async def _studio_pipeline(
         audio_bytes, audio_name = await _extract_audio(
             raw, filename, start_seconds=offset, end_seconds=end_seconds,
         )
-    except Exception as exc:
-        yield _emit({"stage": "error", "message": f"Extração de áudio falhou: {exc}"})
+    except Exception:
+        yield _emit({"stage": "error", "message": INTERNAL_ERROR_MESSAGE})
         return
 
     yield _emit({
@@ -340,8 +341,8 @@ async def _studio_pipeline(
         whisper = await client.audio.transcriptions.create(
             model="whisper-1", file=buf, response_format="verbose_json",
         )
-    except Exception as exc:
-        yield _emit({"stage": "error", "message": f"Whisper falhou: {exc}"})
+    except Exception:
+        yield _emit({"stage": "error", "message": INTERNAL_ERROR_MESSAGE})
         return
 
     raw_segments = [
@@ -389,8 +390,8 @@ async def _studio_pipeline(
                 {"tool_name": tc.tool_name, "status": tc.status}
                 for tc in tutor_res.tool_calls
             ]
-        except Exception as exc:
-            reply = f"(erro ao gerar resposta: {exc})"
+        except Exception:
+            reply = INTERNAL_ERROR_MESSAGE
             tool_calls = []
 
         history.append({"role": "user", "content": ph["text"]})
@@ -482,8 +483,8 @@ async def analyze_youtube(req: YoutubeAnalyzeRequest):
         yield _emit({"stage": "downloading", "message": "Baixando do YouTube..."})
         try:
             video_id, video_path, title = await _download_youtube(req.url)
-        except Exception as exc:
-            yield _emit({"stage": "error", "message": f"Download falhou: {exc}"})
+        except Exception:
+            yield _emit({"stage": "error", "message": INTERNAL_ERROR_MESSAGE})
             return
 
         raw = video_path.read_bytes()

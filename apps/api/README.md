@@ -22,7 +22,7 @@ Core REST API for the AI Vertical Platform. Handles auth, multi-tenant data, Goo
 | `professionals` | Doctor/professional profiles, calendar OAuth status |
 | `events` | Appointments — create, reschedule, cancel, list. TTL pre-reservation. |
 | `calendar` | Google Calendar OAuth + bi-directional sync. Token refresh + disconnect detection. |
-| `webhooks` | Lightweight WhatsApp ingress: dedup, persist, enqueue, return |
+| `webhooks` | HMAC-authenticated, rate-limited WhatsApp ingress: dedup, persist, enqueue, return |
 | `queue` | BullMQ producer, separate worker processor, FIFO per conversation |
 | `whatsapp` | Worker-side inbound audio and outbound message delivery |
 | `documents` | RAG document upload (PDF/DOCX), forwards to ai-service for indexing |
@@ -35,7 +35,7 @@ Core REST API for the AI Vertical Platform. Handles auth, multi-tenant data, Goo
 
 ```bash
 pnpm install --frozen-lockfile
-cp .env.example .env  # fill in DATABASE_URL, JWT_SECRET, OPENAI_API_KEY, etc.
+cp .env.example .env  # fill in DATABASE_URL, JWT_SECRET, Meta/internal secrets, etc.
 
 # Migrate + seed
 pnpm prisma:generate
@@ -48,6 +48,11 @@ pnpm start:worker:dev   # BullMQ consumer; no HTTP listener
 ```
 
 Swagger UI: `http://localhost:3000/api/docs`
+
+The HTTP API will not start without `WHATSAPP_APP_SECRET` and a 32+ character
+`INTERNAL_SERVICE_TOKEN`. The queue worker uses the internal token but does not
+need or receive the Meta secret. See
+[`../../docs/SECURITY_OPERATIONS.md`](../../docs/SECURITY_OPERATIONS.md).
 
 ## Testing
 

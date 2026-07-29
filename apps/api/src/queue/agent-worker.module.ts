@@ -1,6 +1,6 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
-import { validateEnv } from '../common/env.validation';
+import { validateWorkerEnv } from '../common/env.validation';
 import { ConversationsModule } from '../conversations/conversations.module';
 import { PrismaModule } from '../prisma/prisma.module';
 import { RedisModule } from '../redis/redis.module';
@@ -24,7 +24,7 @@ import { OutboundDeliveryService } from './outbound-delivery.service';
   imports: [
     ConfigModule.forRoot({
       isGlobal: true,
-      validate: validateEnv,
+      validate: validateWorkerEnv,
       envFilePath: '.env',
     }),
     PrismaModule,

@@ -255,7 +255,17 @@ The agent E2E suite runs **45 adversarial scenarios** — jailbreaks, double-boo
 
 ## Security
 
-All secrets load from environment variables; `.env*` files are gitignored (only `.env.example` is committed). JWT auth on the API; every Prisma query and RAG search is scoped by `tenant_id`. See [`SECURITY.md`](SECURITY.md) for vulnerability reporting.
+All secrets load from environment variables; `.env*` files are gitignored
+(only `.env.example` is committed). Meta POST webhooks are authenticated with
+an HMAC over the exact raw body before any persistence or enqueue, are bounded
+by a body-size limit and use a Redis-backed abuse limit that fails closed. The
+Core API and AI Service authenticate each other with a shared internal token;
+only the AI liveness endpoint is public. JWT auth protects operator routes, and
+every Prisma query and RAG search is scoped by `tenant_id`.
+
+See [`docs/SECURITY_OPERATIONS.md`](docs/SECURITY_OPERATIONS.md) for required
+secrets, rotation/revocation and logging rules, and [`SECURITY.md`](SECURITY.md)
+for vulnerability reporting.
 
 ## Documentation
 

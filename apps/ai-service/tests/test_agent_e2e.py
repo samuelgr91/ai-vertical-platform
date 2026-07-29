@@ -15,6 +15,7 @@ Run from host:
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import sys
 from dataclasses import dataclass, field
@@ -31,8 +32,11 @@ AI = "http://127.0.0.1:8000"
 API = "http://127.0.0.1:3000/api"
 TENANT_ID = "eecb4c0b-19da-4cb7-a91d-8e1fd82c1206"
 CONTACT_ID = "b9a6b9fd-6b7e-4cfe-8b26-2f30740eed90"
-TOKEN = "dev-internal-token-change-in-production"
+TOKEN = os.getenv(
+    "INTERNAL_SERVICE_TOKEN", "dev-internal-token-change-in-production"
+)
 HEADERS = {"x-internal-token": TOKEN, "x-tenant-id": TENANT_ID, "Content-Type": "application/json"}
+AI_HEADERS = {"x-internal-token": TOKEN}
 
 
 @dataclass
@@ -104,6 +108,7 @@ async def chat(
 ) -> Turn:
     r = await client.post(
         f"{AI}/recepcionista/run",
+        headers=AI_HEADERS,
         json={
             "message": message,
             "contact_id": CONTACT_ID,

@@ -5,11 +5,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.config import get_settings
 from app.database import get_pool, close_pool
 from app.routers import health, rag, agents, copiloto, recepcionista, tutor, audio
+from app.security import InternalServiceAuthMiddleware, validate_security_settings
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
+    validate_security_settings(settings)
     print(f"AI Service starting on {settings.AI_SERVICE_HOST}:{settings.AI_SERVICE_PORT}")
     print(f"OpenAI configured: {bool(settings.OPENAI_API_KEY)}")
     print(f"Database configured: {bool(settings.DATABASE_URL)}")
@@ -41,6 +43,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(InternalServiceAuthMiddleware)
 
 app.include_router(health.router)
 app.include_router(rag.router, prefix="/rag")

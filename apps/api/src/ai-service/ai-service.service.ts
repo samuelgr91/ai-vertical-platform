@@ -5,6 +5,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { safeErrorSummary } from '../common/security/safe-error';
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const FormData = require('form-data') as typeof import('form-data');
 import { firstValueFrom } from 'rxjs';
@@ -254,6 +255,7 @@ export interface AgentRunResult {
 export class AiServiceService {
   private readonly logger = new Logger(AiServiceService.name);
   private readonly baseUrl: string;
+  private readonly internalServiceToken: string;
 
   constructor(
     private readonly http: HttpService,
@@ -261,6 +263,11 @@ export class AiServiceService {
   ) {
     this.baseUrl =
       configService.get<string>('AI_SERVICE_URL') ?? 'http://localhost:8000';
+    this.internalServiceToken =
+      configService.get<string>('INTERNAL_SERVICE_TOKEN') ?? '';
+    if (!this.internalServiceToken) {
+      throw new Error('Missing environment variable: INTERNAL_SERVICE_TOKEN');
+    }
   }
 
   async health(): Promise<AiServiceHealth> {
@@ -300,12 +307,20 @@ export class AiServiceService {
         this.http.post<IndexDocumentResult>(
           `${this.baseUrl}/rag/index/${documentId}`,
           form,
-          { headers: form.getHeaders(), timeout: 120_000 },
+          {
+            headers: {
+              ...form.getHeaders(),
+              ...this.internalAuthHeaders(),
+            },
+            timeout: 120_000,
+          },
         ),
       );
       return data;
     } catch (err: unknown) {
-      this.logger.error(`indexDocument failed for ${documentId}`, err);
+      this.logger.error(
+        `indexDocument failed for ${documentId}${this.safeFailureSuffix(err)}`,
+      );
       throw err;
     }
   }
@@ -316,11 +331,15 @@ export class AiServiceService {
     topK = 5,
   ): Promise<RagQueryResponse> {
     const { data } = await firstValueFrom(
-      this.http.post<RagQueryResponse>(`${this.baseUrl}/rag/query`, {
-        query,
-        tenant_id: tenantId,
-        top_k: topK,
-      }),
+      this.http.post<RagQueryResponse>(
+        `${this.baseUrl}/rag/query`,
+        {
+          query,
+          tenant_id: tenantId,
+          top_k: topK,
+        },
+        { headers: this.internalAuthHeaders() },
+      ),
     );
     return data;
   }
@@ -361,7 +380,10 @@ export class AiServiceService {
               }
             : {}),
         },
-        { timeout: 60_000 },
+        {
+          headers: this.internalAuthHeaders(),
+          timeout: 60_000,
+        },
       );
       const payload = response.data;
       if (!payload.reply) return null;
@@ -381,7 +403,9 @@ export class AiServiceService {
         safetyDecision,
       };
     } catch (err: unknown) {
-      this.logger.warn(`Receptionist call failed: ${String(err)}`);
+      this.logger.warn(
+        `Receptionist call failed${this.safeFailureSuffix(err)}`,
+      );
       return null;
     }
   }
@@ -403,7 +427,10 @@ export class AiServiceService {
           conversation_id: conversationId,
           history,
         },
-        { timeout: 60_000 },
+        {
+          headers: this.internalAuthHeaders(),
+          timeout: 60_000,
+        },
       );
       const payload = response.data;
       if (!payload.reply) return null;
@@ -414,7 +441,7 @@ export class AiServiceService {
         safetyDecision: null,
       };
     } catch (err: unknown) {
-      this.logger.warn(`Tutor call failed: ${String(err)}`);
+      this.logger.warn(`Tutor call failed${this.safeFailureSuffix(err)}`);
       return null;
     }
   }
@@ -423,7 +450,11 @@ export class AiServiceService {
     return this.http.axiosRef.post(
       `${this.baseUrl}/agents/run/stream`,
       payload,
-      { responseType: 'stream', timeout: 120_000 },
+      {
+        headers: this.internalAuthHeaders(),
+        responseType: 'stream',
+        timeout: 120_000,
+      },
     );
   }
 
@@ -450,9 +481,24 @@ export class AiServiceService {
           allowed_tools: allowedTools,
           approval_rules: approvalRules ?? null,
         },
-        { timeout: 120_000 },
+        {
+          headers: this.internalAuthHeaders(),
+          timeout: 120_000,
+        },
       ),
     );
     return data;
+  }
+
+  private internalAuthHeaders(): Record<string, string> {
+    return { 'x-internal-token': this.internalServiceToken };
+  }
+
+  /**
+   * Axios errors can retain request headers (including the service token).
+   * Only a bounded status/code summary is safe to emit.
+   */
+  private safeFailureSuffix(error: unknown): string {
+    return ` (${safeErrorSummary(error)})`;
   }
 }

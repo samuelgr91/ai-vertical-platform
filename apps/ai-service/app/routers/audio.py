@@ -10,6 +10,7 @@ from openai import AsyncOpenAI
 from pydantic import BaseModel
 
 from app.config import get_settings
+from app.security import INTERNAL_ERROR_MESSAGE
 
 router = APIRouter(tags=["Audio"])
 
@@ -102,8 +103,8 @@ async def transcribe_audio(req: TranscribeRequest):
             language=getattr(resp, "language", None),
             duration=getattr(resp, "duration", None),
         )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Whisper transcription failed: {e}")
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=INTERNAL_ERROR_MESSAGE) from exc
 
 
 @router.post("/analyze", response_model=AccentAnalysis)
@@ -129,8 +130,8 @@ async def analyze_audio(req: AnalyzeRequest):
             file=buf,
             response_format="verbose_json",
         )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Whisper failed: {e}")
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=INTERNAL_ERROR_MESSAGE) from exc
 
     transcript = whisper_resp.text or ""
     language_code = getattr(whisper_resp, "language", "pt") or "pt"
@@ -145,8 +146,8 @@ async def analyze_audio(req: AnalyzeRequest):
             temperature=0.3,
             max_tokens=400,
         )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"GPT-4o analysis failed: {e}")
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=INTERNAL_ERROR_MESSAGE) from exc
 
     raw = gpt_resp.choices[0].message.content or ""
     clean = raw.strip()

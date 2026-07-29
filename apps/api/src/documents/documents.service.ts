@@ -4,15 +4,17 @@ import { DocumentStatus } from '../generated/prisma/enums';
 import { PrismaService } from '../prisma/prisma.service';
 import { StorageService } from '../storage/storage.service';
 import { AiServiceService } from '../ai-service/ai-service.service';
+import { safeErrorSummary } from '../common/security/safe-error';
 import { CreateDocumentDto } from './dto/create-document.dto';
 
-const STATUS_MAP: Record<DocumentStatus, 'processing' | 'indexed' | 'failed'> = {
-  PENDING: 'processing',
-  PROCESSING: 'processing',
-  PROCESSED: 'indexed',
-  FAILED: 'failed',
-  ARCHIVED: 'indexed',
-};
+const STATUS_MAP: Record<DocumentStatus, 'processing' | 'indexed' | 'failed'> =
+  {
+    PENDING: 'processing',
+    PROCESSING: 'processing',
+    PROCESSED: 'indexed',
+    FAILED: 'failed',
+    ARCHIVED: 'indexed',
+  };
 
 @Injectable()
 export class DocumentsService {
@@ -30,7 +32,7 @@ export class DocumentsService {
       include: { _count: { select: { chunks: true } } },
       orderBy: { createdAt: 'desc' },
     });
-    return docs.map(this.toResponse);
+    return docs.map((doc) => this.toResponse(doc));
   }
 
   async findOne(tenantId: string, id: string) {
@@ -67,8 +69,13 @@ export class DocumentsService {
     uploadedBy: string,
     extra: { contactId?: string; caseId?: string },
   ) {
-    const { publicUrl, storagePath } = await this.storage.saveFile(file, tenantId);
-    const ext = path.extname(file.originalname).replace('.', '').toUpperCase() || 'DOCUMENTO';
+    const { publicUrl, storagePath } = await this.storage.saveFile(
+      file,
+      tenantId,
+    );
+    const ext =
+      path.extname(file.originalname).replace('.', '').toUpperCase() ||
+      'DOCUMENTO';
     const sizeKb = Math.round(file.size / 1024);
 
     const doc = await this.prisma.document.create({
@@ -97,9 +104,14 @@ export class DocumentsService {
         this.logger.log(`Indexed ${doc.id}: ${result.chunks} chunks`);
       })
       .catch((err: unknown) => {
-        this.logger.error(`Failed to index document ${doc.id}`, err);
+        this.logger.error(
+          `Failed to index document ${doc.id}: ${safeErrorSummary(err)}`,
+        );
         this.prisma.document
-          .update({ where: { id: doc.id }, data: { status: DocumentStatus.FAILED } })
+          .update({
+            where: { id: doc.id },
+            data: { status: DocumentStatus.FAILED },
+          })
           .catch(() => void 0);
       });
 

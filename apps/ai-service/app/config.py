@@ -7,6 +7,7 @@ class Settings(BaseSettings):
 
     AI_SERVICE_HOST: str = "0.0.0.0"
     AI_SERVICE_PORT: int = 8000
+    NODE_ENV: str = "development"
     CORE_API_URL: str = "http://localhost:3000/api"
 
     OPENAI_API_KEY: str = ""
@@ -14,7 +15,7 @@ class Settings(BaseSettings):
     OPENAI_CHAT_MODEL: str = "gpt-4o-mini"
 
     DATABASE_URL: str = ""
-    INTERNAL_SERVICE_TOKEN: str = "dev-internal-token-change-in-production"
+    INTERNAL_SERVICE_TOKEN: str = ""
 
 
 @lru_cache

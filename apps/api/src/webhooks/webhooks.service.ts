@@ -13,6 +13,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { AgentQueueService } from '../queue/agent-queue.service';
 import { InboundMessageProcessingService } from '../queue/inbound-message-processing.service';
 import type { TenantMeta } from '../tenants/tenants.service';
+import { constantTimeEqual } from '../common/security/constant-time';
 
 /** The inbound Message was committed, but Redis did not confirm its job. */
 export class WebhookEnqueueError extends ServiceUnavailableException {
@@ -69,7 +70,7 @@ export class WebhooksService {
 
     const meta = (tenant.metadata ?? {}) as TenantMeta;
     const stored = meta.whatsappConfig?.verifyToken;
-    return mode === 'subscribe' && stored && stored === verifyToken
+    return mode === 'subscribe' && constantTimeEqual(verifyToken, stored)
       ? challenge
       : null;
   }

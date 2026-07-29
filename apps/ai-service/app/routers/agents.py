@@ -9,6 +9,7 @@ from langgraph.prebuilt import create_react_agent
 from app.config import get_settings
 from app.database import get_pool
 from app.models.agent import AgentRunRequest, AgentRunResponse, ToolCallRecord
+from app.security import INTERNAL_ERROR_MESSAGE
 from app.services.agent_service import _build_tools, fetch_conversation_history, run_agent
 
 router = APIRouter(tags=["Agents"])
@@ -38,7 +39,7 @@ async def run_agent_endpoint(request: AgentRunRequest):
             model=request.model,
         )
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Agent execution failed: {exc}") from exc
+        raise HTTPException(status_code=500, detail=INTERNAL_ERROR_MESSAGE) from exc
 
     return AgentRunResponse(
         agent_run_id=request.agent_run_id,
@@ -114,8 +115,8 @@ async def run_agent_stream(request: AgentRunRequest):
             )
             yield f"data: {json.dumps({'type': 'done', 'full_response': full_response, 'requires_approval': requires_approval, 'agent_run_id': request.agent_run_id})}\n\n"
 
-        except Exception as exc:
-            yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
+        except Exception:
+            yield f"data: {json.dumps({'type': 'error', 'message': INTERNAL_ERROR_MESSAGE})}\n\n"
 
         yield "data: [DONE]\n\n"
 

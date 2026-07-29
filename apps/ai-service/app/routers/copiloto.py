@@ -10,6 +10,7 @@ from pydantic import BaseModel
 
 from app.config import get_settings
 from app.database import get_pool
+from app.security import INTERNAL_ERROR_MESSAGE
 from app.services.copiloto_service import run_copiloto, stream_copiloto
 
 router = APIRouter(tags=["Copiloto"])
@@ -62,7 +63,7 @@ async def copiloto_run_sync(req: CopilotoRequest):
             model=req.model,
         )
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        raise HTTPException(status_code=500, detail=INTERNAL_ERROR_MESSAGE) from exc
 
     return {
         "result": result.output,

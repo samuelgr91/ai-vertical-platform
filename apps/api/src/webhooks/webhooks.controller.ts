@@ -1,7 +1,19 @@
-import { Body, Controller, Get, HttpCode, Param, Post, Query, Res } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  HttpCode,
+  Param,
+  Post,
+  Query,
+  Res,
+  UseGuards,
+} from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 import type { Response } from 'express';
 import { Public } from '../auth/decorators/public.decorator';
+import { MetaWebhookSignatureGuard } from './meta-webhook-signature.guard';
+import { WebhookRateLimitGuard } from './webhook-rate-limit.guard';
 import { WebhooksService } from './webhooks.service';
 
 @ApiTags('Webhooks')
@@ -11,6 +23,7 @@ export class WebhooksController {
 
   @Public()
   @Get('whatsapp/:tenantSlug')
+  @UseGuards(WebhookRateLimitGuard)
   async challenge(
     @Param('tenantSlug') tenantSlug: string,
     @Query('hub.mode') mode: string,
@@ -31,6 +44,7 @@ export class WebhooksController {
   @Public()
   @Post('whatsapp/:tenantSlug')
   @HttpCode(200)
+  @UseGuards(MetaWebhookSignatureGuard, WebhookRateLimitGuard)
   async receive(
     @Param('tenantSlug') tenantSlug: string,
     @Body() body: Record<string, unknown>,

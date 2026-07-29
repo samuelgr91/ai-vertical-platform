@@ -6,6 +6,7 @@ import {
   MedicalSafetyDecision,
   RagSource,
 } from '../ai-service/ai-service.service';
+import { safeErrorSummary } from '../common/security/safe-error';
 import { ConversationAgentRunnerService } from './conversation-agent-runner.service';
 import { CreateConversationDto } from './dto/create-conversation.dto';
 
@@ -203,7 +204,7 @@ export class ConversationsService {
         sources = ragResult.sources;
       }
     } catch (err: unknown) {
-      this.logger.warn('AI query failed', err);
+      this.logger.warn(`AI query failed: ${safeErrorSummary(err)}`);
       replyContent =
         'Não foi possível processar sua pergunta no momento. Tente novamente em instantes.';
     }

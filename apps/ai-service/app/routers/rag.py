@@ -2,6 +2,7 @@ from fastapi import APIRouter, Form, HTTPException, UploadFile, File
 from app.config import get_settings
 from app.database import get_pool
 from app.models.rag import RagQueryRequest, RagQueryResponse, RagSource
+from app.security import INTERNAL_ERROR_MESSAGE
 from app.services import rag_service
 
 router = APIRouter(tags=["RAG"])
@@ -52,7 +53,7 @@ async def index_document(
         raise
     except Exception as exc:
         await rag_service.update_document_status(pool, document_id, "FAILED")
-        raise HTTPException(status_code=500, detail=f"Indexing failed: {exc}") from exc
+        raise HTTPException(status_code=500, detail=INTERNAL_ERROR_MESSAGE) from exc
 
 
 @router.post("/query", response_model=RagQueryResponse)

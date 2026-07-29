@@ -1,5 +1,7 @@
 import { Module } from '@nestjs/common';
 import { AgentQueueModule } from '../queue/agent-queue.module';
+import { MetaWebhookSignatureGuard } from './meta-webhook-signature.guard';
+import { WebhookRateLimitGuard } from './webhook-rate-limit.guard';
 import { WebhooksController } from './webhooks.controller';
 import { WebhooksService } from './webhooks.service';
 
@@ -8,6 +10,10 @@ import { WebhooksService } from './webhooks.service';
   // runner — the worker process owns that path now.
   imports: [AgentQueueModule],
   controllers: [WebhooksController],
-  providers: [WebhooksService],
+  providers: [
+    WebhooksService,
+    MetaWebhookSignatureGuard,
+    WebhookRateLimitGuard,
+  ],
 })
 export class WebhooksModule {}

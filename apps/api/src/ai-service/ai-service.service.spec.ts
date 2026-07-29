@@ -1,12 +1,17 @@
 import type { HttpService } from '@nestjs/axios';
 import type { ConfigService } from '@nestjs/config';
+import { Logger } from '@nestjs/common';
 import { AiServiceService } from './ai-service.service';
+
+const INTERNAL_TOKEN = 'internal-test-token-with-at-least-32-chars';
 
 function build() {
   const post = jest.fn();
   const http = { axiosRef: { post } } as unknown as HttpService;
   const config = {
-    get: jest.fn((_key: string, fallback?: string) => fallback),
+    get: jest.fn((key: string, fallback?: string) =>
+      key === 'INTERNAL_SERVICE_TOKEN' ? INTERNAL_TOKEN : fallback,
+    ),
   } as unknown as ConfigService;
   return { subject: new AiServiceService(http, config), post };
 }
@@ -51,6 +56,14 @@ describe('AiServiceService medical safety boundary', () => {
         reasonCode: 'CLINICAL_RISK_AMBIGUOUS',
       },
     });
+    expect(post).toHaveBeenCalledWith(
+      'http://localhost:8000/recepcionista/run',
+      expect.objectContaining({ request_id: 'message-id' }),
+      {
+        headers: { 'x-internal-token': INTERNAL_TOKEN },
+        timeout: 60_000,
+      },
+    );
   });
 
   it('discards malformed safety metadata instead of persisting free-form data', async () => {
@@ -111,5 +124,25 @@ describe('AiServiceService medical safety boundary', () => {
     await expect(
       subject.callReceptionist('mensagem', 'contact', 'tenant', 'conversation'),
     ).resolves.toBeNull();
+  });
+
+  it('does not leak the internal token when Axios retains it in an error', async () => {
+    const warn = jest
+      .spyOn(Logger.prototype, 'warn')
+      .mockImplementation(() => undefined);
+    const { subject, post } = build();
+    post.mockRejectedValue({
+      code: 'ECONNRESET',
+      config: { headers: { 'x-internal-token': INTERNAL_TOKEN } },
+      message: `request failed with ${INTERNAL_TOKEN}`,
+    });
+
+    await expect(
+      subject.callReceptionist('mensagem', 'contact', 'tenant', 'conversation'),
+    ).resolves.toBeNull();
+
+    expect(JSON.stringify(warn.mock.calls)).not.toContain(INTERNAL_TOKEN);
+    expect(JSON.stringify(warn.mock.calls)).toContain('ECONNRESET');
+    warn.mockRestore();
   });
 });

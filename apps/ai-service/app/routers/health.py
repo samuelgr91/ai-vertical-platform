@@ -40,5 +40,5 @@ async def health_rag():
             "shared_chunks_with_embedding": shared_chunks_with_emb,
             "tenant_chunks": tenant_chunks,
         }
-    except Exception as exc:
-        return {"error": str(exc)}
+    except Exception:
+        return {"error": "RAG health check failed"}

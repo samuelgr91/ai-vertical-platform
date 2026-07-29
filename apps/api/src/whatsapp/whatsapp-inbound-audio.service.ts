@@ -46,6 +46,14 @@ export class WhatsAppInboundAudioService {
         'AI_SERVICE_URL',
         'http://localhost:8000',
       );
+      const internalToken = this.config.get<string>('INTERNAL_SERVICE_TOKEN');
+      if (!internalToken) {
+        this.logger.warn(
+          'Falha ao processar áudio recebido (autenticação interna indisponível)',
+        );
+        return null;
+      }
+      const internalHeaders = { 'x-internal-token': internalToken };
 
       if (params.analyzeAccent) {
         const response = await this.http.axiosRef.post<{
@@ -62,7 +70,7 @@ export class WhatsAppInboundAudioService {
             tenant_id: params.tenantId,
             contact_id: params.contactId,
           },
-          { timeout: 90_000 },
+          { headers: internalHeaders, timeout: 90_000 },
         );
         const result = response.data;
         if (!result.transcript) return null;
@@ -85,7 +93,7 @@ export class WhatsAppInboundAudioService {
           tenant_id: params.tenantId,
           contact_id: params.contactId,
         },
-        { timeout: 60_000 },
+        { headers: internalHeaders, timeout: 60_000 },
       );
       return response.data.transcript ?? null;
     } catch (error: unknown) {

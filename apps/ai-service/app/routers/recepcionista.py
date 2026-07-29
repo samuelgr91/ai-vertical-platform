@@ -3,6 +3,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from app.config import get_settings
+from app.security import INTERNAL_ERROR_MESSAGE
 from app.services.verticals.healthcare.agent import run_receptionist
 
 router = APIRouter(tags=["Recepcionista"])
@@ -54,7 +55,7 @@ async def recepcionista_run(req: RecepcionistaRequest):
             lock_token=req.lock_token,
         )
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        raise HTTPException(status_code=500, detail=INTERNAL_ERROR_MESSAGE) from exc
 
     return {
         "reply": result.reply,

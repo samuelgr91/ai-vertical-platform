@@ -7,19 +7,33 @@ import * as path from 'node:path';
 import { AppModule } from './app.module';
 
 async function bootstrap() {
-  const app = await NestFactory.create<NestExpressApplication>(AppModule);
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, {
+    rawBody: true,
+  });
 
   const configService = app.get(ConfigService);
+  const webhookMaxBodyBytes = Number(
+    configService.get<string>('WEBHOOK_MAX_BODY_BYTES', '262144'),
+  );
+  // Register this before Nest's defaults. With rawBody enabled, the parser
+  // preserves the exact bytes needed by Meta's HMAC and rejects oversized JSON
+  // before any controller/guard can persist or enqueue it.
+  app.useBodyParser('json', { limit: webhookMaxBodyBytes });
 
   const apiPrefix = configService.get<string>('API_PREFIX') || 'api';
   const apiPort = Number(configService.get<string>('API_PORT') || 3000);
-  const frontendUrl = configService.get<string>('FRONTEND_URL') || 'http://localhost:5173';
+  const frontendUrl =
+    configService.get<string>('FRONTEND_URL') || 'http://localhost:5173';
 
   app.setGlobalPrefix(apiPrefix);
 
   app.enableCors({
     origin: (origin, callback) => {
-      if (!origin || /^http:\/\/localhost:\d+$/.test(origin) || origin === frontendUrl) {
+      if (
+        !origin ||
+        /^http:\/\/localhost:\d+$/.test(origin) ||
+        origin === frontendUrl
+      ) {
         callback(null, true);
       } else {
         callback(new Error('Not allowed by CORS'));
@@ -37,7 +51,9 @@ async function bootstrap() {
   );
 
   // Serve uploaded files statically at /uploads/*
-  const uploadsDir = configService.get<string>('STORAGE_PATH') ?? path.resolve(process.cwd(), 'uploads');
+  const uploadsDir =
+    configService.get<string>('STORAGE_PATH') ??
+    path.resolve(process.cwd(), 'uploads');
   app.useStaticAssets(uploadsDir, { prefix: '/uploads' });
 
   const swaggerConfig = new DocumentBuilder()
@@ -53,7 +69,9 @@ async function bootstrap() {
   await app.listen(apiPort);
 
   console.log(`Core API running on http://localhost:${apiPort}/${apiPrefix}`);
-  console.log(`Swagger docs running on http://localhost:${apiPort}/${apiPrefix}/docs`);
+  console.log(
+    `Swagger docs running on http://localhost:${apiPort}/${apiPrefix}/docs`,
+  );
 }
 
-bootstrap();
+void bootstrap();
