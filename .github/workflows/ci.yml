@@ -74,12 +74,12 @@ jobs:
       - name: Jest (unit)
         run: pnpm --filter api test
 
-  # Points 3–7 cannot be proven with mocks, so this job runs the
+  # Points 3–9 cannot be proven with mocks alone, so this job runs the
   # integration suite against REAL PostgreSQL and REAL Redis. No external
   # service is contacted: the LLM, Google Calendar and WhatsApp are never
   # involved, and no real credential exists in this file.
   concurrency-integration:
-    name: Points 3–7 — state, queue and ingress security (real Postgres + Redis)
+    name: Points 3–9 — state, queue, security and observability
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -88,7 +88,7 @@ jobs:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
           POSTGRES_DB: ai_vertical_test
-        ports: ['5432:5432']
+        ports: ["5432:5432"]
         options: >-
           --health-cmd pg_isready
           --health-interval 10s
@@ -96,7 +96,7 @@ jobs:
           --health-retries 5
       redis:
         image: redis:7
-        ports: ['6379:6379']
+        ports: ["6379:6379"]
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 10s
@@ -106,23 +106,26 @@ jobs:
       # Throwaway CI database — not a secret, and never a production host.
       DATABASE_URL: "postgresql://postgres:postgres@localhost:5432/ai_vertical_test"
       REDIS_HOST: localhost
-      REDIS_PORT: '6379'
-      CONVERSATION_LOCK_TTL_MS: '5000'
-      CONVERSATION_LOCK_WAIT_MS: '2000'
-      CONVERSATION_LOCK_RETRY_MS: '50'
+      REDIS_PORT: "6379"
+      CONVERSATION_LOCK_TTL_MS: "5000"
+      CONVERSATION_LOCK_WAIT_MS: "2000"
+      CONVERSATION_LOCK_RETRY_MS: "50"
       # Points 4–5 — integration starts controlled in-process workers, so
       # no separate worker container is needed here; these only tune timing.
       AGENT_QUEUE_NAME: agent-inbound-ci
-      AGENT_WORKER_CONCURRENCY: '4'
-      AGENT_ORDER_WAIT_MS: '20000'
-      AGENT_JOB_MAX_ATTEMPTS: '3'
-      AGENT_JOB_BACKOFF_MS: '30'
-      AGENT_FAILED_JOB_RETENTION_HOURS: '1'
-      AGENT_JOB_MAX_STALLED_COUNT: '2'
-      AGENT_JOB_STALLED_INTERVAL_MS: '1000'
-      AGENT_RECOVERY_INTERVAL_MS: '1000'
-      AGENT_PROCESSING_STALE_MS: '100'
-      AGENT_DELIVERY_IN_FLIGHT_MS: '0'
+      AGENT_WORKER_CONCURRENCY: "4"
+      AGENT_ORDER_WAIT_MS: "20000"
+      AGENT_JOB_MAX_ATTEMPTS: "3"
+      AGENT_JOB_BACKOFF_MS: "30"
+      AGENT_FAILED_JOB_RETENTION_HOURS: "1"
+      AGENT_JOB_MAX_STALLED_COUNT: "2"
+      AGENT_JOB_STALLED_INTERVAL_MS: "1000"
+      AGENT_RECOVERY_INTERVAL_MS: "1000"
+      AGENT_PROCESSING_STALE_MS: "100"
+      AGENT_DELIVERY_IN_FLIGHT_MS: "0"
+      READINESS_TIMEOUT_MS: "2000"
+      OBSERVABILITY_EVENT_RETENTION_DAYS: "30"
+      OBSERVABILITY_RETENTION_INTERVAL_MS: "3600000"
     steps:
       - uses: actions/checkout@v4
 
@@ -147,7 +150,7 @@ jobs:
       - name: Build (API + worker entrypoints)
         run: pnpm --filter api build
 
-      - name: Integration tests (locking, queue, recovery and webhook security)
+      - name: Integration tests (locking, queue, recovery, security and trace continuity)
         # Also covers Point 5 attempt history, retry/backoff, response/output
         # idempotency, orphan recovery and terminal fallback.
         run: pnpm --filter api test:integration

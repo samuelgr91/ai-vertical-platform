@@ -51,11 +51,11 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
     this.client.on('end', () => {
       this.connected = false;
     });
-    this.client.on('error', (err: Error) => {
+    this.client.on('error', () => {
       this.connected = false;
       // ioredis emits this on every reconnect attempt; keep it quiet-ish and
-      // strip anything that could contain a credential.
-      this.logger.warn(`Redis indisponível: ${err.message}`);
+      // never include connection details that could contain a credential.
+      this.logger.warn('Redis indisponível; detalhes de conexão omitidos');
     });
   }
 

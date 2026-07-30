@@ -45,6 +45,9 @@ import {
 } from '../src/webhooks/webhooks.service';
 import { MetaWebhookSignatureGuard } from '../src/webhooks/meta-webhook-signature.guard';
 import { WebhookRateLimitGuard } from '../src/webhooks/webhook-rate-limit.guard';
+import { MetricsService } from '../src/observability/metrics.service';
+import { ObservabilityContextService } from '../src/observability/observability-context.service';
+import { ObservabilityEventService } from '../src/observability/observability-event.service';
 
 const DATABASE_URL = process.env.DATABASE_URL;
 const QUEUE = `p4-test-${randomUUID().slice(0, 8)}`;
@@ -113,6 +116,9 @@ describe('Point 4 — webhook queue with real Postgres + Redis', () => {
   let queueService: AgentQueueService;
   let processing: InboundMessageProcessingService;
   let inspectQueue: Queue<InboundMessageJob>;
+  let observability: ObservabilityContextService;
+  let metrics: MetricsService;
+  let events: ObservabilityEventService;
 
   let tenantId: string;
   let tenantSlug: string;
@@ -132,6 +138,13 @@ describe('Point 4 — webhook queue with real Postgres + Redis', () => {
     await new Promise((r) => setTimeout(r, 300));
 
     sequencer = new ConversationSequencerService(redis);
+    observability = new ObservabilityContextService();
+    metrics = new MetricsService();
+    events = new ObservabilityEventService(
+      prisma as unknown as PrismaService,
+      observability,
+      metrics,
+    );
     processing = new InboundMessageProcessingService(
       prisma as unknown as PrismaService,
       makeConfig({ AGENT_JOB_MAX_ATTEMPTS: '3' }),
@@ -140,6 +153,9 @@ describe('Point 4 — webhook queue with real Postgres + Redis', () => {
       makeConfig({ AGENT_QUEUE_NAME: QUEUE }),
       sequencer,
       processing,
+      observability,
+      metrics,
+      events,
     );
     queueService.onModuleInit();
     inspectQueue = queueService.getQueue();
@@ -227,6 +243,8 @@ describe('Point 4 — webhook queue with real Postgres + Redis', () => {
       prisma as unknown as PrismaService,
       queueService,
       processing,
+      observability,
+      events,
     );
   }
 
@@ -254,6 +272,9 @@ describe('Point 4 — webhook queue with real Postgres + Redis', () => {
         transcribe: jest.fn().mockResolvedValue('áudio transcrito'),
       } as unknown as WhatsAppInboundAudioService,
       makeConfig({ AGENT_ORDER_WAIT_MS: '15000' }),
+      observability,
+      metrics,
+      events,
     );
   }
 
@@ -263,7 +284,13 @@ describe('Point 4 — webhook queue with real Postgres + Redis', () => {
   ): Worker<InboundMessageJob> {
     return new Worker<InboundMessageJob>(
       QUEUE,
-      async (job) => processAgentJob(processor, job, 3),
+      async (job) =>
+        observability.run(
+          observability.createRoot('agent-worker', {
+            requestId: job.data.messageId,
+          }),
+          () => processAgentJob(processor, job, 3),
+        ),
       {
         connection: {
           host: process.env.REDIS_HOST ?? 'localhost',
@@ -449,6 +476,142 @@ describe('Point 4 — webhook queue with real Postgres + Redis', () => {
       await worker.close();
       await app.close();
     }
+  });
+
+  it('preserves one correlation and trace from webhook through the real queue and worker', async () => {
+    const correlationId = `point9-${randomUUID()}`;
+    const traceId = randomUUID().replaceAll('-', '');
+    const externalId = `wamid-observability-${randomUUID()}`;
+    const root = observability.createRoot('core-api', {
+      correlationId,
+      traceparent: `00-${traceId}-0123456789abcdef-01`,
+    });
+
+    await observability.run(root, () =>
+      buildWebhooks().handleWhatsAppMessage(
+        tenantSlug,
+        webhookPayload(externalId, 'mensagem clínica que não deve ir ao log'),
+      ),
+    );
+
+    const inbound = await prisma.message.findUniqueOrThrow({
+      where: { externalId },
+      select: {
+        id: true,
+        correlationId: true,
+        traceId: true,
+      },
+    });
+    expect(inbound).toEqual(
+      expect.objectContaining({ correlationId, traceId }),
+    );
+
+    const worker = startWorker(buildProcessor(new ControllableRunner()));
+    try {
+      await waitUntil(
+        async () =>
+          (await prisma.agentObservabilityEvent.count({
+            where: {
+              messageId: inbound.id,
+              eventCode: 'worker.attempt.completed',
+            },
+          })) === 1,
+        20_000,
+      );
+
+      const timeline = await prisma.agentObservabilityEvent.findMany({
+        where: { messageId: inbound.id },
+        orderBy: { createdAt: 'asc' },
+      });
+      expect(timeline.map((event) => event.eventCode)).toEqual(
+        expect.arrayContaining([
+          'webhook.message.persisted',
+          'queue.enqueue.completed',
+          'worker.attempt.started',
+          'worker.attempt.completed',
+        ]),
+      );
+      expect(
+        timeline.every(
+          (event) =>
+            event.correlationId === correlationId &&
+            event.traceId === traceId &&
+            event.requestId === inbound.id &&
+            event.conversationId === conversationId &&
+            event.tenantId === tenantId,
+        ),
+      ).toBe(true);
+
+      const persisted = JSON.stringify(timeline);
+      expect(persisted).not.toContain('mensagem clínica');
+      expect(persisted).not.toContain('test-token');
+
+      const response = await prisma.message.findFirstOrThrow({
+        where: {
+          conversationId,
+          senderType: 'AGENT',
+          correlationId,
+        },
+        select: { correlationId: true, traceId: true },
+      });
+      expect(response).toEqual({ correlationId, traceId });
+    } finally {
+      await worker.close();
+    }
+  });
+
+  it('redacts operational attributes and prunes only events beyond retention', async () => {
+    const root = observability.createRoot('core-api', {
+      correlationId: `point9-retention-${randomUUID()}`,
+    });
+    const oldId = await observability.run(root, async () => {
+      observability.enrich({
+        tenantId,
+        conversationId,
+        vertical: 'HEALTHCARE',
+      });
+      return events.record({
+        eventCode: 'observability.retention.fixture',
+        stage: 'audit',
+        outcome: 'success',
+        attributes: {
+          attempt: 1,
+          content: 'conteúdo clínico proibido',
+          apiToken: 'segredo-proibido',
+        },
+      });
+    });
+    expect(oldId).not.toBeNull();
+    await prisma.agentObservabilityEvent.update({
+      where: { id: oldId! },
+      data: { createdAt: new Date(Date.now() - 31 * 24 * 60 * 60 * 1000) },
+    });
+
+    const recent = await events.record({
+      tenantId,
+      conversationId,
+      eventCode: 'observability.retention.recent',
+      stage: 'audit',
+      outcome: 'success',
+      attributes: { attempt: 2 },
+    });
+    const storedOld = await prisma.agentObservabilityEvent.findUniqueOrThrow({
+      where: { id: oldId! },
+      select: { attributes: true },
+    });
+    expect(storedOld.attributes).toEqual({ attempt: 1 });
+
+    await expect(events.pruneOlderThan(30)).resolves.toBeGreaterThanOrEqual(1);
+    expect(
+      await prisma.agentObservabilityEvent.findUnique({
+        where: { id: oldId! },
+      }),
+    ).toBeNull();
+    expect(
+      await prisma.agentObservabilityEvent.findUnique({
+        where: { id: recent! },
+      }),
+    ).not.toBeNull();
   });
 
   it('the enqueue returns while the agent is still blocked', async () => {

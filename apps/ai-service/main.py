@@ -6,20 +6,23 @@ from app.config import get_settings
 from app.database import get_pool, close_pool
 from app.routers import health, rag, agents, copiloto, recepcionista, tutor, audio
 from app.security import InternalServiceAuthMiddleware, validate_security_settings
+from app.observability import ObservabilityMiddleware, structured_log
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
     validate_security_settings(settings)
-    print(f"AI Service starting on {settings.AI_SERVICE_HOST}:{settings.AI_SERVICE_PORT}")
-    print(f"OpenAI configured: {bool(settings.OPENAI_API_KEY)}")
-    print(f"Database configured: {bool(settings.DATABASE_URL)}")
+    structured_log(
+        "ai_service.starting",
+        "startup",
+        "success",
+        attributes={"count": int(bool(settings.DATABASE_URL))},
+    )
     if settings.DATABASE_URL:
         await get_pool()
-        print("Database pool initialized")
     yield
-    print("AI Service shutting down")
+    structured_log("ai_service.stopping", "shutdown", "success")
     await close_pool()
 
 
@@ -44,6 +47,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.add_middleware(InternalServiceAuthMiddleware)
+# Added after auth so it is the outer middleware and also observes rejected
+# internal requests without reading or logging their bodies.
+app.add_middleware(ObservabilityMiddleware)
 
 app.include_router(health.router)
 app.include_router(rag.router, prefix="/rag")

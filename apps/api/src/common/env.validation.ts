@@ -16,7 +16,15 @@ const API_REQUIRED_VARIABLES = [
 
 const WORKER_REQUIRED_VARIABLES = COMMON_REQUIRED_VARIABLES;
 
-const POSITIVE_INTEGER_DEFAULTS = {
+const COMMON_POSITIVE_INTEGER_DEFAULTS = {
+  READINESS_TIMEOUT_MS: '2000',
+  WORKER_OBSERVABILITY_PORT: '9464',
+  OBSERVABILITY_EVENT_RETENTION_DAYS: '30',
+  OBSERVABILITY_RETENTION_INTERVAL_MS: '3600000',
+} as const;
+
+const API_POSITIVE_INTEGER_DEFAULTS = {
+  ...COMMON_POSITIVE_INTEGER_DEFAULTS,
   WEBHOOK_MAX_BODY_BYTES: '262144',
   WEBHOOK_RATE_LIMIT_MAX: '120',
   WEBHOOK_RATE_LIMIT_WINDOW_MS: '60000',
@@ -70,8 +78,15 @@ function validateSharedSecrets(config: Record<string, unknown>): void {
 function withApiDefaults(
   config: Record<string, unknown>,
 ): Record<string, unknown> {
+  return withPositiveIntegerDefaults(config, API_POSITIVE_INTEGER_DEFAULTS);
+}
+
+function withPositiveIntegerDefaults(
+  config: Record<string, unknown>,
+  defaults: Record<string, string>,
+): Record<string, unknown> {
   const result = { ...config };
-  for (const [name, fallback] of Object.entries(POSITIVE_INTEGER_DEFAULTS)) {
+  for (const [name, fallback] of Object.entries(defaults)) {
     const raw = result[name] ?? fallback;
     const numeric = Number(raw);
     if (!Number.isSafeInteger(numeric) || numeric <= 0) {
@@ -113,7 +128,11 @@ export function validateEnv(config: Record<string, unknown>) {
  * for authenticated NestJS -> FastAPI calls.
  */
 export function validateWorkerEnv(config: Record<string, unknown>) {
-  requireVariables(config, WORKER_REQUIRED_VARIABLES);
-  validateSharedSecrets(config);
-  return config;
+  const normalized = withPositiveIntegerDefaults(
+    config,
+    COMMON_POSITIVE_INTEGER_DEFAULTS,
+  );
+  requireVariables(normalized, WORKER_REQUIRED_VARIABLES);
+  validateSharedSecrets(normalized);
+  return normalized;
 }

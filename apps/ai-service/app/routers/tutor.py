@@ -19,6 +19,7 @@ from pydantic import BaseModel
 from app.config import get_settings
 from app.security import INTERNAL_ERROR_MESSAGE
 from app.services.verticals.education.tutor_service import run_tutor
+from app.observability import bind_context, observe_agent, structured_log
 
 router = APIRouter(tags=["Tutor de Inglês"])
 
@@ -33,6 +34,7 @@ class TutorRequest(BaseModel):
     contact_id: str
     tenant_id: str
     conversation_id: str | None = None
+    request_id: str | None = None
     history: list[HistoryMessage] = []
     model: str = "gpt-4o-mini"
 
@@ -40,9 +42,30 @@ class TutorRequest(BaseModel):
 @router.post("/run")
 async def tutor_run(req: TutorRequest):
     """Execute the English tutor agent and return a reply."""
+    started = time.perf_counter()
+    bind_context(
+        request_id=req.request_id,
+        message_id=req.request_id,
+        conversation_id=req.conversation_id,
+        tenant_id=req.tenant_id,
+        vertical="EDUCATION",
+    )
     settings = get_settings()
     if not settings.OPENAI_API_KEY:
-        raise HTTPException(status_code=503, detail="OpenAI API key not configured")
+        observe_agent(
+            "failure",
+            (time.perf_counter() - started) * 1000,
+            vertical="EDUCATION",
+            error_code="OPENAI_NOT_CONFIGURED",
+        )
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "OPENAI_NOT_CONFIGURED",
+                "stage": "agent_configuration",
+                "message": "AI provider is not configured.",
+            },
+        )
 
     try:
         result = await run_tutor(
@@ -55,7 +78,38 @@ async def tutor_run(req: TutorRequest):
             model=req.model,
         )
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=INTERNAL_ERROR_MESSAGE) from exc
+        duration_ms = (time.perf_counter() - started) * 1000
+        observe_agent(
+            "failure",
+            duration_ms,
+            vertical="EDUCATION",
+            error_code="AI_AGENT_FAILED",
+        )
+        structured_log(
+            "agent.run.failed",
+            "agent_execution",
+            "failure",
+            level="error",
+            error_code="AI_AGENT_FAILED",
+            duration_ms=duration_ms,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "code": "AI_AGENT_FAILED",
+                "stage": "agent_execution",
+                "message": INTERNAL_ERROR_MESSAGE,
+            },
+        ) from exc
+
+    duration_ms = (time.perf_counter() - started) * 1000
+    observe_agent("success", duration_ms, vertical="EDUCATION")
+    structured_log(
+        "agent.run.completed",
+        "agent_execution",
+        "success",
+        duration_ms=duration_ms,
+    )
 
     return {
         "reply": result.reply,

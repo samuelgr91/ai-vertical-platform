@@ -1,4 +1,9 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  NotFoundException,
+  Optional,
+} from '@nestjs/common';
 import { MessageSenderType } from '../generated/prisma/enums';
 import { PrismaService } from '../prisma/prisma.service';
 import {
@@ -14,6 +19,8 @@ import {
 } from './agent-history';
 import { ConversationAgentRunnerService } from './conversation-agent-runner.service';
 import { CreateConversationDto } from './dto/create-conversation.dto';
+import { ObservabilityContextService } from '../observability/observability-context.service';
+import { ObservabilityEventService } from '../observability/observability-event.service';
 
 // Type alias (not interface) on purpose: aliases carry an implicit index
 // signature, which Prisma's InputJsonValue requires for the metadata column.
@@ -31,6 +38,8 @@ export class ConversationsService {
     private readonly prisma: PrismaService,
     private readonly aiService: AiServiceService,
     private readonly agentRunner: ConversationAgentRunnerService,
+    @Optional() private readonly observability?: ObservabilityContextService,
+    @Optional() private readonly events?: ObservabilityEventService,
   ) {}
 
   async listThreads(tenantId: string) {
@@ -156,14 +165,33 @@ export class ConversationsService {
     // The stored id is this turn's request_id (Point 3): the AI service
     // derives its idempotency keys from it, so a retry of the same turn
     // replays instead of re-executing.
+    const trace = this.observability?.snapshot();
     const inboundMessage = await this.prisma.message.create({
       data: {
         conversationId,
         userId: userIdForMessage,
         senderType: MessageSenderType.USER,
         content,
+        correlationId: trace?.correlationId,
+        traceId: trace?.traceId,
       },
       select: { id: true },
+    });
+    this.observability?.enrich({
+      tenantId,
+      conversationId,
+      messageId: inboundMessage.id,
+      requestId: inboundMessage.id,
+    });
+    await this.events?.record({
+      tenantId,
+      conversationId,
+      messageId: inboundMessage.id,
+      requestId: inboundMessage.id,
+      eventCode: 'dashboard.message.persisted',
+      stage: 'dashboard',
+      outcome: 'success',
+      attributes: { source: 'dashboard' },
     });
 
     let replyContent = '';
@@ -230,7 +258,19 @@ export class ConversationsService {
         senderType: MessageSenderType.AGENT,
         content: replyContent,
         metadata: meta,
+        correlationId: trace?.correlationId,
+        traceId: trace?.traceId,
       },
+    });
+    await this.events?.record({
+      tenantId,
+      conversationId,
+      messageId: inboundMessage.id,
+      requestId: inboundMessage.id,
+      eventCode: 'agent.response.persisted',
+      stage: 'response_persistence',
+      outcome: needsHandoff ? 'handoff' : 'success',
+      attributes: { source: 'dashboard' },
     });
 
     // Update conversation timestamp and (if the agent flagged it) handoff. The

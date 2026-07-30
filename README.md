@@ -63,14 +63,21 @@ outbound chunk, so BullMQ retries or worker restarts reuse the same response
 instead of invoking the agent or messaging the patient twice. API replicas
 never start consumers implicitly.
 
+Every hop also preserves a bounded correlation context
+(`correlationId`, W3C `traceId`, `requestId = Message.id`, conversation and
+job IDs). Core API, worker and AI Service expose Prometheus metrics plus
+separate liveness/readiness endpoints; a sanitized PostgreSQL timeline records
+operational state transitions without message text, prompts or credentials.
+See [operational observability](docs/OBSERVABILITY.md).
+
 ## Repository layout
 
-| Path | Stack | Purpose |
-| --- | --- | --- |
-| [`apps/api`](apps/api/) | NestJS 11 · Prisma · Postgres 16 | Core backend — auth, tenants, professionals, events, calendar sync, webhooks |
-| [`apps/ai-service`](apps/ai-service/) | FastAPI · LangGraph · LangChain | Agent state machine, RAG indexing/retrieval, audio transcription |
-| [`apps/web`](apps/web/) | React 19 · Vite · TanStack Router/Query · Tailwind · Radix | Admin dashboard (tenants, professionals, documents, conversations) |
-| [`vertical-packs/`](vertical-packs/) | YAML/JSON | Per-vertical configuration (intents, prompts, RAG sources) |
+| Path                                  | Stack                                                      | Purpose                                                                      |
+| ------------------------------------- | ---------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| [`apps/api`](apps/api/)               | NestJS 11 · Prisma · Postgres 16                           | Core backend — auth, tenants, professionals, events, calendar sync, webhooks |
+| [`apps/ai-service`](apps/ai-service/) | FastAPI · LangGraph · LangChain                            | Agent state machine, RAG indexing/retrieval, audio transcription             |
+| [`apps/web`](apps/web/)               | React 19 · Vite · TanStack Router/Query · Tailwind · Radix | Admin dashboard (tenants, professionals, documents, conversations)           |
+| [`vertical-packs/`](vertical-packs/)  | YAML/JSON                                                  | Per-vertical configuration (intents, prompts, RAG sources)                   |
 
 ## Tech stack highlights
 
@@ -117,6 +124,7 @@ pnpm --filter web dev          # http://localhost:5173
 > building or starting the API.
 
 Per-app details:
+
 - [`apps/api/README.md`](apps/api/README.md)
 - [`apps/ai-service/README.md`](apps/ai-service/README.md)
 
@@ -133,19 +141,19 @@ Every mutating call carries two preconditions:
 
 ```jsonc
 {
-  "expectedVersion": 7,        // the version you read; 0 means "no row yet"
+  "expectedVersion": 7, // the version you read; 0 means "no row yet"
   "idempotencyKey": "<msg-id>:persist-state",
-  "lockToken": "…"             // when the caller holds the conversation lock
+  "lockToken": "…", // when the caller holds the conversation lock
 }
 ```
 
-| Route | Effect |
-| --- | --- |
-| `GET  /conversations/:id/agent-state` | reads the envelope (incl. `version`) |
-| `PUT  /conversations/:id/agent-state` | partial upsert, compare-and-set |
-| `POST /conversations/:id/agent-state/clear` | wipes both layers |
-| `PUT  /conversations/:id/pending-action` | upsert of the pending layer |
-| `POST /conversations/:id/pending-action/clear` | clears the pending layer |
+| Route                                          | Effect                               |
+| ---------------------------------------------- | ------------------------------------ |
+| `GET  /conversations/:id/agent-state`          | reads the envelope (incl. `version`) |
+| `PUT  /conversations/:id/agent-state`          | partial upsert, compare-and-set      |
+| `POST /conversations/:id/agent-state/clear`    | wipes both layers                    |
+| `PUT  /conversations/:id/pending-action`       | upsert of the pending layer          |
+| `POST /conversations/:id/pending-action/clear` | clears the pending layer             |
 
 There is deliberately **no route that mutates state without a version check**
 (the old `DELETE` endpoints were removed for that reason). Errors are
@@ -186,15 +194,31 @@ handoff over sending a duplicate to the patient.
 
 Authenticated operators can inspect or safely retry a failed message:
 
-| Route | Effect |
-| --- | --- |
-| `GET /conversations/:id/messages/:messageId/processing` | attempt/final status |
+| Route                                                   | Effect                                           |
+| ------------------------------------------------------- | ------------------------------------------------ |
+| `GET /conversations/:id/messages/:messageId/processing` | attempt/final status                             |
 | `POST /conversations/:id/messages/:messageId/reprocess` | reuses the same Message, reply and stable job id |
 
 Reprocessing requires an audit reason, is tenant/conversation scoped, and is
 refused when provider delivery is ambiguous. Its FIFO ticket is placed at the
 current tail rather than reusing the historical position. A persisted
 generation fences delayed finalizers from the prior run.
+
+## Operational observability
+
+Core API, worker and AI Service propagate stable correlation/request/message/
+conversation/job IDs plus W3C trace context. New operational logs are
+structured and use allow-listed metadata; message text, prompts, provider
+payloads and credentials are excluded. A sanitized PostgreSQL timeline makes
+queue, worker, lock and state-mutation transitions auditable across retries.
+
+Prometheus endpoints expose bounded labels for success, replay, retry, failure,
+handoff, latency, locks, queue depth and dependency readiness. Liveness and
+readiness are separate; readiness returns `503` if an essential dependency
+cannot be used. An optional local Prometheus/Grafana profile includes a
+dashboard and alert rules. See
+[`docs/OBSERVABILITY.md`](docs/OBSERVABILITY.md) for endpoints, retention,
+redaction guarantees and the incident runbook.
 
 ## Layered medical safety
 
@@ -260,8 +284,9 @@ All secrets load from environment variables; `.env*` files are gitignored
 an HMAC over the exact raw body before any persistence or enqueue, are bounded
 by a body-size limit and use a Redis-backed abuse limit that fails closed. The
 Core API and AI Service authenticate each other with a shared internal token;
-only the AI liveness endpoint is public. JWT auth protects operator routes, and
-every Prisma query and RAG search is scoped by `tenant_id`.
+only health/readiness and metrics endpoints are public. JWT auth protects
+operator routes, and every Prisma query and RAG search is scoped by
+`tenant_id`.
 
 See [`docs/SECURITY_OPERATIONS.md`](docs/SECURITY_OPERATIONS.md) for required
 secrets, rotation/revocation and logging rules, and [`SECURITY.md`](SECURITY.md)
@@ -272,6 +297,7 @@ for vulnerability reporting.
 - [`SISTEMA.md`](SISTEMA.md) — system overview (Portuguese)
 - [`ARQUITETURA.md`](ARQUITETURA.md) — agent architecture deep-dive (Portuguese)
 - [`TUTORIAL_INTEGRAÇÕES.md`](TUTORIAL_INTEGRAÇÕES.md) — integration guide (Portuguese)
+- [`docs/OBSERVABILITY.md`](docs/OBSERVABILITY.md) — metrics, tracing, readiness and runbook
 
 ## License
 

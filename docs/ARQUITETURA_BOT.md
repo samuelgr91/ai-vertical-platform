@@ -6,16 +6,16 @@
 
 ## 1. Stack — quem fala qual linguagem
 
-| Camada | Linguagem | Framework | Por quê essa escolha |
-| --- | --- | --- | --- |
-| **Web** (admin) | TypeScript | React 19 + Vite + TanStack Router/Query | UI rica com tipagem forte; TanStack Query cuida do cache de chamadas HTTP |
-| **API core** | TypeScript | NestJS 11 + Prisma + Postgres | Backend opinativo, fácil de organizar em módulos; Prisma dá tipagem ponta-a-ponta no banco |
-| **AI service** | Python 3.11 | FastAPI + LangGraph + LangChain | Ecossistema de IA/LLM é maduro em Python — LangGraph, embeddings, pgvector helpers, Whisper |
-| **Banco** | — | Postgres 16 + pgvector | Relacional + busca vetorial no mesmo motor (sem precisar de Pinecone/Qdrant) |
-| **Mensageria** | — | Redis 7 | Dedup, idempotência |
-| **Canal** | — | WhatsApp Cloud API (Meta) | Webhook HTTP entra na API |
-| **Calendário** | — | Google Calendar API | Fonte de verdade pros eventos confirmados |
-| **Tunnel local** | — | ngrok | Expõe `localhost:3000` pra Meta conseguir mandar webhook |
+| Camada           | Linguagem   | Framework                               | Por quê essa escolha                                                                        |
+| ---------------- | ----------- | --------------------------------------- | ------------------------------------------------------------------------------------------- |
+| **Web** (admin)  | TypeScript  | React 19 + Vite + TanStack Router/Query | UI rica com tipagem forte; TanStack Query cuida do cache de chamadas HTTP                   |
+| **API core**     | TypeScript  | NestJS 11 + Prisma + Postgres           | Backend opinativo, fácil de organizar em módulos; Prisma dá tipagem ponta-a-ponta no banco  |
+| **AI service**   | Python 3.11 | FastAPI + LangGraph + LangChain         | Ecossistema de IA/LLM é maduro em Python — LangGraph, embeddings, pgvector helpers, Whisper |
+| **Banco**        | —           | Postgres 16 + pgvector                  | Relacional + busca vetorial no mesmo motor (sem precisar de Pinecone/Qdrant)                |
+| **Mensageria**   | —           | Redis 7                                 | Dedup, idempotência                                                                         |
+| **Canal**        | —           | WhatsApp Cloud API (Meta)               | Webhook HTTP entra na API                                                                   |
+| **Calendário**   | —           | Google Calendar API                     | Fonte de verdade pros eventos confirmados                                                   |
+| **Tunnel local** | —           | ngrok                                   | Expõe `localhost:3000` pra Meta conseguir mandar webhook                                    |
 
 **Por que dois backends?** A API TypeScript é a "porta da empresa" — auth, dados, integrações. O ai-service Python é uma **camada especialista** que só sabe rodar agentes. Eles falam HTTP entre si. Se amanhã trocar o ai-service por outro motor (ex: Anthropic, vLLM local), a API nem precisa saber.
 
@@ -49,6 +49,7 @@ flowchart LR
 ```
 
 **Pontos chave:**
+
 - A API **nunca** chama o LLM diretamente. Sempre delega pro ai-service.
 - O ai-service **nunca** acessa o banco operacional (eventos, profissionais). Sempre passa pela API via HTTP. Só o banco do RAG é acessado direto (pra busca vetorial ser rápida).
 - O ngrok existe só em **dev local**. Em produção, a API tem domínio público.
@@ -137,6 +138,7 @@ flowchart TB
 ```
 
 **Legenda:**
+
 - 🟨 **Amarelo** = LLM (classificador versionado + gerador RAG). Só interpreta linguagem ou redige com fontes.
 - 🟦 **Azul** = lógica Python pura. Sem aleatoriedade, sem LLM.
 - 🟩 **Verde** = I/O pra API/Postgres.
@@ -258,15 +260,16 @@ cd apps/ai-service && python tests/test_agent_e2e.py
 
 ## 8. Onde estudar a fundo
 
-| Quer entender... | Leia |
-| --- | --- |
-| Por que LangGraph e não chain | [`graph.py`](../apps/ai-service/app/services/verticals/healthcare/agent/graph.py) — vê o roteamento condicional |
-| Como classificador "pensa" | [`intent.py`](../apps/ai-service/app/services/verticals/healthcare/agent/intent.py) — prompt + schema Pydantic |
-| Como histórico/estado vencem texto livre | [`conversation_context.py`](../apps/ai-service/app/services/verticals/healthcare/agent/conversation_context.py) |
-| Como RAG é montado | [`clinic_info_node` em `nodes.py`](../apps/ai-service/app/services/verticals/healthcare/agent/nodes.py) |
-| Race condition de booking | [`events.service.spec.ts`](../apps/api/src/events/events.service.spec.ts) — TTL pre-reservation tests |
-| Webhook + dedup | [`webhooks.service.ts`](../apps/api/src/webhooks/webhooks.service.ts) |
-| Cliente HTTP que o agente usa | [`backend.py`](../apps/ai-service/app/services/verticals/healthcare/agent/backend.py) |
+| Quer entender...                                    | Leia                                                                                                            |
+| --------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| Por que LangGraph e não chain                       | [`graph.py`](../apps/ai-service/app/services/verticals/healthcare/agent/graph.py) — vê o roteamento condicional |
+| Como classificador "pensa"                          | [`intent.py`](../apps/ai-service/app/services/verticals/healthcare/agent/intent.py) — prompt + schema Pydantic  |
+| Como histórico/estado vencem texto livre            | [`conversation_context.py`](../apps/ai-service/app/services/verticals/healthcare/agent/conversation_context.py) |
+| Como RAG é montado                                  | [`clinic_info_node` em `nodes.py`](../apps/ai-service/app/services/verticals/healthcare/agent/nodes.py)         |
+| Race condition de booking                           | [`events.service.spec.ts`](../apps/api/src/events/events.service.spec.ts) — TTL pre-reservation tests           |
+| Webhook + dedup                                     | [`webhooks.service.ts`](../apps/api/src/webhooks/webhooks.service.ts)                                           |
+| Cliente HTTP que o agente usa                       | [`backend.py`](../apps/ai-service/app/services/verticals/healthcare/agent/backend.py)                           |
+| Correlação, métricas e auditoria sem dados clínicos | [`OBSERVABILITY.md`](OBSERVABILITY.md)                                                                          |
 
 ---
 

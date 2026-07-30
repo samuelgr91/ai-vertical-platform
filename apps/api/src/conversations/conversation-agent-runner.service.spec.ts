@@ -58,6 +58,7 @@ describe('ConversationAgentRunnerService — vertical routing under one lock', (
       'tenant-1',
       'conversation-1',
       [],
+      'message-1',
     );
     expect(ai.callReceptionist).not.toHaveBeenCalled();
   });

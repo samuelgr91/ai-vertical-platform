@@ -1,0 +1,60 @@
+groups:
+  - name: agent-platform
+    rules:
+      - alert: AgentDependencyUnavailable
+        expr: ai_vertical_dependency_ready == 0 or ai_vertical_ai_dependency_ready == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: Essential agent dependency is unavailable
+          description: A readiness dependency has remained unavailable for two minutes.
+
+      - alert: AgentWorkerFailureRatioHigh
+        expr: |
+          sum(rate(ai_vertical_agent_jobs_total{outcome="failure"}[10m]))
+          /
+          clamp_min(sum(rate(ai_vertical_agent_jobs_total[10m])), 0.000001)
+          > 0.20
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Agent worker failure ratio is above 20%
+          description: Inspect error_code and the sanitized audit timeline before replaying work.
+
+      - alert: AgentQueueBacklogHigh
+        expr: sum(ai_vertical_queue_jobs{state=~"waiting|delayed"}) > 100
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Inbound agent queue has a sustained backlog
+          description: More than 100 waiting or delayed jobs have remained queued for five minutes.
+
+      - alert: ConversationLockFailures
+        expr: sum(rate(ai_vertical_conversation_locks_total{outcome=~"timeout|lost|redis_unavailable|renew_failed"}[5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Conversation lock failures are occurring
+          description: Check Redis readiness and worker latency; stale workers remain fail-closed.
+
+      - alert: ObservabilityAuditWritesFailing
+        expr: increase(ai_vertical_observability_write_failures_total[10m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: Sanitized operational events are not being persisted
+          description: Processing remains available, but the durable audit timeline is incomplete.
+
+      - alert: AgentMetricsTargetDown
+        expr: up{job=~"core-api|agent-worker|ai-service"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: Agent platform metrics target is down
+          description: One process has not been scrapeable for two minutes.

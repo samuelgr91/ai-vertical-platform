@@ -69,6 +69,8 @@ async def _exercise_internal_auth() -> None:
                 },
             )
         assert failed.status_code == 500
+        assert failed.json()["detail"]["code"] == "AI_AGENT_FAILED"
+        assert failed.json()["detail"]["stage"] == "agent_execution"
         assert sensitive not in failed.text
 
 

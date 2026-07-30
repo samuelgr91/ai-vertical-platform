@@ -125,6 +125,7 @@ model Tenant {
   agents          Agent[]
   approvals       Approval[]
   auditLogs       AuditLog[]
+  observabilityEvents AgentObservabilityEvent[]
   notifications   Notification[]
   tenantAgents    TenantAgent[]
   waitlistEntries Waitlist[]
@@ -408,6 +409,7 @@ model Conversation {
   messages            Message[]
   agentState          ConversationAgentState?
   agentStateMutations ConversationAgentStateMutation[]
+  observabilityEvents AgentObservabilityEvent[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -532,6 +534,11 @@ model Message {
   externalId      String?           @unique
   metadata        Json?
 
+  // Point 9 — durable, content-free correlation. A webhook redelivery reuses
+  // these values from the original Message instead of opening a second trace.
+  correlationId String? @db.VarChar(64)
+  traceId       String? @db.VarChar(32)
+
   // Point 5 — durable processing state for inbound jobs. Null means this
   // Message does not start the asynchronous WhatsApp agent.
   processingStatus              MessageProcessingStatus?
@@ -559,12 +566,53 @@ model Message {
 
   processingAttempts MessageProcessingAttempt[]
   outboundDeliveries OutboundMessageDelivery[]
+  observabilityEvents AgentObservabilityEvent[]
 
   createdAt DateTime @default(now())
 
   @@index([conversationId])
+  @@index([correlationId])
   @@index([processingStatus, createdAt])
   @@map("messages")
+}
+
+// Point 9 — sanitized operational timeline for one logical agent turn.
+//
+// This table intentionally contains identifiers, stage/outcome codes and
+// bounded numeric metadata only. Conversation text, prompts, provider
+// payloads, tokens, phone numbers and clinical data remain in their
+// authoritative stores and are never copied here.
+model AgentObservabilityEvent {
+  id             String @id @default(uuid()) @db.Uuid
+  tenantId       String @db.Uuid
+  conversationId String? @db.Uuid
+  messageId      String? @db.Uuid
+
+  correlationId String @db.VarChar(64)
+  requestId     String? @db.VarChar(64)
+  jobId         String? @db.VarChar(200)
+  traceId       String @db.VarChar(32)
+
+  eventCode  String          @db.VarChar(64)
+  stage      String          @db.VarChar(48)
+  outcome    String          @db.VarChar(24)
+  errorCode  String?         @db.VarChar(64)
+  vertical   TenantVertical?
+  durationMs Int?
+  attributes Json?
+
+  tenant       Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  conversation Conversation? @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+  message      Message?      @relation(fields: [messageId], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+
+  @@index([correlationId, createdAt])
+  @@index([traceId, createdAt])
+  @@index([tenantId, eventCode, createdAt])
+  @@index([messageId, createdAt])
+  @@index([createdAt])
+  @@map("agent_observability_events")
 }
 
 // Point 5 — append-only audit of each worker attempt. Error details are

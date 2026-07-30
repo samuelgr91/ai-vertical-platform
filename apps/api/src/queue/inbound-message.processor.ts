@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
   type AgentHistoryMessage,
@@ -17,6 +17,10 @@ import {
 import { ConversationSequencerService } from './conversation-sequencer.service';
 import { InboundMessageProcessingService } from './inbound-message-processing.service';
 import { OutboundDeliveryService } from './outbound-delivery.service';
+import { MetricsService } from '../observability/metrics.service';
+import { ObservabilityContextService } from '../observability/observability-context.service';
+import { ObservabilityEventService } from '../observability/observability-event.service';
+import { StructuredLoggerService } from '../observability/structured-logger.service';
 
 export interface JobExecutionContext {
   queueAttempt: number;
@@ -42,6 +46,10 @@ export class InboundMessageProcessor {
     private readonly outbound: OutboundDeliveryService,
     private readonly inboundAudio: WhatsAppInboundAudioService,
     private readonly config: ConfigService,
+    @Optional() private readonly observability?: ObservabilityContextService,
+    @Optional() private readonly metrics?: MetricsService,
+    @Optional() private readonly events?: ObservabilityEventService,
+    @Optional() private readonly structured?: StructuredLoggerService,
   ) {}
 
   async process(
@@ -52,7 +60,36 @@ export class InboundMessageProcessor {
       jobId: inboundMessageJobId(job.messageId),
     },
   ): Promise<void> {
+    const started = performance.now();
     const authoritative = await this.loadAuthoritativeJob(job);
+    this.observability?.enrich({
+      correlationId: authoritative.correlationId ?? undefined,
+      traceId: authoritative.traceId ?? undefined,
+      requestId: authoritative.message.id,
+      messageId: authoritative.message.id,
+      conversationId: authoritative.conversationId,
+      jobId: execution.jobId,
+      tenantId: authoritative.tenantId,
+      vertical: authoritative.vertical,
+    });
+    await this.events?.record({
+      tenantId: authoritative.tenantId,
+      conversationId: authoritative.conversationId,
+      messageId: authoritative.message.id,
+      requestId: authoritative.message.id,
+      jobId: execution.jobId,
+      correlationId: authoritative.correlationId ?? undefined,
+      traceId: authoritative.traceId ?? undefined,
+      vertical: authoritative.vertical,
+      eventCode: 'worker.attempt.started',
+      stage: 'worker',
+      outcome: 'started',
+      attributes: {
+        queueAttempt: execution.queueAttempt,
+        maxAttempts: execution.maxAttempts,
+        sequence: job.seq,
+      },
+    });
     await this.assertOfficialSequence(authoritative, job.seq);
 
     const attempt = await this.processing.beginAttempt({
@@ -67,6 +104,24 @@ export class InboundMessageProcessor {
         authoritative.conversationId,
         job.seq,
       );
+      this.metrics?.observeJob(
+        'replay',
+        authoritative.vertical,
+        performance.now() - started,
+      );
+      await this.events?.record({
+        tenantId: authoritative.tenantId,
+        conversationId: authoritative.conversationId,
+        messageId: authoritative.message.id,
+        requestId: authoritative.message.id,
+        jobId: execution.jobId,
+        vertical: authoritative.vertical,
+        eventCode: 'worker.attempt.replayed',
+        stage: 'worker',
+        outcome: 'replay',
+        durationMs: performance.now() - started,
+        attributes: { queueAttempt: execution.queueAttempt },
+      });
       return;
     }
 
@@ -147,6 +202,29 @@ export class InboundMessageProcessor {
       if (!completed) {
         throw new AgentJobError('ATTEMPT_SUPERSEDED', true);
       }
+      this.metrics?.observeJob(
+        'success',
+        authoritative.vertical,
+        performance.now() - started,
+      );
+      await this.events?.record({
+        tenantId: authoritative.tenantId,
+        conversationId: authoritative.conversationId,
+        messageId: authoritative.message.id,
+        requestId: authoritative.message.id,
+        jobId: execution.jobId,
+        vertical: authoritative.vertical,
+        eventCode: 'worker.attempt.completed',
+        stage: 'worker',
+        outcome: response ? 'success' : 'failure',
+        durationMs: performance.now() - started,
+        attributes: { queueAttempt: execution.queueAttempt },
+      });
+      this.structured?.info('worker.attempt.completed', 'worker', 'success', {
+        durationMs: performance.now() - started,
+        vertical: authoritative.vertical,
+        attributes: { queueAttempt: execution.queueAttempt },
+      });
       terminal = true;
     } catch (error: unknown) {
       const failure = normalizeAgentJobError(error);
@@ -169,6 +247,51 @@ export class InboundMessageProcessor {
               ? 'whatsapp_delivery_ambiguous'
               : undefined,
       });
+      const attemptOutcome = terminal ? 'failure' : 'retry';
+      this.metrics?.observeJob(
+        attemptOutcome,
+        authoritative.vertical,
+        performance.now() - started,
+        failure.code,
+      );
+      if (!terminal) {
+        this.metrics?.observeRetry(failure.code, authoritative.vertical);
+      }
+      await this.events?.record({
+        tenantId: authoritative.tenantId,
+        conversationId: authoritative.conversationId,
+        messageId: authoritative.message.id,
+        requestId: authoritative.message.id,
+        jobId: execution.jobId,
+        vertical: authoritative.vertical,
+        eventCode: terminal
+          ? 'worker.attempt.failed'
+          : 'worker.attempt.retry_scheduled',
+        stage: 'worker',
+        outcome: attemptOutcome,
+        errorCode: failure.code,
+        durationMs: performance.now() - started,
+        attributes: {
+          queueAttempt: execution.queueAttempt,
+          maxAttempts: execution.maxAttempts,
+          retryable: failure.retryable,
+        },
+      });
+      this.structured?.warn(
+        terminal ? 'worker.attempt.failed' : 'worker.attempt.retry_scheduled',
+        'worker',
+        attemptOutcome,
+        {
+          errorCode: failure.code,
+          durationMs: performance.now() - started,
+          vertical: authoritative.vertical,
+          attributes: {
+            queueAttempt: execution.queueAttempt,
+            maxAttempts: execution.maxAttempts,
+            retryable: failure.retryable,
+          },
+        },
+      );
       throw failure;
     } finally {
       if (terminal) {
@@ -210,6 +333,8 @@ export class InboundMessageProcessor {
     tenantId: string;
     contactId: string;
     vertical: string;
+    correlationId: string | null;
+    traceId: string | null;
     recipient: string | null;
     whatsapp:
       | {
@@ -229,6 +354,8 @@ export class InboundMessageProcessor {
         conversationId: true,
         senderType: true,
         processingReprocessCount: true,
+        correlationId: true,
+        traceId: true,
       },
     });
     if (!message) throw new AgentJobError('MESSAGE_NOT_FOUND', false);
@@ -273,6 +400,8 @@ export class InboundMessageProcessor {
       tenantId: conversation.tenantId,
       contactId: conversation.contactId,
       vertical: conversation.tenant.vertical,
+      correlationId: message.correlationId,
+      traceId: message.traceId,
       recipient: conversation.contact.phone,
       whatsapp: waConfig,
     };

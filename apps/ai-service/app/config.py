@@ -1,4 +1,5 @@
 from functools import lru_cache
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -7,6 +8,7 @@ class Settings(BaseSettings):
 
     AI_SERVICE_HOST: str = "0.0.0.0"
     AI_SERVICE_PORT: int = 8000
+    READINESS_TIMEOUT_MS: int = Field(default=2000, gt=0, le=30000)
     NODE_ENV: str = "development"
     CORE_API_URL: str = "http://localhost:3000/api"
 

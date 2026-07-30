@@ -2,8 +2,10 @@ import {
   BadRequestException,
   Injectable,
   Logger,
+  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import { randomBytes, randomUUID } from 'node:crypto';
 import {
   ConversationChannel,
   MessageSenderType,
@@ -14,12 +16,16 @@ import { AgentQueueService } from '../queue/agent-queue.service';
 import { InboundMessageProcessingService } from '../queue/inbound-message-processing.service';
 import type { TenantMeta } from '../tenants/tenants.service';
 import { constantTimeEqual } from '../common/security/constant-time';
+import { ObservabilityContextService } from '../observability/observability-context.service';
+import { ObservabilityEventService } from '../observability/observability-event.service';
+import { StructuredLoggerService } from '../observability/structured-logger.service';
 
 /** The inbound Message was committed, but Redis did not confirm its job. */
 export class WebhookEnqueueError extends ServiceUnavailableException {
   constructor() {
     super({
       code: 'WEBHOOK_ENQUEUE_FAILED',
+      stage: 'webhook',
       message:
         'Mensagem registrada, mas não foi possível enfileirar o processamento.',
     });
@@ -29,6 +35,8 @@ export class WebhookEnqueueError extends ServiceUnavailableException {
 interface ExistingInboundMessage {
   id: string;
   conversationId: string;
+  correlationId: string | null;
+  traceId: string | null;
   conversation: { tenantId: string };
 }
 
@@ -55,6 +63,9 @@ export class WebhooksService {
     private readonly prisma: PrismaService,
     private readonly agentQueue: AgentQueueService,
     private readonly processing: InboundMessageProcessingService,
+    @Optional() private readonly observability?: ObservabilityContextService,
+    @Optional() private readonly events?: ObservabilityEventService,
+    @Optional() private readonly structured?: StructuredLoggerService,
   ) {}
 
   async verifyWhatsAppChallenge(
@@ -113,6 +124,10 @@ export class WebhooksService {
       | WhatsAppConfig
       | undefined;
     const shouldProcess = this.startsAgent(tenant.vertical, waConfig);
+    this.observability?.enrich({
+      tenantId: tenant.id,
+      vertical: tenant.vertical,
+    });
 
     // A prior attempt may have committed the Message and failed only while
     // adding the BullMQ job. Redelivery must retry that same Message/jobId.
@@ -202,6 +217,9 @@ export class WebhooksService {
     }
 
     let inboundMessageId: string;
+    const activeContext = this.observability?.snapshot();
+    const correlationId = activeContext?.correlationId ?? randomUUID();
+    const traceId = activeContext?.traceId ?? randomBytes(16).toString('hex');
     try {
       const created = await this.prisma.message.create({
         data: {
@@ -209,6 +227,8 @@ export class WebhooksService {
           senderType: MessageSenderType.CONTACT,
           content,
           externalId,
+          correlationId,
+          traceId,
           ...(shouldProcess ? this.processing.initialProcessingData() : {}),
           ...(metadata ? { metadata: metadata as Prisma.InputJsonValue } : {}),
         },
@@ -230,6 +250,39 @@ export class WebhooksService {
       );
       return;
     }
+
+    this.observability?.enrich({
+      correlationId,
+      traceId,
+      requestId: inboundMessageId,
+      messageId: inboundMessageId,
+      conversationId: conversation.id,
+      tenantId: tenant.id,
+      vertical: tenant.vertical,
+    });
+    await this.events?.record({
+      tenantId: tenant.id,
+      conversationId: conversation.id,
+      messageId: inboundMessageId,
+      requestId: inboundMessageId,
+      correlationId,
+      traceId,
+      vertical: tenant.vertical,
+      eventCode: 'webhook.message.persisted',
+      stage: 'webhook',
+      outcome: 'success',
+      attributes: { source: 'whatsapp' },
+    });
+    this.structured?.info('webhook.message.persisted', 'webhook', 'success', {
+      tenantId: tenant.id,
+      conversationId: conversation.id,
+      messageId: inboundMessageId,
+      requestId: inboundMessageId,
+      correlationId,
+      traceId,
+      vertical: tenant.vertical,
+      attributes: { source: 'whatsapp' },
+    });
 
     await this.prisma.conversation.update({
       where: { id: conversation.id },
@@ -253,6 +306,8 @@ export class WebhooksService {
       select: {
         id: true,
         conversationId: true,
+        correlationId: true,
+        traceId: true,
         conversation: { select: { tenantId: true } },
       },
     });
@@ -268,6 +323,29 @@ export class WebhooksService {
     // must not reveal or enqueue the original tenant's Message.
     if (message.conversation.tenantId !== tenantId) return;
     if (!this.startsAgent(vertical, waConfig)) return;
+
+    this.observability?.enrich({
+      correlationId: message.correlationId ?? undefined,
+      traceId: message.traceId ?? undefined,
+      requestId: message.id,
+      messageId: message.id,
+      conversationId: message.conversationId,
+      tenantId,
+      vertical,
+    });
+    await this.events?.record({
+      tenantId,
+      conversationId: message.conversationId,
+      messageId: message.id,
+      requestId: message.id,
+      correlationId: message.correlationId ?? undefined,
+      traceId: message.traceId ?? undefined,
+      vertical,
+      eventCode: 'webhook.delivery.duplicate',
+      stage: 'webhook',
+      outcome: 'replay',
+      attributes: { source: 'whatsapp' },
+    });
 
     await this.enqueueOrThrow({
       messageId: message.id,
@@ -297,6 +375,20 @@ export class WebhooksService {
     } catch {
       // BullMQ/ioredis throw several concrete error classes. They all mean
       // the same HTTP contract here: no 200 until Redis confirms the job.
+      await this.events?.record({
+        ...params,
+        requestId: params.messageId,
+        eventCode: 'webhook.enqueue.failed',
+        stage: 'webhook',
+        outcome: 'failure',
+        errorCode: 'WEBHOOK_ENQUEUE_FAILED',
+      });
+      this.structured?.error(
+        'webhook.enqueue.failed',
+        'webhook',
+        'WEBHOOK_ENQUEUE_FAILED',
+        { ...params, requestId: params.messageId },
+      );
       throw new WebhookEnqueueError();
     }
   }

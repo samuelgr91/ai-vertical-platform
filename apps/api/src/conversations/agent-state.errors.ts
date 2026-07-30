@@ -23,7 +23,11 @@ export type AgentStateErrorCode = (typeof AGENT_STATE_ERROR_CODES)[number];
 export class InvalidStateError extends HttpException {
   constructor(reason: string) {
     super(
-      { code: 'INVALID_STATE' satisfies AgentStateErrorCode, message: reason },
+      {
+        code: 'INVALID_STATE' satisfies AgentStateErrorCode,
+        stage: 'state_validation',
+        message: reason,
+      },
       HttpStatus.BAD_REQUEST,
     );
   }
@@ -35,6 +39,7 @@ export class ConversationNotFoundError extends HttpException {
     super(
       {
         code: 'CONVERSATION_NOT_FOUND' satisfies AgentStateErrorCode,
+        stage: 'state_lookup',
         message: 'Conversa não encontrada',
       },
       HttpStatus.NOT_FOUND,
@@ -52,6 +57,7 @@ export class StateVersionConflictError extends HttpException {
     super(
       {
         code: 'STATE_VERSION_CONFLICT' satisfies AgentStateErrorCode,
+        stage: 'state_mutation',
         message: 'A versão do estado mudou desde a leitura.',
         expectedVersion,
         currentVersion,
@@ -67,6 +73,7 @@ export class IdempotencyKeyReusedError extends HttpException {
     super(
       {
         code: 'IDEMPOTENCY_KEY_REUSED' satisfies AgentStateErrorCode,
+        stage: 'state_mutation',
         message:
           'Esta chave de idempotência já foi usada para outra operação ou outro payload.',
         idempotencyKey,
@@ -85,6 +92,7 @@ export class ConversationLockLostError extends HttpException {
     super(
       {
         code: 'CONVERSATION_LOCK_LOST' satisfies AgentStateErrorCode,
+        stage: 'lock',
         message: 'O lock da conversa foi perdido; a execução não pode gravar.',
       },
       HttpStatus.LOCKED,
@@ -98,6 +106,7 @@ export class PreconditionRequiredError extends HttpException {
     super(
       {
         code: 'PRECONDITION_REQUIRED' satisfies AgentStateErrorCode,
+        stage: 'state_mutation',
         message: `Mutação exige ${missing}.`,
       },
       428,
@@ -111,6 +120,7 @@ export class ConversationLockUnavailableError extends HttpException {
     super(
       {
         code: 'CONVERSATION_LOCK_UNAVAILABLE' satisfies AgentStateErrorCode,
+        stage: 'lock',
         message: `Não foi possível coordenar a conversa agora: ${reason}`,
       },
       HttpStatus.SERVICE_UNAVAILABLE,

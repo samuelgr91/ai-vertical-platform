@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 
 from app.config import get_settings
+from app.observability import observe_core_api, outbound_headers
 
 
 # Sentinel for "field not provided" in partial upserts — distinct from `None`
@@ -102,24 +103,66 @@ class BackendClient:
 
     # ── Generic verbs ────────────────────────────────────────────────────
     async def get(self, path: str, **params: Any) -> ApiResponse:
-        async with httpx.AsyncClient() as c:
-            r = await c.get(f"{self._base}{path}", params=params, headers=self._headers, timeout=self._timeout)
+        try:
+            async with httpx.AsyncClient() as c:
+                r = await c.get(
+                    f"{self._base}{path}",
+                    params=params,
+                    headers=self._request_headers(),
+                    timeout=self._timeout,
+                )
+        except httpx.HTTPError:
+            observe_core_api("GET", 599)
+            raise
+        observe_core_api("GET", r.status_code)
         return self._wrap(r)
 
     async def post(self, path: str, json: dict) -> ApiResponse:
-        async with httpx.AsyncClient() as c:
-            r = await c.post(f"{self._base}{path}", json=json, headers=self._headers, timeout=self._timeout)
+        try:
+            async with httpx.AsyncClient() as c:
+                r = await c.post(
+                    f"{self._base}{path}",
+                    json=json,
+                    headers=self._request_headers(),
+                    timeout=self._timeout,
+                )
+        except httpx.HTTPError:
+            observe_core_api("POST", 599)
+            raise
+        observe_core_api("POST", r.status_code)
         return self._wrap(r)
 
     async def patch(self, path: str, json: dict) -> ApiResponse:
-        async with httpx.AsyncClient() as c:
-            r = await c.patch(f"{self._base}{path}", json=json, headers=self._headers, timeout=self._timeout)
+        try:
+            async with httpx.AsyncClient() as c:
+                r = await c.patch(
+                    f"{self._base}{path}",
+                    json=json,
+                    headers=self._request_headers(),
+                    timeout=self._timeout,
+                )
+        except httpx.HTTPError:
+            observe_core_api("PATCH", 599)
+            raise
+        observe_core_api("PATCH", r.status_code)
         return self._wrap(r)
 
     async def delete(self, path: str) -> ApiResponse:
-        async with httpx.AsyncClient() as c:
-            r = await c.delete(f"{self._base}{path}", headers=self._headers, timeout=self._timeout)
+        try:
+            async with httpx.AsyncClient() as c:
+                r = await c.delete(
+                    f"{self._base}{path}",
+                    headers=self._request_headers(),
+                    timeout=self._timeout,
+                )
+        except httpx.HTTPError:
+            observe_core_api("DELETE", 599)
+            raise
+        observe_core_api("DELETE", r.status_code)
         return self._wrap(r)
+
+    def _request_headers(self) -> dict[str, str]:
+        return {**self._headers, **outbound_headers()}
 
     @staticmethod
     def _wrap(r: httpx.Response) -> ApiResponse:
@@ -325,5 +368,11 @@ class BackendClient:
 
     async def _put(self, path: str, json: dict) -> ApiResponse:
         async with httpx.AsyncClient() as c:
-            r = await c.put(f"{self._base}{path}", json=json, headers=self._headers, timeout=self._timeout)
+            r = await c.put(
+                f"{self._base}{path}",
+                json=json,
+                headers=self._request_headers(),
+                timeout=self._timeout,
+            )
+        observe_core_api("PUT", r.status_code)
         return self._wrap(r)
