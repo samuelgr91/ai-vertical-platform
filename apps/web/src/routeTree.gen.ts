@@ -14,6 +14,7 @@ import { Route as LoginRouteImport } from './routes/login'
 import { Route as AppRouteImport } from './routes/_app'
 import { Route as AppIndexRouteImport } from './routes/_app.index'
 import { Route as AppReportsRouteImport } from './routes/_app.reports'
+import { Route as AppOperationsRouteImport } from './routes/_app.operations'
 import { Route as AppMarketplaceRouteImport } from './routes/_app.marketplace'
 import { Route as AppKnowledgeRouteImport } from './routes/_app.knowledge'
 import { Route as AppInglesRouteImport } from './routes/_app.ingles'
@@ -57,6 +58,11 @@ const AppIndexRoute = AppIndexRouteImport.update({
 const AppReportsRoute = AppReportsRouteImport.update({
   id: '/reports',
   path: '/reports',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppOperationsRoute = AppOperationsRouteImport.update({
+  id: '/operations',
+  path: '/operations',
   getParentRoute: () => AppRoute,
 } as any)
 const AppMarketplaceRoute = AppMarketplaceRouteImport.update({
@@ -177,6 +183,7 @@ export interface FileRoutesByFullPath {
   '/ingles': typeof AppInglesRoute
   '/knowledge': typeof AppKnowledgeRoute
   '/marketplace': typeof AppMarketplaceRoute
+  '/operations': typeof AppOperationsRoute
   '/reports': typeof AppReportsRoute
   '/admin/shared-docs': typeof AppAdminSharedDocsRoute
   '/contacts/$id': typeof AppContactsIdRoute
@@ -202,6 +209,7 @@ export interface FileRoutesByTo {
   '/ingles': typeof AppInglesRoute
   '/knowledge': typeof AppKnowledgeRoute
   '/marketplace': typeof AppMarketplaceRoute
+  '/operations': typeof AppOperationsRoute
   '/reports': typeof AppReportsRoute
   '/': typeof AppIndexRoute
   '/admin/shared-docs': typeof AppAdminSharedDocsRoute
@@ -230,6 +238,7 @@ export interface FileRoutesById {
   '/_app/ingles': typeof AppInglesRoute
   '/_app/knowledge': typeof AppKnowledgeRoute
   '/_app/marketplace': typeof AppMarketplaceRoute
+  '/_app/operations': typeof AppOperationsRoute
   '/_app/reports': typeof AppReportsRoute
   '/_app/': typeof AppIndexRoute
   '/_app/admin/shared-docs': typeof AppAdminSharedDocsRoute
@@ -259,6 +268,7 @@ export interface FileRouteTypes {
     | '/ingles'
     | '/knowledge'
     | '/marketplace'
+    | '/operations'
     | '/reports'
     | '/admin/shared-docs'
     | '/contacts/$id'
@@ -284,6 +294,7 @@ export interface FileRouteTypes {
     | '/ingles'
     | '/knowledge'
     | '/marketplace'
+    | '/operations'
     | '/reports'
     | '/'
     | '/admin/shared-docs'
@@ -311,6 +322,7 @@ export interface FileRouteTypes {
     | '/_app/ingles'
     | '/_app/knowledge'
     | '/_app/marketplace'
+    | '/_app/operations'
     | '/_app/reports'
     | '/_app/'
     | '/_app/admin/shared-docs'
@@ -363,6 +375,13 @@ declare module '@tanstack/react-router' {
       path: '/reports'
       fullPath: '/reports'
       preLoaderRoute: typeof AppReportsRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/operations': {
+      id: '/_app/operations'
+      path: '/operations'
+      fullPath: '/operations'
+      preLoaderRoute: typeof AppOperationsRouteImport
       parentRoute: typeof AppRoute
     }
     '/_app/marketplace': {
@@ -546,6 +565,7 @@ interface AppRouteChildren {
   AppInglesRoute: typeof AppInglesRoute
   AppKnowledgeRoute: typeof AppKnowledgeRoute
   AppMarketplaceRoute: typeof AppMarketplaceRoute
+  AppOperationsRoute: typeof AppOperationsRoute
   AppReportsRoute: typeof AppReportsRoute
   AppIndexRoute: typeof AppIndexRoute
   AppAdminSharedDocsRoute: typeof AppAdminSharedDocsRoute
@@ -569,6 +589,7 @@ const AppRouteChildren: AppRouteChildren = {
   AppInglesRoute: AppInglesRoute,
   AppKnowledgeRoute: AppKnowledgeRoute,
   AppMarketplaceRoute: AppMarketplaceRoute,
+  AppOperationsRoute: AppOperationsRoute,
   AppReportsRoute: AppReportsRoute,
   AppIndexRoute: AppIndexRoute,
   AppAdminSharedDocsRoute: AppAdminSharedDocsRoute,

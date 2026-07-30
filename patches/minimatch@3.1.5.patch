@@ -1,0 +1,9 @@
+diff --git a/minimatch.js b/minimatch.js
+index 9df008b..411b2ab 100644
+--- a/minimatch.js
++++ b/minimatch.js
+@@ -9,2 +9,3 @@
+ var GLOBSTAR = minimatch.GLOBSTAR = Minimatch.GLOBSTAR = {}
+-var expand = require('brace-expansion')
++var braceExpansion = require('brace-expansion')
++var expand = typeof braceExpansion === 'function' ? braceExpansion : braceExpansion.expand

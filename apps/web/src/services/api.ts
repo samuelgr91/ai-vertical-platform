@@ -1,8 +1,8 @@
-// Centralized API client. Today returns mock data; tomorrow flip USE_MOCKS to false
-// and every service hits VITE_API_URL transparently.
+// Production and regular development use the real API. Mock data is an
+// explicit opt-in for isolated UI work (`VITE_USE_MOCKS=true`).
 
 export const API_URL = import.meta.env.VITE_API_URL ?? "http://localhost:3000/api";
-export const USE_MOCKS = import.meta.env.VITE_USE_MOCKS !== 'false';
+export const USE_MOCKS = import.meta.env.VITE_USE_MOCKS === "true";
 
 type RequestOptions = Omit<RequestInit, "body"> & {
   body?: unknown;
@@ -52,16 +52,20 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
   return data as T;
 }
 
-export async function apiUpload<T>(path: string, file: File, fields?: Record<string, string>): Promise<T> {
+export async function apiUpload<T>(
+  path: string,
+  file: File,
+  fields?: Record<string, string>,
+): Promise<T> {
   const authToken = getToken();
   const form = new FormData();
-  form.append('file', file);
+  form.append("file", file);
   if (fields) {
     for (const [k, v] of Object.entries(fields)) form.append(k, v);
   }
 
   const res = await fetch(`${API_URL}${path}`, {
-    method: 'POST',
+    method: "POST",
     headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
     body: form,
   });
@@ -71,7 +75,7 @@ export async function apiUpload<T>(path: string, file: File, fields?: Record<str
 
   if (!res.ok) {
     const message =
-      data && typeof data === 'object' && data !== null && 'message' in data
+      data && typeof data === "object" && data !== null && "message" in data
         ? String((data as Record<string, unknown>).message)
         : `Upload failed with status ${res.status}`;
     throw new ApiError(message, res.status, data);

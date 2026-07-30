@@ -52,9 +52,9 @@ export class CalendarOutboxProcessor {
     claimToken: string,
     tenantId?: string,
   ): Promise<CalendarOutboxCommand | null> {
-    const now = new Date();
-    const leaseExpiresAt = new Date(
-      now.getTime() + this.positiveConfig('CALENDAR_OUTBOX_LEASE_MS', 60_000),
+    const leaseMs = this.positiveConfig(
+      'CALENDAR_OUTBOX_LEASE_MS',
+      60_000,
     );
     const tenantFilter = tenantId
       ? Prisma.sql`AND command."tenantId" = ${tenantId}::uuid`
@@ -71,11 +71,11 @@ export class CalendarOutboxProcessor {
               ${CalendarOutboxStatus.PENDING}::"CalendarOutboxStatus",
               ${CalendarOutboxStatus.RETRY}::"CalendarOutboxStatus"
             )
-            AND command."availableAt" <= ${now}
+            AND command."availableAt" <= CURRENT_TIMESTAMP
           )
           OR (
             command.status = ${CalendarOutboxStatus.PROCESSING}::"CalendarOutboxStatus"
-            AND command."leaseExpiresAt" < ${now}
+            AND command."leaseExpiresAt" < CURRENT_TIMESTAMP
           )
         )
         ${tenantFilter}
@@ -97,10 +97,11 @@ export class CalendarOutboxProcessor {
       UPDATE "calendar_outbox_commands" command
       SET status = ${CalendarOutboxStatus.PROCESSING}::"CalendarOutboxStatus",
           "attemptCount" = command."attemptCount" + 1,
-          "claimedAt" = ${now},
-          "leaseExpiresAt" = ${leaseExpiresAt},
+          "claimedAt" = CURRENT_TIMESTAMP,
+          "leaseExpiresAt" =
+            CURRENT_TIMESTAMP + (${leaseMs} * INTERVAL '1 millisecond'),
           "claimedBy" = ${claimToken},
-          "updatedAt" = ${now}
+          "updatedAt" = CURRENT_TIMESTAMP
       FROM candidate
       WHERE command.id = candidate.id
       RETURNING command.*

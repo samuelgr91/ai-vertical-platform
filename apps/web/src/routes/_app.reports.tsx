@@ -1,6 +1,15 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useState } from "react";
-import { BarChart2, Bot, Briefcase, Download, FileText, MessageSquare, Users, Zap } from "lucide-react";
+import {
+  BarChart2,
+  Bot,
+  Briefcase,
+  Download,
+  FileText,
+  MessageSquare,
+  Users,
+  Zap,
+} from "lucide-react";
 import { PageHeader } from "@/components/shared/PageHeader";
 import { LoadingState } from "@/components/shared/LoadingState";
 import { ErrorState } from "@/components/shared/ErrorState";
@@ -32,17 +41,32 @@ function buildRange(key: RangeKey): { from: string; to: string } {
   if (key === "7d") from.setDate(to.getDate() - 7);
   else if (key === "30d") from.setDate(to.getDate() - 30);
   else if (key === "90d") from.setDate(to.getDate() - 90);
-  else { from.setDate(1); from.setHours(0, 0, 0, 0); }
+  else {
+    from.setDate(1);
+    from.setHours(0, 0, 0, 0);
+  }
   return { from: from.toISOString(), to: to.toISOString() };
 }
 
-function SummaryCard({ label, value, icon: Icon, sub }: { label: string; value: number | string; icon: typeof Users; sub?: string }) {
+function SummaryCard({
+  label,
+  value,
+  icon: Icon,
+  sub,
+}: {
+  label: string;
+  value: number | string;
+  icon: typeof Users;
+  sub?: string;
+}) {
   return (
     <Card className="rounded-xl border-border/60 shadow-sm">
       <CardContent className="p-5">
         <div className="flex items-start justify-between">
           <div>
-            <p className="text-xs font-medium uppercase tracking-wider text-muted-foreground">{label}</p>
+            <p className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
+              {label}
+            </p>
             <p className="mt-1 text-2xl font-semibold tracking-tight">{value}</p>
             {sub && <p className="text-xs text-muted-foreground">{sub}</p>}
           </div>
@@ -114,7 +138,7 @@ function ReportsPage() {
         concluidos: r.completed,
         falhos: r.failed,
         aguardando: r.awaiting,
-        taxaSucesso: `${r.successRate}%`,
+        taxaSucesso: r.successRate === null ? "" : `${r.successRate}%`,
         totalTokens: r.totalTokens,
         custoUSD: r.estimatedCostUsd,
         latenciaMs: r.avgLatencyMs ?? "",
@@ -150,10 +174,26 @@ function ReportsPage() {
       {summary.error && <ErrorState onRetry={summary.refetch} />}
       {summary.data && (
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          <SummaryCard label="Novos contatos" value={summary.data.contacts.toLocaleString("pt-BR")} icon={Users} />
-          <SummaryCard label="Novos casos" value={summary.data.cases.toLocaleString("pt-BR")} icon={Briefcase} />
-          <SummaryCard label="Conversas" value={summary.data.conversations.toLocaleString("pt-BR")} icon={MessageSquare} />
-          <SummaryCard label="Documentos" value={summary.data.documents.toLocaleString("pt-BR")} icon={FileText} />
+          <SummaryCard
+            label="Novos contatos"
+            value={summary.data.contacts.toLocaleString("pt-BR")}
+            icon={Users}
+          />
+          <SummaryCard
+            label="Novos casos"
+            value={summary.data.cases.toLocaleString("pt-BR")}
+            icon={Briefcase}
+          />
+          <SummaryCard
+            label="Conversas"
+            value={summary.data.conversations.toLocaleString("pt-BR")}
+            icon={MessageSquare}
+          />
+          <SummaryCard
+            label="Documentos"
+            value={summary.data.documents.toLocaleString("pt-BR")}
+            icon={FileText}
+          />
         </div>
       )}
 
@@ -169,21 +209,30 @@ function ReportsPage() {
             <CardContent className="space-y-3 p-5 pt-0">
               <div className="flex items-center justify-between text-sm">
                 <span className="text-muted-foreground">Execuções totais</span>
-                <span className="font-semibold">{summary.data.agentRuns.toLocaleString("pt-BR")}</span>
+                <span className="font-semibold">
+                  {summary.data.agentRuns.toLocaleString("pt-BR")}
+                </span>
               </div>
               <div className="flex items-center justify-between text-sm">
                 <span className="text-muted-foreground">Taxa de sucesso</span>
-                <Badge variant="outline" className="rounded-full bg-emerald-500/10 text-emerald-700 border-emerald-500/20 dark:text-emerald-300">
-                  {summary.data.successRate}%
+                <Badge
+                  variant="outline"
+                  className="rounded-full bg-emerald-500/10 text-emerald-700 border-emerald-500/20 dark:text-emerald-300"
+                >
+                  {summary.data.successRate === null ? "—" : `${summary.data.successRate}%`}
                 </Badge>
               </div>
               <div className="flex items-center justify-between text-sm">
                 <span className="text-muted-foreground">Tokens consumidos</span>
-                <span className="font-semibold">{summary.data.totalTokens.toLocaleString("pt-BR")}</span>
+                <span className="font-semibold">
+                  {summary.data.totalTokens.toLocaleString("pt-BR")}
+                </span>
               </div>
               <div className="flex items-center justify-between text-sm border-t border-border/40 pt-3">
                 <span className="font-medium">Custo estimado</span>
-                <span className="text-lg font-semibold">US$ {summary.data.estimatedCostUsd.toFixed(2)}</span>
+                <span className="text-lg font-semibold">
+                  US$ {summary.data.estimatedCostUsd.toFixed(2)}
+                </span>
               </div>
             </CardContent>
           </Card>
@@ -207,23 +256,44 @@ function ReportsPage() {
             </Button>
           </CardHeader>
           <CardContent className="p-0">
-            {usage.loading && <div className="p-5"><LoadingState variant="skeleton-rows" rows={4} /></div>}
-            {usage.error && <div className="p-5"><ErrorState onRetry={usage.refetch} /></div>}
+            {usage.loading && (
+              <div className="p-5">
+                <LoadingState variant="skeleton-rows" rows={4} />
+              </div>
+            )}
+            {usage.error && (
+              <div className="p-5">
+                <ErrorState onRetry={usage.refetch} />
+              </div>
+            )}
             {usage.data && (
               <div className="overflow-hidden rounded-b-xl">
                 <table className="w-full text-sm">
                   <thead>
                     <tr className="border-b border-border/60 bg-muted/40">
-                      <th className="px-4 py-2.5 text-left text-xs font-semibold uppercase tracking-wider text-muted-foreground">Agente</th>
-                      <th className="px-4 py-2.5 text-right text-xs font-semibold uppercase tracking-wider text-muted-foreground">Runs</th>
-                      <th className="hidden px-4 py-2.5 text-right text-xs font-semibold uppercase tracking-wider text-muted-foreground sm:table-cell">Sucesso</th>
-                      <th className="hidden px-4 py-2.5 text-right text-xs font-semibold uppercase tracking-wider text-muted-foreground md:table-cell">Tokens</th>
-                      <th className="px-4 py-2.5 text-right text-xs font-semibold uppercase tracking-wider text-muted-foreground">Custo</th>
+                      <th className="px-4 py-2.5 text-left text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                        Agente
+                      </th>
+                      <th className="px-4 py-2.5 text-right text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                        Runs
+                      </th>
+                      <th className="hidden px-4 py-2.5 text-right text-xs font-semibold uppercase tracking-wider text-muted-foreground sm:table-cell">
+                        Sucesso
+                      </th>
+                      <th className="hidden px-4 py-2.5 text-right text-xs font-semibold uppercase tracking-wider text-muted-foreground md:table-cell">
+                        Tokens
+                      </th>
+                      <th className="px-4 py-2.5 text-right text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                        Custo
+                      </th>
                     </tr>
                   </thead>
                   <tbody>
                     {usage.data.map((row, i) => (
-                      <tr key={row.agentId} className={`border-b border-border/40 transition-colors hover:bg-muted/30 ${i % 2 === 0 ? "" : "bg-muted/10"}`}>
+                      <tr
+                        key={row.agentId}
+                        className={`border-b border-border/40 transition-colors hover:bg-muted/30 ${i % 2 === 0 ? "" : "bg-muted/10"}`}
+                      >
                         <td className="px-4 py-3">
                           <div>
                             <p className="font-medium">{row.agentName}</p>
@@ -232,15 +302,19 @@ function ReportsPage() {
                         </td>
                         <td className="px-4 py-3 text-right font-medium">{row.totalRuns}</td>
                         <td className="hidden px-4 py-3 text-right sm:table-cell">
-                          <span className={`text-xs font-medium ${row.successRate >= 95 ? "text-emerald-600 dark:text-emerald-400" : row.successRate >= 80 ? "text-amber-600 dark:text-amber-400" : "text-rose-600 dark:text-rose-400"}`}>
-                            {row.successRate}%
+                          <span
+                            className={`text-xs font-medium ${row.successRate === null ? "text-muted-foreground" : row.successRate >= 95 ? "text-emerald-600 dark:text-emerald-400" : row.successRate >= 80 ? "text-amber-600 dark:text-amber-400" : "text-rose-600 dark:text-rose-400"}`}
+                          >
+                            {row.successRate === null ? "—" : `${row.successRate}%`}
                           </span>
                         </td>
                         <td className="hidden px-4 py-3 text-right text-muted-foreground md:table-cell">
                           {row.totalTokens.toLocaleString("pt-BR")}
                         </td>
                         <td className="px-4 py-3 text-right font-medium">
-                          {row.estimatedCostUsd > 0 ? `US$ ${row.estimatedCostUsd.toFixed(2)}` : "—"}
+                          {row.estimatedCostUsd > 0
+                            ? `US$ ${row.estimatedCostUsd.toFixed(2)}`
+                            : "—"}
                         </td>
                       </tr>
                     ))}
@@ -261,7 +335,8 @@ function ReportsPage() {
         </CardHeader>
         <CardContent className="p-5 pt-0">
           <p className="text-xs text-muted-foreground mb-4">
-            Exporte os dados da plataforma em formato CSV para uso em planilhas ou ferramentas externas.
+            Exporte os dados da plataforma em formato CSV para uso em planilhas ou ferramentas
+            externas.
           </p>
           <div className="flex flex-wrap gap-3">
             <Button

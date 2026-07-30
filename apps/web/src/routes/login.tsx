@@ -6,6 +6,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Card, CardContent } from "@/components/ui/card";
 import { authService } from "@/services/authService";
+import { USE_MOCKS } from "@/services/api";
 
 export const Route = createFileRoute("/login")({
   head: () => ({
@@ -19,8 +20,8 @@ export const Route = createFileRoute("/login")({
 
 function LoginPage() {
   const navigate = useNavigate();
-  const [email, setEmail] = useState("ana@clinicaviver.com");
-  const [password, setPassword] = useState("••••••••");
+  const [email, setEmail] = useState(USE_MOCKS ? "demo@example.com" : "");
+  const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -55,8 +56,8 @@ function LoginPage() {
             <span className="text-background/60">Agentes sob seu controle.</span>
           </h2>
           <p className="max-w-md text-sm text-background/70">
-            Multi-tenant, RAG por documento, aprovações humanas e auditoria — para clínicas, escritórios
-            jurídicos, contabilidades, imobiliárias e instituições de ensino.
+            Multi-tenant, RAG por documento, aprovações humanas e auditoria — para clínicas,
+            escritórios jurídicos, contabilidades, imobiliárias e instituições de ensino.
           </p>
         </div>
         <p className="text-xs text-background/40">© 2026 AI Vertical Platform</p>
@@ -90,12 +91,7 @@ function LoginPage() {
                 />
               </div>
               <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <Label htmlFor="password">Senha</Label>
-                  <button type="button" className="text-xs text-muted-foreground hover:text-foreground">
-                    Esqueci minha senha
-                  </button>
-                </div>
+                <Label htmlFor="password">Senha</Label>
                 <Input
                   id="password"
                   type="password"
@@ -106,7 +102,9 @@ function LoginPage() {
               </div>
 
               {error && (
-                <p className="rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">{error}</p>
+                <p className="rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                  {error}
+                </p>
               )}
 
               <Button type="submit" className="w-full" disabled={loading}>
@@ -114,9 +112,11 @@ function LoginPage() {
                 Entrar
               </Button>
 
-              <p className="text-center text-xs text-muted-foreground">
-                Demo: qualquer credencial é aceita (dados mockados).
-              </p>
+              {USE_MOCKS && (
+                <p className="text-center text-xs text-muted-foreground">
+                  Ambiente de demonstração com dados simulados.
+                </p>
+              )}
             </form>
           </CardContent>
         </Card>

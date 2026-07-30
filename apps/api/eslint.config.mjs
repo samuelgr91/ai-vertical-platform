@@ -41,4 +41,11 @@ export default tseslint.config(
       '@typescript-eslint/require-await': 'warn',
     },
   },
+  {
+    files: ['**/*.spec.ts', 'test/**/*.ts'],
+    rules: {
+      // Jest inspects mock methods without invoking them as unbound functions.
+      '@typescript-eslint/unbound-method': 'off',
+    },
+  },
 );

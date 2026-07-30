@@ -11,7 +11,11 @@ export class DashboardService {
 
   async getMetrics(tenantId: string) {
     const yesterday = new Date(Date.now() - 86_400_000);
-    const firstOfMonth = new Date(new Date().getFullYear(), new Date().getMonth(), 1);
+    const firstOfMonth = new Date(
+      new Date().getFullYear(),
+      new Date().getMonth(),
+      1,
+    );
 
     const [
       contacts,
@@ -26,11 +30,19 @@ export class DashboardService {
     ] = await Promise.all([
       this.prisma.contact.count({ where: { tenantId } }),
       this.prisma.caseRecord.count({ where: { tenantId, status: 'open' } }),
-      this.prisma.document.count({ where: { tenantId, status: DocumentStatus.PROCESSED } }),
-      this.prisma.conversation.count({ where: { tenantId, createdAt: { gte: yesterday } } }),
-      this.prisma.approval.count({ where: { tenantId, status: ApprovalStatus.PENDING } }),
+      this.prisma.document.count({
+        where: { tenantId, status: DocumentStatus.PROCESSED },
+      }),
+      this.prisma.conversation.count({
+        where: { tenantId, createdAt: { gte: yesterday } },
+      }),
+      this.prisma.approval.count({
+        where: { tenantId, status: ApprovalStatus.PENDING },
+      }),
       this.prisma.event.count({ where: { tenantId, status: 'no_show' } }),
-      this.prisma.event.count({ where: { tenantId, startsAt: { lte: new Date() } } }),
+      this.prisma.event.count({
+        where: { tenantId, startsAt: { lte: new Date() } },
+      }),
       // Cost: all AgentRuns for the tenant this month
       this.prisma.agentRun.findMany({
         where: {
@@ -50,21 +62,30 @@ export class DashboardService {
       }),
     ]);
 
-    const totalTokens = agentRunsMonth.reduce((sum, r) => sum + (r.tokensUsed ?? 0), 0);
+    const totalTokens = agentRunsMonth.reduce(
+      (sum, r) => sum + (r.tokensUsed ?? 0),
+      0,
+    );
     const aiCostUsd = totalTokens * COST_PER_TOKEN;
 
-    const completedRuns = recentRuns.filter((r) => r.status === 'completed').length;
-    const successRate = recentRuns.length > 0 ? completedRuns / recentRuns.length : 1;
+    const completedRuns = recentRuns.filter(
+      (r) => r.status === 'completed',
+    ).length;
+    const successRate =
+      recentRuns.length > 0 ? completedRuns / recentRuns.length : null;
 
-    const latencies = recentRuns.filter((r) => r.latencyMs !== null).map((r) => r.latencyMs!);
+    const latencies = recentRuns
+      .filter((r) => r.latencyMs !== null)
+      .map((r) => r.latencyMs!);
     const avgLatencyMs =
       latencies.length > 0
         ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length)
         : 0;
 
-    const noShowRate = totalPastEvents > 0
-      ? Math.round((noShowEvents / totalPastEvents) * 100) / 100
-      : 0;
+    const noShowRate =
+      totalPastEvents > 0
+        ? Math.round((noShowEvents / totalPastEvents) * 100) / 100
+        : 0;
 
     return {
       contacts,
@@ -75,7 +96,8 @@ export class DashboardService {
       noShowRate,
       aiCostUsd: Math.round(aiCostUsd * 100) / 100,
       avgLatencyMs,
-      successRate: Math.round(successRate * 100) / 100,
+      successRate:
+        successRate === null ? null : Math.round(successRate * 100) / 100,
     };
   }
 
@@ -100,7 +122,10 @@ export class DashboardService {
     ]);
 
     const statusLabel: Record<string, string> = {
-      open: 'Aberto', in_progress: 'Em andamento', waiting: 'Aguardando', closed: 'Concluído',
+      open: 'Aberto',
+      in_progress: 'Em andamento',
+      waiting: 'Aguardando',
+      closed: 'Concluído',
     };
 
     return {
@@ -111,7 +136,11 @@ export class DashboardService {
       agentRunsByDay: days.map(({ date, label }) => ({
         day: label,
         concluídos: this.countInDayByStatus(agentRuns, date, 'completed'),
-        pendentes: this.countInDayByStatus(agentRuns, date, 'awaiting_approval'),
+        pendentes: this.countInDayByStatus(
+          agentRuns,
+          date,
+          'awaiting_approval',
+        ),
         falhos: this.countInDayByStatus(agentRuns, date, 'failed'),
       })),
       casesByStatus: caseGroups.map((g) => ({
@@ -126,18 +155,32 @@ export class DashboardService {
       const d = new Date();
       d.setDate(d.getDate() - (n - 1 - i));
       d.setHours(0, 0, 0, 0);
-      return { date: new Date(d), label: d.toLocaleDateString('pt-BR', { day: '2-digit', month: 'short' }) };
+      return {
+        date: new Date(d),
+        label: d.toLocaleDateString('pt-BR', {
+          day: '2-digit',
+          month: 'short',
+        }),
+      };
     });
   }
 
   private countInDay(items: { createdAt: Date }[], day: Date) {
-    const next = new Date(day); next.setDate(next.getDate() + 1);
+    const next = new Date(day);
+    next.setDate(next.getDate() + 1);
     return items.filter((i) => i.createdAt >= day && i.createdAt < next).length;
   }
 
-  private countInDayByStatus(items: { createdAt: Date; status: string }[], day: Date, status: string) {
-    const next = new Date(day); next.setDate(next.getDate() + 1);
-    return items.filter((i) => i.status === status && i.createdAt >= day && i.createdAt < next).length;
+  private countInDayByStatus(
+    items: { createdAt: Date; status: string }[],
+    day: Date,
+    status: string,
+  ) {
+    const next = new Date(day);
+    next.setDate(next.getDate() + 1);
+    return items.filter(
+      (i) => i.status === status && i.createdAt >= day && i.createdAt < next,
+    ).length;
   }
 
   async getActivity(tenantId: string) {
@@ -148,19 +191,36 @@ export class DashboardService {
         where: { tenantId },
         orderBy: { updatedAt: 'desc' },
         take: limit,
-        select: { id: true, title: true, status: true, updatedAt: true, _count: { select: { chunks: true } } },
+        select: {
+          id: true,
+          title: true,
+          status: true,
+          updatedAt: true,
+          _count: { select: { chunks: true } },
+        },
       }),
       this.prisma.approval.findMany({
         where: { tenantId },
         orderBy: { createdAt: 'desc' },
         take: limit,
-        select: { id: true, requestedBy: true, reason: true, status: true, createdAt: true },
+        select: {
+          id: true,
+          requestedBy: true,
+          reason: true,
+          status: true,
+          createdAt: true,
+        },
       }),
       this.prisma.conversation.findMany({
         where: { tenantId },
         orderBy: { createdAt: 'desc' },
         take: limit,
-        select: { id: true, channel: true, createdAt: true, _count: { select: { messages: true } } },
+        select: {
+          id: true,
+          channel: true,
+          createdAt: true,
+          _count: { select: { messages: true } },
+        },
       }),
       this.prisma.caseRecord.findMany({
         where: { tenantId },
@@ -174,14 +234,20 @@ export class DashboardService {
       ...docs.map((d) => ({
         id: `doc-${d.id}`,
         kind: 'document' as const,
-        title: d.status === 'PROCESSED' ? 'Documento indexado' : 'Documento carregado',
+        title:
+          d.status === 'PROCESSED'
+            ? 'Documento indexado'
+            : 'Documento carregado',
         description: `${d.title} — ${d._count.chunks} chunks`,
         timestamp: d.updatedAt.toISOString(),
       })),
       ...approvals.map((a) => ({
         id: `ap-${a.id}`,
         kind: 'approval' as const,
-        title: a.status === 'PENDING' ? 'Aprovação solicitada' : `Aprovação ${a.status === 'APPROVED' ? 'aprovada' : 'rejeitada'}`,
+        title:
+          a.status === 'PENDING'
+            ? 'Aprovação solicitada'
+            : `Aprovação ${a.status === 'APPROVED' ? 'aprovada' : 'rejeitada'}`,
         description: a.reason ?? `Agente ${a.requestedBy ?? ''}`,
         timestamp: a.createdAt.toISOString(),
       })),
@@ -202,7 +268,10 @@ export class DashboardService {
     ];
 
     return events
-      .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
+      .sort(
+        (a, b) =>
+          new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime(),
+      )
       .slice(0, 20);
   }
 }

@@ -22,6 +22,7 @@ import {
   Briefcase,
   ShieldCheck,
   Library,
+  Activity,
 } from "lucide-react";
 import {
   Sidebar,
@@ -39,6 +40,7 @@ import { authService } from "@/services/authService";
 
 const main = [
   { title: "Dashboard", url: "/dashboard", icon: LayoutDashboard },
+  { title: "Operações", url: "/operations", icon: Activity },
   { title: "Inbox", url: "/inbox", icon: Inbox },
   { title: "Contatos", url: "/contacts", icon: Users },
   { title: "Casos", url: "/cases", icon: Briefcase },
@@ -74,9 +76,7 @@ const ingles = [
   { title: "Studio TikTok", url: "/ingles/studio", icon: Video },
 ];
 
-const admin = [
-  { title: "Base Médica", url: "/admin/shared-docs", icon: Library },
-];
+const admin = [{ title: "Base Médica", url: "/admin/shared-docs", icon: Library }];
 
 export function AppSidebar() {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
@@ -89,7 +89,10 @@ export function AppSidebar() {
 
   const isActive = (url: string) => pathname === url || pathname.startsWith(url + "/");
 
-  const renderGroup = (label: string, items: { title: string; url: string; icon: typeof LayoutDashboard }[]) => (
+  const renderGroup = (
+    label: string,
+    items: { title: string; url: string; icon: typeof LayoutDashboard }[],
+  ) => (
     <SidebarGroup>
       <SidebarGroupLabel className="text-[10px] font-semibold uppercase tracking-wider text-sidebar-foreground/60">
         {label}

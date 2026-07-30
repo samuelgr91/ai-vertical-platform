@@ -10,6 +10,7 @@ async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     rawBody: true,
   });
+  app.enableShutdownHooks();
 
   const configService = app.get(ConfigService);
   const webhookMaxBodyBytes = Number(
@@ -29,11 +30,10 @@ async function bootstrap() {
 
   app.enableCors({
     origin: (origin, callback) => {
-      if (
-        !origin ||
-        /^http:\/\/localhost:\d+$/.test(origin) ||
-        origin === frontendUrl
-      ) {
+      const isLocalDevelopmentOrigin =
+        configService.get<string>('NODE_ENV', 'development') !== 'production' &&
+        /^http:\/\/(?:localhost|127\.0\.0\.1):\d+$/.test(origin ?? '');
+      if (!origin || isLocalDevelopmentOrigin || origin === frontendUrl) {
         callback(null, true);
       } else {
         callback(new Error('Not allowed by CORS'));

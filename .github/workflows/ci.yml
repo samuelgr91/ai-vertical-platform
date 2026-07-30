@@ -44,6 +44,36 @@ env:
   COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
 
 jobs:
+  web:
+    name: Web (React) — typecheck, lint, production build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Enable corepack
+        run: |
+          corepack enable
+          pnpm --version
+
+      - name: Install (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm --filter web typecheck
+
+      - name: Lint (read-only)
+        run: pnpm --filter web lint
+
+      - name: Production build
+        env:
+          VITE_API_URL: "http://localhost:3000/api"
+          VITE_USE_MOCKS: "false"
+        run: pnpm --filter web build
+
   api:
     name: API (NestJS) — install, prisma, build, jest
     runs-on: ubuntu-latest
@@ -62,6 +92,9 @@ jobs:
       - name: Install (frozen lockfile)
         run: pnpm install --frozen-lockfile
 
+      - name: Dependency vulnerability audit
+        run: pnpm audit
+
       - name: Prisma validate + generate
         working-directory: apps/api
         run: |
@@ -77,12 +110,12 @@ jobs:
       - name: Jest (unit)
         run: pnpm --filter api test
 
-  # Points 3–13 cannot be proven with mocks alone, so this job runs the
+  # Points 3–14 cannot be proven with mocks alone, so this job runs the
   # integration suite against REAL PostgreSQL and REAL Redis. No external
   # service is contacted: the LLM, Google Calendar and WhatsApp are never
   # involved, and no real credential exists in this file.
   concurrency-integration:
-    name: Points 3–13 — state, queue, security, calendar and rescheduling
+    name: Points 3–14 — state, queue, security, calendar and operations
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -168,11 +201,15 @@ jobs:
         run: |
           pnpm exec prisma generate
           pnpm exec prisma migrate deploy
+          # Prove that rerunning all migrations on an already prepared
+          # database is idempotent and leaves no pending migration.
+          pnpm exec prisma migrate deploy
+          pnpm exec prisma migrate status
 
       - name: Build (API + worker entrypoints)
         run: pnpm --filter api build
 
-      - name: Integration tests (locking, queue, calendar and atomic rescheduling)
+      - name: Integration tests (locking, queue, operations, calendar and atomic rescheduling)
         # Also covers Point 5 attempt history, retry/backoff, response/output
         # idempotency, orphan recovery, terminal fallback and Point 12 crash /
         # replay / reconciliation behavior and Point 13 replacement-slot

@@ -29,14 +29,14 @@
 
 ## Fases (ordem aprovada pelo usuário)
 
-| # | Escopo | Risco | Tempo | Commits |
-|---|---|---|---|---|
-| **1A** | GCal HOLD lifecycle (reserve + confirm + release + expire + cron + strict mode) | ⚠️ ALTO | 4–6h | 4 |
-| **1B** | Pending store persistente (tabela `agent_pending_actions` + asyncpg repo) | 🟡 MÉDIO | 2–3h | 2 |
-| **2A** | `medical_advice` marca handoff | 🟢 BAIXO | 30min | 1 |
-| **2B** | Endpoint handoff filter + bot respeita sticky handoff | 🟢 BAIXO | 1–2h | 1 |
-| **2C** | Rename `search_similar_hybrid` ou implementar hybrid real | 🟢/🟡 | 30min ou 4h | 1 |
-| **2D** | Logs estruturados + TECH_DEBT.md atualizado | 🟢 BAIXO | 1–2h | 1 |
+| #      | Escopo                                                                          | Risco    | Tempo       | Commits |
+| ------ | ------------------------------------------------------------------------------- | -------- | ----------- | ------- |
+| **1A** | GCal HOLD lifecycle (reserve + confirm + release + expire + cron + strict mode) | ⚠️ ALTO  | 4–6h        | 4       |
+| **1B** | Pending store persistente (tabela `agent_pending_actions` + asyncpg repo)       | 🟡 MÉDIO | 2–3h        | 2       |
+| **2A** | `medical_advice` marca handoff                                                  | 🟢 BAIXO | 30min       | 1       |
+| **2B** | Endpoint handoff filter + bot respeita sticky handoff                           | 🟢 BAIXO | 1–2h        | 1       |
+| **2C** | Rename `search_similar_hybrid` ou implementar hybrid real                       | 🟢/🟡    | 30min ou 4h | 1       |
+| **2D** | Logs estruturados + TECH_DEBT.md atualizado                                     | 🟢 BAIXO | 1–2h        | 1       |
 
 ---
 
@@ -62,6 +62,7 @@
 ### 1A.2 — `reserve()` cria HOLD + rollback
 
 Comportamento novo:
+
 1. Valida `startsAt`, expediente, expira reservas antigas no mesmo slot.
 2. **Se `shouldMirrorToGoogle(tenantId, professionalId) === true`**: tenta criar HOLD no GCal **antes** do insert no banco (ou após, com rollback).
 3. Insert no banco com `status='reserved'`, `reservedUntil`, `metadata.googleHold=true`, `metadata.googleHoldExpiresAt`, `metadata.googleEventId`, `metadata.googleLink`, `metadata.createdBy="bot_reservation"`.
@@ -69,6 +70,7 @@ Comportamento novo:
 5. Se GCal=fonte de verdade e não conseguiu criar HOLD, **não confirmar reserva**.
 
 Specs novos (events.service.spec.ts):
+
 - Cria evento DB `reserved` + HOLD GCal + metadata.
 - Falha GCal → DB rollback, sem slot bloqueado.
 - 2 reserves concorrentes → 1 vence (partial index).
@@ -76,6 +78,7 @@ Specs novos (events.service.spec.ts):
 ### 1A.3 — `confirmReservation()` revalida + update in-place
 
 Comportamento novo:
+
 1. Busca reserva, valida tenant, status, TTL.
 2. Se GCal habilitado:
    - Pega `metadata.googleEventId` do HOLD.
@@ -90,6 +93,7 @@ Comportamento novo:
 4. Se update GCal falhar: mantém `reserved` se TTL válido, senão cancela com erro claro.
 
 Specs:
+
 - HOLD válido → confirmação atualiza HOLD, DB vira scheduled.
 - HOLD deletado no GCal → conflito, DB cancelado.
 - HOLD movido no GCal → conflito, DB cancelado.
@@ -103,6 +107,7 @@ Specs:
 - Cron `@nestjs/schedule` a cada 1–2min chamando `expireAllStaleReservations()`. Arquivo novo: [reservations-cleanup.service.ts](../apps/api/src/events/reservations-cleanup.service.ts).
 
 Specs:
+
 - Release → DB cancelado + HOLD deletado.
 - Expiração → DB cancelado + HOLD deletado.
 - GCal obrigatório indisponível → bloqueia confirmação (não usa DB-only).
@@ -135,6 +140,7 @@ model AgentPendingAction {
 Arquivo novo: [pending_store.py](../apps/ai-service/app/services/verticals/healthcare/agent/pending_store.py)
 
 API async (asyncpg, mesma pool do RAG):
+
 - `get_pending_action(tenant_id, contact_id) -> PendingAction | None` — apaga + retorna None se expirou.
 - `set_pending_action(tenant_id, contact_id, conversation_id, action, ttl_seconds)` — upsert por (tenant_id, contact_id).
 - `clear_pending_action(tenant_id, contact_id)`.
@@ -168,6 +174,7 @@ if risk == "medical_advice":
 ```
 
 Specs:
+
 - urgency marca handoff (já existe).
 - medical_advice marca handoff (novo).
 - dúvida administrativa não marca handoff.
@@ -186,6 +193,7 @@ Specs:
 **Opção A (recomendada, rápida):** renomear `search_similar_hybrid` → `search_with_shared_base` (ou similar). Documentar em [TECH_DEBT.md](../TECH_DEBT.md) plano pra hybrid real.
 
 **Opção B (4h):** implementar hybrid real:
+
 - `tsvector` + `plainto_tsquery` + `ts_rank` em `document_chunks`.
 - Score final: `0.75 * vector_score + 0.25 * keyword_score`.
 - Filtro `tenantId` mantido.
@@ -196,6 +204,7 @@ Specs:
 ## Fase 2D — Observability + tech debt
 
 Logs estruturados (JSON via Nest Logger ou pino) nos pontos:
+
 - webhook recebeu / deduplicou.
 - chamada ai-service in/out.
 - intent classificada.
@@ -205,6 +214,7 @@ Logs estruturados (JSON via Nest Logger ou pino) nos pontos:
 Campos: `tenantId`, `conversationId`, `contactId`, `eventId`, `professionalId`, `googleEventId`, `handoffReason`, `traceId` (gerado no webhook, propagado via header pro ai-service).
 
 Atualizar:
+
 - [ARQUITETURA.md](../ARQUITETURA.md) com novo fluxo de HOLD.
 - [TECH_DEBT.md](../TECH_DEBT.md) marcando issues fechadas e abrindo as deferidas (fila Redis/BullMQ, hybrid real se opção A escolhida em 2C).
 

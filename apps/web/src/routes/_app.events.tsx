@@ -1,6 +1,16 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useState } from "react";
-import { Calendar, Plus, Clock, User, CheckCircle2, XCircle, Loader2 } from "lucide-react";
+import {
+  Calendar,
+  Plus,
+  Clock,
+  User,
+  CheckCircle2,
+  XCircle,
+  Loader2,
+  ExternalLink,
+  RefreshCw,
+} from "lucide-react";
 import { PageHeader } from "@/components/shared/PageHeader";
 import { LoadingState } from "@/components/shared/LoadingState";
 import { ErrorState } from "@/components/shared/ErrorState";
@@ -9,8 +19,22 @@ import { StatusBadge } from "@/components/shared/StatusBadge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
 import { useAsync } from "@/hooks/useAsync";
 import { eventService, type CalendarEvent } from "@/services/eventService";
 
@@ -19,16 +43,54 @@ export const Route = createFileRoute("/_app/events")({
   component: EventsPage,
 });
 
-const statusTone = { scheduled: "info", done: "success", cancelled: "neutral" } as const;
-const statusLabel = { scheduled: "Agendado", done: "Concluído", cancelled: "Cancelado" } as const;
-const typeLabels: Record<string, string> = { consulta: "Consulta", retorno: "Retorno", exame: "Exame", cirurgia: "Cirurgia", reunião: "Reunião" };
+const statusTone = {
+  scheduled: "info",
+  reserved: "warning",
+  done: "success",
+  cancelled: "neutral",
+  no_show: "danger",
+} as const;
+const statusLabel = {
+  scheduled: "Agendado",
+  reserved: "Pré-reserva",
+  done: "Concluído",
+  cancelled: "Cancelado",
+  no_show: "Não compareceu",
+} as const;
+const syncLabel: Record<string, string> = {
+  NOT_REQUIRED: "Calendar não utilizado",
+  PENDING: "Sincronização pendente",
+  RETRY_PENDING: "Nova tentativa Calendar",
+  SYNCED: "Calendar sincronizado",
+  CONFLICT: "Conflito no Calendar",
+  FAILED: "Falha no Calendar",
+};
+const syncTone = {
+  NOT_REQUIRED: "neutral",
+  PENDING: "warning",
+  RETRY_PENDING: "warning",
+  SYNCED: "success",
+  CONFLICT: "danger",
+  FAILED: "danger",
+} as const;
+const typeLabels: Record<string, string> = {
+  consulta: "Consulta",
+  retorno: "Retorno",
+  exame: "Exame",
+  cirurgia: "Cirurgia",
+  reunião: "Reunião",
+};
 
 function formatTime(iso: string) {
   return new Date(iso).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
 }
 
 function formatDay(iso: string) {
-  return new Date(iso).toLocaleDateString("pt-BR", { weekday: "long", day: "2-digit", month: "long" });
+  return new Date(iso).toLocaleDateString("pt-BR", {
+    weekday: "long",
+    day: "2-digit",
+    month: "long",
+  });
 }
 
 function groupByDay(events: CalendarEvent[]) {
@@ -45,7 +107,16 @@ function EventsPage() {
   const { data, loading, error, refetch } = useAsync(() => eventService.list());
   const [open, setOpen] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [form, setForm] = useState({ title: "", type: "consulta", startsAt: "", endsAt: "", notes: "" });
+  const [reconciling, setReconciling] = useState(false);
+  const [reconciledData, setReconciledData] = useState<CalendarEvent[] | null>(null);
+  const [showCancelled, setShowCancelled] = useState(false);
+  const [form, setForm] = useState({
+    title: "",
+    type: "consulta",
+    startsAt: "",
+    endsAt: "",
+    notes: "",
+  });
 
   const handleCreate = async () => {
     if (!form.title || !form.startsAt) return;
@@ -59,6 +130,7 @@ function EventsPage() {
         notes: form.notes || undefined,
       });
       setOpen(false);
+      setReconciledData(null);
       setForm({ title: "", type: "consulta", startsAt: "", endsAt: "", notes: "" });
       refetch();
     } finally {
@@ -68,10 +140,23 @@ function EventsPage() {
 
   const handleStatusChange = async (id: string, status: CalendarEvent["status"]) => {
     await eventService.updateStatus(id, status);
+    setReconciledData(null);
     refetch();
   };
 
-  const groups = data ? groupByDay(data.filter((e) => e.status !== "cancelled")) : [];
+  const handleReconcile = async () => {
+    setReconciling(true);
+    try {
+      setReconciledData(await eventService.list(undefined, undefined, true));
+    } finally {
+      setReconciling(false);
+    }
+  };
+
+  const visibleData = reconciledData ?? data;
+  const groups = visibleData
+    ? groupByDay(visibleData.filter((event) => showCancelled || event.status !== "cancelled"))
+    : [];
 
   return (
     <div className="space-y-6">
@@ -79,60 +164,93 @@ function EventsPage() {
         title="Agenda"
         description="Compromissos, consultas e eventos do tenant."
         actions={
-          <Dialog open={open} onOpenChange={setOpen}>
-            <DialogTrigger asChild>
-              <Button size="sm">
-                <Plus className="mr-2 h-4 w-4" />
-                Novo evento
-              </Button>
-            </DialogTrigger>
-            <DialogContent>
-              <DialogHeader>
-                <DialogTitle>Novo evento</DialogTitle>
-                <DialogDescription>Agende um compromisso na agenda do tenant.</DialogDescription>
-              </DialogHeader>
-              <div className="grid gap-3">
-                <div className="space-y-1.5">
-                  <Label htmlFor="ev-title">Título</Label>
-                  <Input id="ev-title" value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} placeholder="Ex: Consulta inicial — Marcos" />
-                </div>
-                <div className="space-y-1.5">
-                  <Label>Tipo</Label>
-                  <Select value={form.type} onValueChange={(v) => setForm({ ...form, type: v })}>
-                    <SelectTrigger>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {Object.entries(typeLabels).map(([val, label]) => (
-                        <SelectItem key={val} value={val}>{label}</SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-                <div className="grid grid-cols-2 gap-3">
-                  <div className="space-y-1.5">
-                    <Label htmlFor="ev-start">Início</Label>
-                    <Input id="ev-start" type="datetime-local" value={form.startsAt} onChange={(e) => setForm({ ...form, startsAt: e.target.value })} />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label htmlFor="ev-end">Término (opcional)</Label>
-                    <Input id="ev-end" type="datetime-local" value={form.endsAt} onChange={(e) => setForm({ ...form, endsAt: e.target.value })} />
-                  </div>
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="ev-notes">Observações</Label>
-                  <Input id="ev-notes" value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} placeholder="Opcional" />
-                </div>
-              </div>
-              <DialogFooter>
-                <Button variant="outline" onClick={() => setOpen(false)}>Cancelar</Button>
-                <Button onClick={handleCreate} disabled={!form.title || !form.startsAt || saving}>
-                  {saving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-                  Agendar
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" size="sm" onClick={() => setShowCancelled((value) => !value)}>
+              {showCancelled ? "Ocultar cancelados" : "Mostrar cancelados"}
+            </Button>
+            <Button variant="outline" size="sm" onClick={handleReconcile} disabled={reconciling}>
+              <RefreshCw className={`mr-2 h-4 w-4 ${reconciling ? "animate-spin" : ""}`} />
+              Reconciliar Calendar
+            </Button>
+            <Dialog open={open} onOpenChange={setOpen}>
+              <DialogTrigger asChild>
+                <Button size="sm">
+                  <Plus className="mr-2 h-4 w-4" />
+                  Novo evento
                 </Button>
-              </DialogFooter>
-            </DialogContent>
-          </Dialog>
+              </DialogTrigger>
+              <DialogContent>
+                <DialogHeader>
+                  <DialogTitle>Novo evento</DialogTitle>
+                  <DialogDescription>Agende um compromisso na agenda do tenant.</DialogDescription>
+                </DialogHeader>
+                <div className="grid gap-3">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="ev-title">Título</Label>
+                    <Input
+                      id="ev-title"
+                      value={form.title}
+                      onChange={(e) => setForm({ ...form, title: e.target.value })}
+                      placeholder="Ex: Consulta inicial — Marcos"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>Tipo</Label>
+                    <Select value={form.type} onValueChange={(v) => setForm({ ...form, type: v })}>
+                      <SelectTrigger>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {Object.entries(typeLabels).map(([val, label]) => (
+                          <SelectItem key={val} value={val}>
+                            {label}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1.5">
+                      <Label htmlFor="ev-start">Início</Label>
+                      <Input
+                        id="ev-start"
+                        type="datetime-local"
+                        value={form.startsAt}
+                        onChange={(e) => setForm({ ...form, startsAt: e.target.value })}
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label htmlFor="ev-end">Término (opcional)</Label>
+                      <Input
+                        id="ev-end"
+                        type="datetime-local"
+                        value={form.endsAt}
+                        onChange={(e) => setForm({ ...form, endsAt: e.target.value })}
+                      />
+                    </div>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="ev-notes">Observações</Label>
+                    <Input
+                      id="ev-notes"
+                      value={form.notes}
+                      onChange={(e) => setForm({ ...form, notes: e.target.value })}
+                      placeholder="Opcional"
+                    />
+                  </div>
+                </div>
+                <DialogFooter>
+                  <Button variant="outline" onClick={() => setOpen(false)}>
+                    Cancelar
+                  </Button>
+                  <Button onClick={handleCreate} disabled={!form.title || !form.startsAt || saving}>
+                    {saving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+                    Agendar
+                  </Button>
+                </DialogFooter>
+              </DialogContent>
+            </Dialog>
+          </div>
         }
       />
 
@@ -164,13 +282,21 @@ function EventsPage() {
   );
 }
 
-function EventRow({ ev, onStatusChange }: { ev: CalendarEvent; onStatusChange: (id: string, status: CalendarEvent["status"]) => void }) {
+function EventRow({
+  ev,
+  onStatusChange,
+}: {
+  ev: CalendarEvent;
+  onStatusChange: (id: string, status: CalendarEvent["status"]) => void;
+}) {
   return (
     <div className="flex items-start gap-4 rounded-xl border border-border/60 bg-card/40 px-4 py-3 transition hover:border-border hover:bg-card/70">
       <div className="flex w-16 shrink-0 flex-col items-center pt-0.5 text-center">
         <Clock className="mb-1 h-3.5 w-3.5 text-muted-foreground" />
         <span className="text-xs font-semibold">{formatTime(ev.startsAt)}</span>
-        {ev.endsAt && <span className="text-[10px] text-muted-foreground">{formatTime(ev.endsAt)}</span>}
+        {ev.endsAt && (
+          <span className="text-[10px] text-muted-foreground">{formatTime(ev.endsAt)}</span>
+        )}
       </div>
 
       <div className="min-w-0 flex-1">
@@ -178,6 +304,12 @@ function EventRow({ ev, onStatusChange }: { ev: CalendarEvent; onStatusChange: (
           <span className="text-sm font-medium leading-tight">{ev.title}</span>
           <StatusBadge label={typeLabels[ev.type] ?? ev.type} tone="neutral" />
           <StatusBadge label={statusLabel[ev.status]} tone={statusTone[ev.status]} />
+          {ev.calendarSyncStatus && (
+            <StatusBadge
+              label={syncLabel[ev.calendarSyncStatus] ?? ev.calendarSyncStatus}
+              tone={syncTone[ev.calendarSyncStatus]}
+            />
+          )}
         </div>
         <div className="mt-1 flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
           {ev.contactName && (
@@ -188,15 +320,44 @@ function EventRow({ ev, onStatusChange }: { ev: CalendarEvent; onStatusChange: (
           )}
           {ev.professionalName && <span>{ev.professionalName}</span>}
           {ev.notes && <span className="italic">"{ev.notes}"</span>}
+          {ev.calendarSyncVersion !== undefined && (
+            <span>
+              versão {ev.version ?? 1} · Calendar {ev.calendarSyncedVersion ?? 0}/
+              {ev.calendarSyncVersion}
+            </span>
+          )}
+          {ev.googleLink && (
+            <a
+              href={ev.googleLink}
+              target="_blank"
+              rel="noreferrer"
+              className="flex items-center gap-1 text-sky-700 hover:underline dark:text-sky-300"
+            >
+              <ExternalLink className="h-3 w-3" />
+              Abrir no Google
+            </a>
+          )}
         </div>
       </div>
 
       {ev.status === "scheduled" && (
         <div className="flex shrink-0 gap-1">
-          <Button variant="ghost" size="icon" className="h-7 w-7 text-green-600 hover:text-green-700" title="Marcar como concluído" onClick={() => onStatusChange(ev.id, "done")}>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-7 w-7 text-green-600 hover:text-green-700"
+            title="Marcar como concluído"
+            onClick={() => onStatusChange(ev.id, "done")}
+          >
             <CheckCircle2 className="h-4 w-4" />
           </Button>
-          <Button variant="ghost" size="icon" className="h-7 w-7 text-muted-foreground hover:text-destructive" title="Cancelar evento" onClick={() => onStatusChange(ev.id, "cancelled")}>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-7 w-7 text-muted-foreground hover:text-destructive"
+            title="Cancelar evento"
+            onClick={() => onStatusChange(ev.id, "cancelled")}
+          >
             <XCircle className="h-4 w-4" />
           </Button>
         </div>

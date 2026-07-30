@@ -7,6 +7,9 @@
     "dev:web": "pnpm --filter web dev",
     "build:web": "pnpm --filter web build",
     "lint:web": "pnpm --filter web lint",
+    "typecheck:web": "pnpm --filter web typecheck",
+    "verify:stack": "node scripts/verify-stack.mjs",
+    "test:load-smoke": "node scripts/point14-load-smoke.mjs",
     "dev:api": "pnpm --filter api start:dev",
     "build:api": "pnpm --filter api build",
     "test:api": "pnpm --filter api test"
@@ -14,7 +17,23 @@
   "devDependencies": {
     "dotenv": "^17.4.2"
   },
+  "pnpm": {
+    "patchedDependencies": {
+      "minimatch@3.1.5": "patches/minimatch@3.1.5.patch"
+    },
+    "overrides": {
+      "body-parser@<2.3.0": "2.3.0",
+      "brace-expansion@<5.0.8": "5.0.9",
+      "esbuild@<0.28.1": "0.28.1",
+      "fast-uri@<3.1.4": "3.1.4",
+      "hono@<4.12.25": "4.12.32",
+      "js-yaml@>=3.0.0 <3.15.0": "3.15.0",
+      "js-yaml@>=4.0.0 <4.3.0": "4.3.0",
+      "multer@<2.2.0": "2.2.0",
+      "postcss@<=8.5.17": "8.5.25"
+    }
+  },
   "prisma": {
-  "seed": "tsx prisma/seed.ts"
-}
+    "seed": "tsx prisma/seed.ts"
+  }
 }

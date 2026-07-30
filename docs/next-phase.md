@@ -6,6 +6,7 @@ Objetivo:
 Criar o backend principal da plataforma, começando com health check, configuração global, conexão futura com banco e estrutura modular.
 
 Módulos iniciais:
+
 - app
 - health
 - auth

@@ -8,7 +8,7 @@ export interface DashboardMetrics {
   pendingApprovals: number;
   aiCostUsd: number;
   avgLatencyMs: number;
-  successRate: number;
+  successRate: number | null;
   noShowRate: number;
 }
 
@@ -33,11 +33,41 @@ const mockMetrics: DashboardMetrics = {
 };
 
 const mockActivity: ActivityItem[] = [
-  { id: "ev_1", kind: "approval", title: "Aprovação solicitada", description: "Agente Pré-consulta pediu revisão de resposta clínica.", timestamp: "2026-06-02T09:01:00Z" },
-  { id: "ev_2", kind: "document", title: "Documento indexado", description: "Protocolo pós-operatório.pdf — 38 chunks gerados.", timestamp: "2026-06-02T08:45:00Z" },
-  { id: "ev_3", kind: "message", title: "Conversa iniciada", description: "Marcos Pereira via WhatsApp.", timestamp: "2026-06-02T08:30:00Z" },
-  { id: "ev_4", kind: "case", title: "Caso atualizado", description: "Confirmação de cirurgia movido para In Progress.", timestamp: "2026-06-02T08:00:00Z" },
-  { id: "ev_5", kind: "message", title: "Resposta enviada", description: "Agente Agenda confirmou horário com Beatriz Lima.", timestamp: "2026-06-02T07:50:00Z" },
+  {
+    id: "ev_1",
+    kind: "approval",
+    title: "Aprovação solicitada",
+    description: "Agente Pré-consulta pediu revisão de resposta clínica.",
+    timestamp: "2026-06-02T09:01:00Z",
+  },
+  {
+    id: "ev_2",
+    kind: "document",
+    title: "Documento indexado",
+    description: "Protocolo pós-operatório.pdf — 38 chunks gerados.",
+    timestamp: "2026-06-02T08:45:00Z",
+  },
+  {
+    id: "ev_3",
+    kind: "message",
+    title: "Conversa iniciada",
+    description: "Marcos Pereira via WhatsApp.",
+    timestamp: "2026-06-02T08:30:00Z",
+  },
+  {
+    id: "ev_4",
+    kind: "case",
+    title: "Caso atualizado",
+    description: "Confirmação de cirurgia movido para In Progress.",
+    timestamp: "2026-06-02T08:00:00Z",
+  },
+  {
+    id: "ev_5",
+    kind: "message",
+    title: "Resposta enviada",
+    description: "Agente Agenda confirmou horário com Beatriz Lima.",
+    timestamp: "2026-06-02T07:50:00Z",
+  },
 ];
 
 export interface ChartData {
@@ -48,9 +78,12 @@ export interface ChartData {
 
 const mockCharts: ChartData = {
   conversationsByDay: [
-    { day: "30 mai", conversas: 18 }, { day: "31 mai", conversas: 24 },
-    { day: "01 jun", conversas: 31 }, { day: "02 jun", conversas: 22 },
-    { day: "03 jun", conversas: 28 }, { day: "04 jun", conversas: 35 },
+    { day: "30 mai", conversas: 18 },
+    { day: "31 mai", conversas: 24 },
+    { day: "01 jun", conversas: 31 },
+    { day: "02 jun", conversas: 22 },
+    { day: "03 jun", conversas: 28 },
+    { day: "04 jun", conversas: 35 },
     { day: "05 jun", conversas: 19 },
   ],
   agentRunsByDay: [

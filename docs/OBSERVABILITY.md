@@ -185,20 +185,22 @@ Prometheus ao Alertmanager ou ao sistema adotado pela operação.
 
 ## Investigação por correlação
 
-1. Copie `x-correlation-id` da resposta ou o `correlationId` do log.
-2. Consulte logs de Core API, worker e AI Service pelo mesmo ID.
-3. Consulte `agent_observability_events` por `"correlationId"`, ordenando por
-   `"createdAt"`.
-4. Localize a primeira combinação `stage + errorCode` com falha/retry.
-5. Verifique métricas da dependência e do lock no mesmo período.
-6. Use o mecanismo explícito de reprocessamento do Ponto 5 somente depois de
+1. Copie `x-correlation-id` da resposta, do Inbox ou do log.
+2. No frontend, abra **Operações** e filtre a timeline pelo ID exato.
+3. Se necessário, consulte logs de Core API, worker e AI Service pelo mesmo ID.
+4. A API autenticada equivalente é
+   `GET /api/operations/events?from=...&to=...&correlationId=...`.
+5. Localize a primeira combinação `stage + errorCode` com falha/retry.
+6. Verifique métricas da dependência e do lock no mesmo período.
+7. Use o mecanismo explícito de reprocessamento do Ponto 5 somente depois de
    confirmar que não existe execução ativa.
 
 Não inclua texto da conversa ao abrir incidentes. Use IDs e códigos.
 
 ## Limites deliberados
 
-O Ponto 9 propaga contexto W3C e oferece métricas/trilha próprias, mas não
+Os Pontos 9 e 14 propagam contexto W3C, oferecem métricas, trilha própria e
+uma visão de operador tenant-scoped, mas não
 instala um coletor OpenTelemetry nem exporta spans para um fornecedor. Isso
 evita criar dependência comercial e mantém a instrumentação compatível com
 uma adoção posterior. SLOs formais, logs centralizados, Alertmanager gerenciado

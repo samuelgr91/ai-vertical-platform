@@ -4,7 +4,10 @@ import {
   NotFoundException,
   Optional,
 } from '@nestjs/common';
-import { MessageSenderType } from '../generated/prisma/enums';
+import {
+  MessageProcessingStatus,
+  MessageSenderType,
+} from '../generated/prisma/enums';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   AiServiceService,
@@ -137,6 +140,8 @@ export class ConversationsService {
         content: true,
         createdAt: true,
         metadata: true,
+        processingStatus: true,
+        correlationId: true,
       },
     });
 
@@ -194,7 +199,7 @@ export class ConversationsService {
       attributes: { source: 'dashboard' },
     });
 
-    let replyContent = '';
+    let replyContent: string;
     let sources: RagSource[] = [];
     let needsHandoff = false;
     let handoffReason: string | null = null;
@@ -306,6 +311,8 @@ export class ConversationsService {
     content: string;
     metadata: unknown;
     createdAt: Date;
+    processingStatus?: MessageProcessingStatus | null;
+    correlationId?: string | null;
   }) {
     const meta = (m.metadata ?? {}) as MessageMeta;
     const role: 'user' | 'assistant' =
@@ -326,6 +333,8 @@ export class ConversationsService {
           title: s.title,
         })) ?? [],
       safetyDecision: meta.safetyDecision ?? null,
+      processingStatus: m.processingStatus ?? null,
+      correlationId: m.correlationId ?? null,
     };
   }
 }

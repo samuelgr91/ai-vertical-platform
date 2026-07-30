@@ -5,12 +5,12 @@ WhatsApp ingress and at the Core API ↔ AI Service boundary.
 
 ## Required secrets
 
-| Variable | Present in | Purpose |
-| --- | --- | --- |
-| `WHATSAPP_APP_SECRET` | Core API HTTP process only | Validates Meta's `X-Hub-Signature-256` over the exact request bytes |
-| `INTERNAL_SERVICE_TOKEN` | Core API, queue worker and AI Service | Authenticates both directions of service-to-service HTTP |
-| `JWT_SECRET` | Core API only | Signs and validates operator sessions |
-| `OPENAI_API_KEY` | AI Service only | Calls OpenAI; never belongs in the browser or Core API |
+| Variable                 | Present in                            | Purpose                                                             |
+| ------------------------ | ------------------------------------- | ------------------------------------------------------------------- |
+| `WHATSAPP_APP_SECRET`    | Core API HTTP process only            | Validates Meta's `X-Hub-Signature-256` over the exact request bytes |
+| `INTERNAL_SERVICE_TOKEN` | Core API, queue worker and AI Service | Authenticates both directions of service-to-service HTTP            |
+| `JWT_SECRET`             | Core API only                         | Signs and validates operator sessions                               |
+| `OPENAI_API_KEY`         | AI Service only                       | Calls OpenAI; never belongs in the browser or Core API              |
 
 Use independent random values for development, staging and production. Keep
 real values in the deployment platform's secret store. `.env` is only for
@@ -93,3 +93,21 @@ document indexing failures and OAuth callback failures record only bounded
 status/error codes; Axios request objects and headers are not logged there.
 Webhook payloads, signatures, Meta tokens, Redis credentials, prompts and
 clinical text must not be emitted by ingress/security code.
+
+Retention, encrypted backups and restore drills are covered in
+[`DATA_PROTECTION.md`](DATA_PROTECTION.md). Repository tests do not by
+themselves prove an environment's LGPD policy, RPO, RTO or secret-manager
+configuration.
+
+## Dependency and supply-chain gate
+
+The JavaScript workspace is installed only with the pinned pnpm version and
+`--frozen-lockfile`. CI also runs `pnpm audit` and rejects any known advisory,
+including development dependencies.
+
+`minimatch@3.1.5` is still required transitively by the Nest/Jest toolchain.
+The repository patch in `patches/minimatch@3.1.5.patch` only adapts its
+CommonJS import to the safe `brace-expansion@5.0.9` export; it does not alter
+glob matching. Keep the patch until every upstream consumer supports a current
+`minimatch`, then remove it and prove `pnpm audit`, both lints, both builds and
+all tests again. Do not replace this with an audit-ignore entry.

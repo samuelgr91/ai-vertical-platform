@@ -70,6 +70,14 @@ separate liveness/readiness endpoints; a sanitized PostgreSQL timeline records
 operational state transitions without message text, prompts or credentials.
 See [operational observability](docs/OBSERVABILITY.md).
 
+The authenticated **Operações** screen consumes tenant-scoped operational
+aggregates from PostgreSQL and live BullMQ/readiness data. It exposes queue
+depth, processing/delivery states, Calendar outbox, reschedules, handoffs,
+incidents and a sanitized correlation timeline. The Inbox exposes durable
+attempt/delivery details and the guarded manual reprocess action; the Agenda
+shows Calendar sync versions/conflicts and offers explicit reconciliation.
+Mocks are opt-in (`VITE_USE_MOCKS=true`), never the regular runtime default.
+
 ## Offline classifier evaluation
 
 The receptionist classifier is measured against a versioned 72-case synthetic
@@ -155,7 +163,7 @@ pnpm --filter api prisma:seed
 # 6. Start backend, queue worker and frontend (separate terminals)
 pnpm --filter api start:dev   # http://localhost:3000/api
 pnpm --filter api start:worker:dev
-pnpm --filter web dev          # http://localhost:5173
+pnpm --filter web dev          # http://localhost:5173 (real API by default)
 ```
 
 > The generated Prisma client (`apps/api/src/generated/prisma`) is **not**
@@ -296,11 +304,11 @@ the durable attempt/reservation reference so the worker can retry safely.
 Mutation keys are persisted in `EventMutation`, so identical retries replay the
 stored result and changed payloads are rejected.
 
-| Route                                                                              | Effect                                      |
-| ---------------------------------------------------------------------------------- | ------------------------------------------- |
-| `POST /events/:id/reschedule-reservations`                                          | reserves the replacement slot              |
-| `POST /events/:id/reschedule-reservations/:rescheduleId/confirm`                    | atomically moves the original appointment   |
-| `POST /events/:id/reschedule-reservations/:rescheduleId/release`                    | releases only the replacement reservation  |
+| Route                                                            | Effect                                    |
+| ---------------------------------------------------------------- | ----------------------------------------- |
+| `POST /events/:id/reschedule-reservations`                       | reserves the replacement slot             |
+| `POST /events/:id/reschedule-reservations/:rescheduleId/confirm` | atomically moves the original appointment |
+| `POST /events/:id/reschedule-reservations/:rescheduleId/release` | releases only the replacement reservation |
 
 Only the standalone worker expires abandoned holds, using locked batches with
 `FOR UPDATE SKIP LOCKED`. The relevant settings are:
@@ -326,6 +334,17 @@ cannot be used. An optional local Prometheus/Grafana profile includes a
 dashboard and alert rules. See
 [`docs/OBSERVABILITY.md`](docs/OBSERVABILITY.md) for endpoints, retention,
 redaction guarantees and the incident runbook.
+
+Authenticated operator endpoints:
+
+```text
+GET /api/operations/overview?from=<ISO>&to=<ISO>
+GET /api/operations/events?from=<ISO>&to=<ISO>&stage=&outcome=&correlationId=
+```
+
+The interval is capped at 90 days. Both endpoints derive the tenant from JWT,
+and the event projection intentionally excludes message/prompt/provider
+content. See [API_CONTRACTS.md](docs/API_CONTRACTS.md).
 
 ## Layered medical safety
 
@@ -358,13 +377,19 @@ Four tiers — the first two need no live service:
 # 1. Backend unit tests (Jest — Prisma mocked, no DB needed)
 pnpm --filter api test
 
+# Frontend static gates and production bundle
+pnpm --filter web typecheck
+pnpm --filter web lint
+pnpm --filter web build
+
 # 2. Agent unit + integration tests (pytest — Core API faked in-memory,
 #    LLM classifier scripted; includes the progressive-flow suite)
 cd apps/ai-service && python -m pytest
 python -m app.evaluation.cli gate              # 72 synthetic cases, no OpenAI
 python -m app.rag_evaluation.cli               # 18 synthetic RAG cases, no OpenAI
 
-# 3. Concurrency, queue, Calendar and rescheduling (REAL Postgres + REAL Redis).
+# 3. Concurrency, queue, operational analytics, Calendar and rescheduling
+#    (REAL Postgres + REAL Redis).
 #    Proves CAS/idempotency/lock, retry/backoff, crash recovery, deduplicated
 #    response delivery, FIFO, transactional outbox, idempotent Calendar replay
 #    and safe reconciliation, plus replacement-slot races, expiry and rollback.
@@ -376,6 +401,10 @@ pnpm --filter api test:integration
 cd apps/ai-service
 python -m pytest -q integration/test_rag_pgvector.py # real Postgres/pgvector
 python tests/medical_safety_stack.py             # 5 pre-LLM stack checks; no OpenAI
+
+# Optional runtime smoke/load after API, worker and AI are running
+pnpm verify:stack
+pnpm test:load-smoke
 
 # 4. Live E2E suites (require: docker compose up -d, API + worker running,
 #    seeded fixtures and a real OPENAI_API_KEY in .env)
@@ -410,7 +439,18 @@ for vulnerability reporting.
 - [`SISTEMA.md`](SISTEMA.md) — system overview (Portuguese)
 - [`ARQUITETURA.md`](ARQUITETURA.md) — agent architecture deep-dive (Portuguese)
 - [`TUTORIAL_INTEGRAÇÕES.md`](TUTORIAL_INTEGRAÇÕES.md) — integration guide (Portuguese)
+- [`docs/architecture.md`](docs/architecture.md) — current runtime/process architecture
+- [`docs/API_CONTRACTS.md`](docs/API_CONTRACTS.md) — HTTP/job/state/error contracts
 - [`docs/OBSERVABILITY.md`](docs/OBSERVABILITY.md) — metrics, tracing, readiness and runbook
+- [`docs/OPERATIONS_RUNBOOK.md`](docs/OPERATIONS_RUNBOOK.md) — incidents and recovery
+- [`docs/DATA_PROTECTION.md`](docs/DATA_PROTECTION.md) — retention, backup and restore
+- [`docs/TEST_MATRIX.md`](docs/TEST_MATRIX.md) — deterministic and live test tiers
+- [`docs/PRODUCTION_READINESS.md`](docs/PRODUCTION_READINESS.md) — repository/runtime checklist
+
+Passing repository gates proves the code and migrations at that commit.
+Production approval additionally requires environment-specific restore,
+load/SLO, alert routing, legal/LGPD, clinical review and secret-management
+evidence; the checklist keeps that distinction explicit.
 
 ## License
 

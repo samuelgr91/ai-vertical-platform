@@ -35,6 +35,7 @@ import { StudentProfilesModule } from './student-profiles/student-profiles.modul
 import { StudioProjectsModule } from './studio-projects/studio-projects.module';
 import { EducationSchedulerModule } from './education/education-scheduler.module';
 import { ObservabilityModule } from './observability/observability.module';
+import { OperationsModule } from './operations/operations.module';
 
 @Module({
   imports: [
@@ -70,6 +71,7 @@ import { ObservabilityModule } from './observability/observability.module';
     UsersModule,
     SearchModule,
     ReportsModule,
+    OperationsModule,
     MailModule,
     WebhooksModule,
     PlansModule,

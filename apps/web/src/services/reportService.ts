@@ -7,7 +7,7 @@ export interface ReportSummary {
   documents: number;
   agentRuns: number;
   completedRuns: number;
-  successRate: number;
+  successRate: number | null;
   totalTokens: number;
   estimatedCostUsd: number;
 }
@@ -20,7 +20,7 @@ export interface AgentUsageRow {
   completed: number;
   failed: number;
   awaiting: number;
-  successRate: number;
+  successRate: number | null;
   totalTokens: number;
   estimatedCostUsd: number;
   avgLatencyMs: number | null;
@@ -39,10 +39,58 @@ const mockSummary: ReportSummary = {
 };
 
 const mockUsage: AgentUsageRow[] = [
-  { agentId: "a_001", agentName: "Recepção", agentType: "atendimento", totalRuns: 142, completed: 136, failed: 2, awaiting: 4, successRate: 96, totalTokens: 58500, estimatedCostUsd: 17.55, avgLatencyMs: 820 },
-  { agentId: "a_002", agentName: "Pré-consulta", agentType: "documentação", totalRuns: 53, completed: 49, failed: 1, awaiting: 3, successRate: 92, totalTokens: 31200, estimatedCostUsd: 9.36, avgLatencyMs: 1240 },
-  { agentId: "a_004", agentName: "Compliance", agentType: "compliance", totalRuns: 31, completed: 31, failed: 0, awaiting: 0, successRate: 100, totalTokens: 12400, estimatedCostUsd: 3.72, avgLatencyMs: 610 },
-  { agentId: "a_003", agentName: "Follow-up", agentType: "follow-up", totalRuns: 0, completed: 0, failed: 0, awaiting: 0, successRate: 100, totalTokens: 0, estimatedCostUsd: 0, avgLatencyMs: null },
+  {
+    agentId: "a_001",
+    agentName: "Recepção",
+    agentType: "atendimento",
+    totalRuns: 142,
+    completed: 136,
+    failed: 2,
+    awaiting: 4,
+    successRate: 96,
+    totalTokens: 58500,
+    estimatedCostUsd: 17.55,
+    avgLatencyMs: 820,
+  },
+  {
+    agentId: "a_002",
+    agentName: "Pré-consulta",
+    agentType: "documentação",
+    totalRuns: 53,
+    completed: 49,
+    failed: 1,
+    awaiting: 3,
+    successRate: 92,
+    totalTokens: 31200,
+    estimatedCostUsd: 9.36,
+    avgLatencyMs: 1240,
+  },
+  {
+    agentId: "a_004",
+    agentName: "Compliance",
+    agentType: "compliance",
+    totalRuns: 31,
+    completed: 31,
+    failed: 0,
+    awaiting: 0,
+    successRate: 100,
+    totalTokens: 12400,
+    estimatedCostUsd: 3.72,
+    avgLatencyMs: 610,
+  },
+  {
+    agentId: "a_003",
+    agentName: "Follow-up",
+    agentType: "follow-up",
+    totalRuns: 0,
+    completed: 0,
+    failed: 0,
+    awaiting: 0,
+    successRate: null,
+    totalTokens: 0,
+    estimatedCostUsd: 0,
+    avgLatencyMs: null,
+  },
 ];
 
 function buildQs(from: string, to: string) {
@@ -66,11 +114,13 @@ export const reportService = {
     const lines = [
       headers.join(","),
       ...rows.map((r) =>
-        headers.map((h) => {
-          const val = r[h] ?? "";
-          const str = String(val);
-          return str.includes(",") || str.includes('"') ? `"${str.replace(/"/g, '""')}"` : str;
-        }).join(",")
+        headers
+          .map((h) => {
+            const val = r[h] ?? "";
+            const str = String(val);
+            return str.includes(",") || str.includes('"') ? `"${str.replace(/"/g, '""')}"` : str;
+          })
+          .join(","),
       ),
     ];
     const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
