@@ -1,6 +1,19 @@
-import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
-import { CalendarService, GoogleCalendarSyncError } from '../calendar/calendar.service';
+import { CalendarService } from '../calendar/calendar.service';
+import { CalendarReconciliationService } from '../calendar-consistency/calendar-reconciliation.service';
+import { calendarCommandKey } from '../calendar-consistency/calendar-consistency.helpers';
+import { Prisma } from '../generated/prisma/client';
+import {
+  CalendarCommandOperation,
+  CalendarSyncStatus,
+} from '../generated/prisma/enums';
 import { CreateEventDto } from './dto/create-event.dto';
 import {
   alignsWithSlotGrid,
@@ -21,11 +34,10 @@ interface ProfessionalSchedule {
 
 @Injectable()
 export class EventsService {
-  private readonly logger = new Logger(EventsService.name);
-
   constructor(
     private readonly prisma: PrismaService,
     private readonly calendarService: CalendarService,
+    private readonly reconciliation: CalendarReconciliationService,
   ) {}
 
   async findAll(
@@ -36,7 +48,7 @@ export class EventsService {
     professionalId?: string,
     reconcile = false,
   ) {
-    const events = await this.prisma.event.findMany({
+    let events = await this.prisma.event.findMany({
       where: {
         tenantId,
         ...(from && { startsAt: { gte: new Date(from) } }),
@@ -51,122 +63,25 @@ export class EventsService {
       orderBy: { startsAt: 'asc' },
     });
 
-    if (!reconcile) return events.map(this.toResponse);
-
-    const reconciled = await this.reconcileWithGoogleCalendar(tenantId, events);
-    return reconciled.map(this.toResponse);
-  }
-
-  /**
-   * For each event with a googleEventId, ask Google Calendar what it really looks
-   * like NOW. Three outcomes per event:
-   *   - GCal returns null (event was deleted/cancelled in GCal UI) → mark as cancelled
-   *     with metadata.autoCancelledReason='gcal-deleted-externally'.
-   *   - GCal returns a different startsAt → update DB to match GCal (doctor moved the
-   *     event in the UI). Same metadata stamp under 'reconciledStartsAt'.
-   *   - GCal matches → no-op.
-   *
-   * Per-event failures (transient GCal/network errors) are logged and the original DB
-   * row is kept — better to show a stale-but-real event than to lose data. The bot
-   * path passes reconcile=true so patients listing their consultas always see the
-   * current GCal truth; the web UI calendar view does NOT reconcile (it would round-trip
-   * every paint).
-   */
-  private async reconcileWithGoogleCalendar<
-    E extends {
-      id: string;
-      startsAt: Date;
-      status: string;
-      metadata: unknown;
-      professionalId: string | null;
-    },
-  >(tenantId: string, events: E[]): Promise<E[]> {
-    if (events.length === 0) return events;
-
-    const mirrorByProf = new Map<string | null, boolean>();
-    const isMirrored = async (profId: string | null): Promise<boolean> => {
-      if (mirrorByProf.has(profId)) return mirrorByProf.get(profId)!;
-      const ok = await this.calendarService.shouldMirrorToGoogle(tenantId, profId ?? undefined);
-      mirrorByProf.set(profId, ok);
-      return ok;
-    };
-
-    const results = await Promise.all(
-      events.map(async (ev) => {
-        if (ev.status === 'cancelled') return ev;
-        const meta = (ev.metadata ?? {}) as Record<string, unknown>;
-        const googleEventId = meta.googleEventId as string | undefined;
-        if (!googleEventId) return ev;
-        if (!(await isMirrored(ev.professionalId))) return ev;
-
-        let gcalState: { startsAt: string; status: string } | null;
-        try {
-          gcalState = await this.calendarService.getGoogleEvent(
-            tenantId,
-            googleEventId,
-            ev.professionalId ?? undefined,
-          );
-        } catch (err) {
-          this.logger.warn(`Reconcile skipped for event ${ev.id} (GCal lookup failed): ${String(err)}`);
-          return ev;
-        }
-
-        const stampedAt = new Date().toISOString();
-        if (gcalState === null) {
-          const updated = await this.prisma.event.update({
-            where: { id: ev.id },
-            data: {
-              status: 'cancelled',
-              metadata: { ...meta, autoCancelledReason: 'gcal-deleted-externally', autoCancelledAt: stampedAt },
-            },
-            include: {
-              contact: { select: { id: true, name: true, phone: true } },
-              professional: { select: { name: true } },
-            },
-          });
-          return updated as unknown as E;
-        }
-
-        const gcalStartMs = new Date(gcalState.startsAt).getTime();
-        if (gcalStartMs !== ev.startsAt.getTime()) {
-          // Doctor moved the event in GCal — bring DB in line. Skip if a non-cancelled
-          // event already exists at the new time (partial unique index would block);
-          // log and keep the old row so we don't crash the patient's request.
-          const conflict = await this.prisma.event.findFirst({
-            where: {
-              tenantId,
-              professionalId: ev.professionalId,
-              startsAt: new Date(gcalStartMs),
-              status: { notIn: ['cancelled'] },
-              NOT: { id: ev.id },
-            },
-            select: { id: true },
-          });
-          if (conflict) {
-            this.logger.warn(
-              `Reconcile skipped time-shift for ${ev.id}: target slot ${gcalState.startsAt} already taken by ${conflict.id}`,
-            );
-            return ev;
-          }
-          const updated = await this.prisma.event.update({
-            where: { id: ev.id },
-            data: {
-              startsAt: new Date(gcalStartMs),
-              metadata: { ...meta, reconciledStartsAt: stampedAt, previousStartsAt: ev.startsAt.toISOString() },
-            },
-            include: {
-              contact: { select: { id: true, name: true, phone: true } },
-              professional: { select: { name: true } },
-            },
-          });
-          return updated as unknown as E;
-        }
-
-        return ev;
-      }),
-    );
-
-    return results;
+    if (reconcile && events.length > 0) {
+      await this.reconciliation.reconcileTenantEvents(
+        tenantId,
+        events.map((event) => event.id),
+      );
+      const refreshed = await this.prisma.event.findMany({
+        where: {
+          tenantId,
+          id: { in: events.map((event) => event.id) },
+        },
+        include: {
+          contact: { select: { id: true, name: true, phone: true } },
+          professional: { select: { name: true } },
+        },
+      });
+      const byId = new Map(refreshed.map((event) => [event.id, event]));
+      events = events.map((event) => byId.get(event.id) ?? event);
+    }
+    return events.map((event) => this.toResponse(event));
   }
 
   async findOne(tenantId: string, id: string) {
@@ -189,62 +104,122 @@ export class EventsService {
 
     // 1. Reject past times (with 5-minute lead so we don't allow "in 30 seconds").
     if (startsAt.getTime() < Date.now() + PAST_LEAD_MS) {
-      throw new BadRequestException('Não é permitido agendar para um horário no passado.');
+      throw new BadRequestException(
+        'Não é permitido agendar para um horário no passado.',
+      );
     }
 
     // 2. Enforce per-professional working hours + slot-grid alignment.
     if (dto.professionalId) {
-      const sched = await this.loadProfessionalSchedule(tenantId, dto.professionalId);
-      if (!isWithinWorkingHours(sched.workingHours, startsAt, sched.slotDurationMins)) {
+      const sched = await this.loadProfessionalSchedule(
+        tenantId,
+        dto.professionalId,
+      );
+      if (
+        !isWithinWorkingHours(
+          sched.workingHours,
+          startsAt,
+          sched.slotDurationMins,
+        )
+      ) {
         throw new BadRequestException(
           'Horário fora do expediente do profissional. Verifique os dias e horários atendidos.',
         );
       }
-      if (!alignsWithSlotGrid(sched.workingHours, startsAt, sched.slotDurationMins)) {
+      if (
+        !alignsWithSlotGrid(
+          sched.workingHours,
+          startsAt,
+          sched.slotDurationMins,
+        )
+      ) {
         throw new BadRequestException(
           `Horário não bate com a grade de ${sched.slotDurationMins} min do profissional.`,
         );
       }
-      await this.expireStaleReservations(tenantId, dto.professionalId, startsAt);
+      await this.expireStaleReservations(
+        tenantId,
+        dto.professionalId,
+        startsAt,
+      );
     }
 
-    // Get contact name for Google Calendar description
-    let contactName: string | undefined;
-    if (dto.contactId) {
-      const contact = await this.prisma.contact.findFirst({ where: { id: dto.contactId, tenantId }, select: { name: true } });
-      contactName = contact?.name;
-    }
+    const mirrorRequired = await this.calendarService.shouldMirrorToGoogle(
+      tenantId,
+      dto.professionalId,
+    );
 
     // 3. Create — relies on the partial unique index (tenant, professional, startsAt)
     //    to catch concurrent double-bookings. P2002 → friendly 409.
     let ev;
     try {
-      ev = await this.prisma.event.create({
-        data: {
-          tenantId,
-          title: dto.title,
-          type: dto.type ?? 'consulta',
-          startsAt,
-          endsAt: dto.endsAt ? new Date(dto.endsAt) : null,
-          contactId: dto.contactId,
-          caseId: dto.caseId,
-          professionalId: dto.professionalId,
-          status: 'scheduled',
-          metadata: dto.notes ? { notes: dto.notes } : {},
-        },
-        include: {
-          contact: { select: { id: true, name: true, phone: true } },
-          professional: { select: { name: true } },
-        },
-      });
+      const createEvent = async (tx: Prisma.TransactionClient) =>
+        tx.event.create({
+          data: {
+            tenantId,
+            title: dto.title,
+            type: dto.type ?? 'consulta',
+            startsAt,
+            endsAt: dto.endsAt ? new Date(dto.endsAt) : null,
+            contactId: dto.contactId,
+            caseId: dto.caseId,
+            professionalId: dto.professionalId,
+            status: 'scheduled',
+            metadata: dto.notes ? { notes: dto.notes } : {},
+            ...(mirrorRequired
+              ? {
+                  calendarSyncStatus: CalendarSyncStatus.PENDING,
+                  calendarSyncVersion: 1,
+                }
+              : {}),
+          },
+          include: {
+            contact: { select: { id: true, name: true, phone: true } },
+            professional: { select: { name: true } },
+          },
+        });
+
+      if (mirrorRequired) {
+        ev = await this.prisma.$transaction(async (tx) => {
+          const created = await createEvent(tx);
+          await this.enqueueCalendarCommand(
+            tx,
+            tenantId,
+            created.id,
+            1,
+            CalendarCommandOperation.CREATE,
+          );
+          return created;
+        });
+      } else {
+        ev = await this.prisma.event.create({
+          data: {
+            tenantId,
+            title: dto.title,
+            type: dto.type ?? 'consulta',
+            startsAt,
+            endsAt: dto.endsAt ? new Date(dto.endsAt) : null,
+            contactId: dto.contactId,
+            caseId: dto.caseId,
+            professionalId: dto.professionalId,
+            status: 'scheduled',
+            metadata: dto.notes ? { notes: dto.notes } : {},
+          },
+          include: {
+            contact: { select: { id: true, name: true, phone: true } },
+            professional: { select: { name: true } },
+          },
+        });
+      }
     } catch (err: unknown) {
       if (this.isUniqueViolation(err)) {
-        throw new ConflictException('Este horário acabou de ser reservado por outro paciente.');
+        throw new ConflictException(
+          'Este horário acabou de ser reservado por outro paciente.',
+        );
       }
       throw err;
     }
 
-    await this.mirrorToGoogleOrRollback(tenantId, ev, dto.title, dto.startsAt, contactName, dto.professionalId);
     return this.toResponse(ev);
   }
 
@@ -259,21 +234,42 @@ export class EventsService {
       throw new BadRequestException('startsAt inválido');
     }
     if (startsAt.getTime() < Date.now() + PAST_LEAD_MS) {
-      throw new BadRequestException('Não é permitido reservar um horário no passado.');
+      throw new BadRequestException(
+        'Não é permitido reservar um horário no passado.',
+      );
     }
     if (dto.professionalId) {
-      const sched = await this.loadProfessionalSchedule(tenantId, dto.professionalId);
-      if (!isWithinWorkingHours(sched.workingHours, startsAt, sched.slotDurationMins)) {
+      const sched = await this.loadProfessionalSchedule(
+        tenantId,
+        dto.professionalId,
+      );
+      if (
+        !isWithinWorkingHours(
+          sched.workingHours,
+          startsAt,
+          sched.slotDurationMins,
+        )
+      ) {
         throw new BadRequestException(
           'Horário fora do expediente do profissional. Verifique os dias e horários atendidos.',
         );
       }
-      if (!alignsWithSlotGrid(sched.workingHours, startsAt, sched.slotDurationMins)) {
+      if (
+        !alignsWithSlotGrid(
+          sched.workingHours,
+          startsAt,
+          sched.slotDurationMins,
+        )
+      ) {
         throw new BadRequestException(
           `Horário não bate com a grade de ${sched.slotDurationMins} min do profissional.`,
         );
       }
-      await this.expireStaleReservations(tenantId, dto.professionalId, startsAt);
+      await this.expireStaleReservations(
+        tenantId,
+        dto.professionalId,
+        startsAt,
+      );
     }
 
     const reservedUntil = new Date(Date.now() + RESERVATION_TTL_MS);
@@ -297,10 +293,15 @@ export class EventsService {
           professional: { select: { name: true } },
         },
       });
-      return { ...this.toResponse(ev), reservedUntil: reservedUntil.toISOString() };
+      return {
+        ...this.toResponse(ev),
+        reservedUntil: reservedUntil.toISOString(),
+      };
     } catch (err: unknown) {
       if (this.isUniqueViolation(err)) {
-        throw new ConflictException('Este horário acabou de ser reservado por outro paciente.');
+        throw new ConflictException(
+          'Este horário acabou de ser reservado por outro paciente.',
+        );
       }
       throw err;
     }
@@ -309,34 +310,64 @@ export class EventsService {
   /**
    * Convert a reservation into a confirmed event. Validates the reservation
    * still belongs to this tenant, is in 'reserved' state, and hasn't expired.
-   * Then syncs to Google Calendar (rolling back on sync failure).
+   * The scheduled transition and durable Calendar command commit atomically.
    */
   async confirmReservation(tenantId: string, id: string) {
     const ev = await this.prisma.event.findFirst({
       where: { id, tenantId },
-      include: { contact: { select: { id: true, name: true, phone: true } }, professional: { select: { name: true } } },
+      include: {
+        contact: { select: { id: true, name: true, phone: true } },
+        professional: { select: { name: true } },
+      },
     });
     if (!ev) throw new NotFoundException('Reserva não encontrada');
     if (ev.status === 'scheduled') return this.toResponse(ev); // idempotent: already confirmed
-    if (ev.status !== 'reserved') throw new BadRequestException(`Reserva está em estado '${ev.status}', não pode confirmar.`);
+    if (ev.status !== 'reserved')
+      throw new BadRequestException(
+        `Reserva está em estado '${ev.status}', não pode confirmar.`,
+      );
     if (!ev.reservedUntil || ev.reservedUntil.getTime() < Date.now()) {
-      throw new ConflictException('A reserva expirou. Por favor, escolha o horário novamente.');
+      throw new ConflictException(
+        'A reserva expirou. Por favor, escolha o horário novamente.',
+      );
     }
 
-    const updated = await this.prisma.event.update({
-      where: { id },
-      data: { status: 'scheduled', reservedUntil: null },
-      include: { contact: { select: { id: true, name: true, phone: true } }, professional: { select: { name: true } } },
-    });
-
-    await this.mirrorToGoogleOrRollback(
+    const mirrorRequired = await this.calendarService.shouldMirrorToGoogle(
       tenantId,
-      updated,
-      updated.title,
-      updated.startsAt.toISOString(),
-      updated.contact?.name,
-      updated.professionalId ?? undefined,
+      ev.professionalId ?? undefined,
     );
+    const updated = mirrorRequired
+      ? await this.prisma.$transaction(async (tx) => {
+          const scheduled = await tx.event.update({
+            where: { id },
+            data: {
+              status: 'scheduled',
+              reservedUntil: null,
+              calendarSyncStatus: CalendarSyncStatus.PENDING,
+              calendarSyncVersion: { increment: 1 },
+            },
+            include: {
+              contact: { select: { id: true, name: true, phone: true } },
+              professional: { select: { name: true } },
+            },
+          });
+          await this.enqueueCalendarCommand(
+            tx,
+            tenantId,
+            id,
+            scheduled.calendarSyncVersion,
+            CalendarCommandOperation.CREATE,
+          );
+          return scheduled;
+        })
+      : await this.prisma.event.update({
+          where: { id },
+          data: { status: 'scheduled', reservedUntil: null },
+          include: {
+            contact: { select: { id: true, name: true, phone: true } },
+            professional: { select: { name: true } },
+          },
+        });
     return this.toResponse(updated);
   }
 
@@ -344,17 +375,29 @@ export class EventsService {
    * Release a reservation (patient declined). Idempotent: no-op for already-cancelled.
    */
   async releaseReservation(tenantId: string, id: string) {
-    const ev = await this.prisma.event.findFirst({ where: { id, tenantId }, select: { id: true, status: true } });
+    const ev = await this.prisma.event.findFirst({
+      where: { id, tenantId },
+      select: { id: true, status: true },
+    });
     if (!ev) throw new NotFoundException('Reserva não encontrada');
     if (ev.status === 'cancelled') return { id, status: 'cancelled' };
     if (ev.status !== 'reserved') {
-      throw new BadRequestException(`Não é possível liberar evento em estado '${ev.status}'.`);
+      throw new BadRequestException(
+        `Não é possível liberar evento em estado '${ev.status}'.`,
+      );
     }
-    await this.prisma.event.update({ where: { id }, data: { status: 'cancelled', reservedUntil: null } });
+    await this.prisma.event.update({
+      where: { id },
+      data: { status: 'cancelled', reservedUntil: null },
+    });
     return { id, status: 'cancelled' };
   }
 
-  private async expireStaleReservations(tenantId: string, professionalId: string, startsAt: Date) {
+  private async expireStaleReservations(
+    tenantId: string,
+    professionalId: string,
+    startsAt: Date,
+  ) {
     await this.prisma.event.updateMany({
       where: {
         tenantId,
@@ -367,55 +410,78 @@ export class EventsService {
     });
   }
 
-  private async mirrorToGoogleOrRollback(
+  private async enqueueCalendarCommand(
+    tx: Prisma.TransactionClient,
     tenantId: string,
-    ev: { id: string; metadata: unknown },
-    title: string,
-    startsAtIso: string,
-    contactName: string | undefined,
-    professionalId: string | undefined,
-  ) {
-    const mirrorRequired = await this.calendarService.shouldMirrorToGoogle(tenantId, professionalId);
-    if (!mirrorRequired) return;
-    try {
-      const googleResult = await this.calendarService.createGoogleEvent(tenantId, {
-        title,
-        startsAt: startsAtIso,
-        durationMins: 30,
-        contactName,
-      }, professionalId);
-      const currentMeta = (ev.metadata ?? {}) as Record<string, unknown>;
-      await this.prisma.event.update({
-        where: { id: ev.id },
-        data: { metadata: { ...currentMeta, googleEventId: googleResult.googleEventId, googleLink: googleResult.htmlLink } },
-      });
-    } catch (err) {
-      if (err instanceof GoogleCalendarSyncError) {
-        await this.prisma.event.delete({ where: { id: ev.id } }).catch((rollbackErr) => {
-          this.logger.error(`Failed to roll back event ${ev.id} after GCal sync error: ${String(rollbackErr)}`);
-        });
-        throw new ServiceUnavailableException('Não conseguimos sincronizar com a agenda do médico. Tente novamente em instantes.');
-      }
-      throw err;
-    }
+    eventId: string,
+    version: number,
+    operation: CalendarCommandOperation,
+  ): Promise<void> {
+    await tx.calendarOutboxCommand.create({
+      data: {
+        tenantId,
+        eventId,
+        operation,
+        aggregateVersion: version,
+        idempotencyKey: calendarCommandKey(eventId, version, operation),
+      },
+    });
   }
 
-  async update(tenantId: string, id: string, patch: { status?: string; title?: string; startsAt?: string; endsAt?: string }) {
+  async update(
+    tenantId: string,
+    id: string,
+    patch: {
+      status?: string;
+      title?: string;
+      startsAt?: string;
+      endsAt?: string;
+    },
+  ) {
+    const current = await this.prisma.event.findFirst({
+      where: { id, tenantId },
+      select: {
+        id: true,
+        professionalId: true,
+        status: true,
+        calendarEventId: true,
+        calendarSyncVersion: true,
+      },
+    });
+    if (!current) throw new NotFoundException('Evento não encontrado');
+
     if (patch.startsAt) {
       const newStart = new Date(patch.startsAt);
-      if (Number.isNaN(newStart.getTime())) throw new BadRequestException('startsAt inválido');
+      if (Number.isNaN(newStart.getTime()))
+        throw new BadRequestException('startsAt inválido');
       if (newStart.getTime() < Date.now() + PAST_LEAD_MS) {
-        throw new BadRequestException('Não é permitido reagendar para um horário no passado.');
+        throw new BadRequestException(
+          'Não é permitido reagendar para um horário no passado.',
+        );
       }
-      const current = await this.prisma.event.findFirst({ where: { id, tenantId }, select: { professionalId: true } });
-      if (current?.professionalId) {
-        const sched = await this.loadProfessionalSchedule(tenantId, current.professionalId);
-        if (!isWithinWorkingHours(sched.workingHours, newStart, sched.slotDurationMins)) {
+      if (current.professionalId) {
+        const sched = await this.loadProfessionalSchedule(
+          tenantId,
+          current.professionalId,
+        );
+        if (
+          !isWithinWorkingHours(
+            sched.workingHours,
+            newStart,
+            sched.slotDurationMins,
+          )
+        ) {
           throw new BadRequestException(
             'Horário fora do expediente do profissional. Verifique os dias e horários atendidos.',
           );
         }
-        if (!alignsWithSlotGrid(sched.workingHours, newStart, sched.slotDurationMins)) {
+        if (
+          !alignsWithSlotGrid(
+            sched.workingHours,
+            newStart,
+            sched.slotDurationMins,
+          )
+        ) {
           throw new BadRequestException(
             `Horário não bate com a grade de ${sched.slotDurationMins} min do profissional.`,
           );
@@ -432,99 +498,150 @@ export class EventsService {
         if (conflict) throw new ConflictException('Horário já está ocupado');
       }
     }
+
+    const mirrorRequired =
+      current.calendarEventId !== null ||
+      current.calendarSyncVersion > 0 ||
+      (await this.calendarService.shouldMirrorToGoogle(
+        tenantId,
+        current.professionalId ?? undefined,
+      ));
+    const operation =
+      patch.status === 'cancelled'
+        ? CalendarCommandOperation.DELETE
+        : current.calendarEventId === null && current.calendarSyncVersion === 0
+          ? CalendarCommandOperation.CREATE
+          : CalendarCommandOperation.UPDATE;
+    const mutation = {
+      ...(patch.status && { status: patch.status }),
+      ...(patch.title && { title: patch.title }),
+      ...(patch.startsAt && { startsAt: new Date(patch.startsAt) }),
+      ...(patch.endsAt && { endsAt: new Date(patch.endsAt) }),
+      ...(mirrorRequired
+        ? {
+            calendarSyncStatus: CalendarSyncStatus.PENDING,
+            calendarSyncVersion: { increment: 1 },
+          }
+        : {}),
+    };
+
     let ev;
     try {
-      ev = await this.prisma.event.update({
-        where: { id },
-        data: {
-          ...(patch.status && { status: patch.status }),
-          ...(patch.title && { title: patch.title }),
-          ...(patch.startsAt && { startsAt: new Date(patch.startsAt) }),
-          ...(patch.endsAt && { endsAt: new Date(patch.endsAt) }),
-        },
-        include: {
-          contact: { select: { id: true, name: true, phone: true } },
-          professional: { select: { name: true } },
-        },
-      });
+      ev = mirrorRequired
+        ? await this.prisma.$transaction(async (tx) => {
+            const updated = await tx.event.update({
+              where: { id },
+              data: mutation,
+              include: {
+                contact: { select: { id: true, name: true, phone: true } },
+                professional: { select: { name: true } },
+              },
+            });
+            await this.enqueueCalendarCommand(
+              tx,
+              tenantId,
+              id,
+              updated.calendarSyncVersion,
+              operation,
+            );
+            return updated;
+          })
+        : await this.prisma.event.update({
+            where: { id },
+            data: mutation,
+            include: {
+              contact: { select: { id: true, name: true, phone: true } },
+              professional: { select: { name: true } },
+            },
+          });
     } catch (err: unknown) {
       if (this.isUniqueViolation(err)) {
-        throw new ConflictException('Este horário acabou de ser reservado por outro paciente.');
+        throw new ConflictException(
+          'Este horário acabou de ser reservado por outro paciente.',
+        );
       }
       throw err;
     }
-
-    // Mirror to Google Calendar (per-doctor calendar if set). Sync failures here
-    // do NOT undo the reschedule — the DB is the source of truth; we just stamp
-    // googleSyncError so a reconciliation job can retry later.
-    const meta = (ev.metadata ?? {}) as Record<string, unknown>;
-    const googleEventId = meta.googleEventId as string | undefined;
-    if (googleEventId) {
-      try {
-        await this.calendarService.updateGoogleEvent(tenantId, googleEventId, {
-          title: patch.title,
-          startsAt: patch.startsAt,
-        }, ev.professionalId ?? undefined);
-      } catch (err) {
-        if (err instanceof GoogleCalendarSyncError) {
-          await this.stampSyncError(ev.id, meta, 'update', err.message);
-        } else {
-          throw err;
-        }
-      }
-    }
-
     return this.toResponse(ev);
   }
 
   async remove(tenantId: string, id: string) {
-    const ev = await this.prisma.event.findFirst({ where: { id, tenantId }, select: { id: true, metadata: true, professionalId: true } });
+    const ev = await this.prisma.event.findFirst({
+      where: { id, tenantId },
+      select: {
+        id: true,
+        professionalId: true,
+        status: true,
+        calendarEventId: true,
+        calendarSyncVersion: true,
+      },
+    });
     if (!ev) throw new NotFoundException('Evento não encontrado');
+    // DELETE is a domain transition, not a command to enqueue forever.
+    // Replays (including fixture cleanup and client retries) must not advance
+    // the mirror generation after the Event is already cancelled.
+    if (ev.status === 'cancelled') return { id };
 
-    await this.prisma.event.update({ where: { id }, data: { status: 'cancelled' } });
-
-    // Mirror cancellation to Google Calendar (per-doctor calendar if set). Same as
-    // update: don't un-cancel on sync failure — stamp metadata for retry.
-    const meta = (ev.metadata ?? {}) as Record<string, unknown>;
-    const googleEventId = meta.googleEventId as string | undefined;
-    if (googleEventId) {
-      try {
-        await this.calendarService.deleteGoogleEvent(tenantId, googleEventId, ev.professionalId ?? undefined);
-      } catch (err) {
-        if (err instanceof GoogleCalendarSyncError) {
-          await this.stampSyncError(ev.id, meta, 'delete', err.message);
-        } else {
-          throw err;
-        }
-      }
+    const mirrorRequired =
+      ev.calendarEventId !== null ||
+      ev.calendarSyncVersion > 0 ||
+      (await this.calendarService.shouldMirrorToGoogle(
+        tenantId,
+        ev.professionalId ?? undefined,
+      ));
+    if (mirrorRequired) {
+      await this.prisma.$transaction(async (tx) => {
+        const cancelled = await tx.event.update({
+          where: { id },
+          data: {
+            status: 'cancelled',
+            calendarSyncStatus: CalendarSyncStatus.PENDING,
+            calendarSyncVersion: { increment: 1 },
+          },
+        });
+        await this.enqueueCalendarCommand(
+          tx,
+          tenantId,
+          id,
+          cancelled.calendarSyncVersion,
+          CalendarCommandOperation.DELETE,
+        );
+      });
+    } else {
+      await this.prisma.event.update({
+        where: { id },
+        data: { status: 'cancelled' },
+      });
     }
 
     return { id };
   }
 
-  private async stampSyncError(eventId: string, meta: Record<string, unknown>, op: 'update' | 'delete', message: string): Promise<void> {
-    await this.prisma.event.update({
-      where: { id: eventId },
-      data: {
-        metadata: {
-          ...meta,
-          googleSyncError: { op, message, at: new Date().toISOString() },
-        },
-      },
-    });
-  }
-
-  async getAvailableSlots(tenantId: string, date: string, professionalId?: string, durationMinsOverride?: number): Promise<string[]> {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new BadRequestException('date deve ser YYYY-MM-DD');
+  async getAvailableSlots(
+    tenantId: string,
+    date: string,
+    professionalId?: string,
+    durationMinsOverride?: number,
+  ): Promise<string[]> {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date))
+      throw new BadRequestException('date deve ser YYYY-MM-DD');
 
     const provider = await this.calendarService.getProvider(tenantId);
-    const profHasGcal = professionalId ? await this.calendarService.professionalHasGoogleCalendar(professionalId) : false;
+    const profHasGcal = professionalId
+      ? await this.calendarService.professionalHasGoogleCalendar(
+          professionalId,
+          tenantId,
+        )
+      : false;
 
     // Resolve schedule (defaults if no professional or unconfigured professional).
     let workingHours: WorkingHours = DEFAULT_WORKING_HOURS;
     let durationMins = durationMinsOverride ?? 30;
     if (professionalId) {
-      const sched = await this.loadProfessionalSchedule(tenantId, professionalId);
+      const sched = await this.loadProfessionalSchedule(
+        tenantId,
+        professionalId,
+      );
       workingHours = sched.workingHours;
       durationMins = durationMinsOverride ?? sched.slotDurationMins;
     }
@@ -534,7 +651,7 @@ export class EventsService {
 
     // Past-time cutoff (5-minute lead).
     const nowWithLead = Date.now() + PAST_LEAD_MS;
-    const future = candidate.filter(iso => Date.parse(iso) >= nowWithLead);
+    const future = candidate.filter((iso) => Date.parse(iso) >= nowWithLead);
     if (future.length === 0) return [];
 
     // Day bounds (BRT calendar day → UTC instants) for the DB lookup.
@@ -548,11 +665,22 @@ export class EventsService {
         status: { notIn: ['cancelled'] },
         startsAt: { gte: dayStartUtc, lt: dayEndUtc },
       },
-      select: { id: true, startsAt: true, status: true, reservedUntil: true, metadata: true },
+      select: {
+        id: true,
+        startsAt: true,
+        status: true,
+        reservedUntil: true,
+        metadata: true,
+      },
     });
     const nowMs = Date.now();
-    const isActiveReservation = (e: { status: string; reservedUntil: Date | null }) =>
-      e.status === 'reserved' && e.reservedUntil != null && e.reservedUntil.getTime() > nowMs;
+    const isActiveReservation = (e: {
+      status: string;
+      reservedUntil: Date | null;
+    }) =>
+      e.status === 'reserved' &&
+      e.reservedUntil != null &&
+      e.reservedUntil.getTime() > nowMs;
     const dbBookedSet = new Set(
       booked
         .filter((e) => e.status !== 'reserved' || isActiveReservation(e))
@@ -561,55 +689,43 @@ export class EventsService {
 
     if (provider === 'google' || profHasGcal) {
       try {
-        const gcalSlots = await this.calendarService.getAvailableSlotsFor(tenantId, date, durationMins, professionalId);
-        const gcalFreeSet = new Set(gcalSlots);
-        // GCal is the source of truth for confirmed bookings — doctors manage their
-        // calendar directly there. Any DB row at a time GCal now reports as free is
-        // an orphan (event deleted in GCal UI). Auto-cancel them so the slot can be
-        // booked again (the partial unique index otherwise blocks the next reserve).
-        // Pre-reservations (status='reserved' within TTL) are NOT orphans — they
-        // haven't been mirrored to GCal yet — so they always keep blocking.
-        const orphans = booked.filter(
-          (e) => !isActiveReservation(e) && gcalFreeSet.has(e.startsAt.toISOString()),
+        const gcalSlots = await this.calendarService.getAvailableSlotsFor(
+          tenantId,
+          date,
+          durationMins,
+          professionalId,
         );
-        if (orphans.length > 0) {
-          this.logger.log(
-            `Auto-cancelling ${orphans.length} orphaned event(s) — deleted in GCal UI: ${orphans.map((o) => o.id).join(', ')}`,
-          );
-          const stampedAt = new Date().toISOString();
-          await Promise.all(
-            orphans.map((o) =>
-              this.prisma.event.update({
-                where: { id: o.id },
-                data: {
-                  status: 'cancelled',
-                  metadata: {
-                    ...((o.metadata as Record<string, unknown> | null) ?? {}),
-                    autoCancelledReason: 'gcal-deleted-externally',
-                    autoCancelledAt: stampedAt,
-                  },
-                },
-              }),
-            ),
-          );
-          for (const o of orphans) dbBookedSet.delete(o.startsAt.toISOString());
-        }
-        return future.filter((iso) => !dbBookedSet.has(iso) && gcalFreeSet.has(iso));
-      } catch (err) {
-        this.logger.warn(`GCal slots unavailable, falling back to DB-only: ${String(err)}`);
+        const gcalFreeSet = new Set(gcalSlots);
+        // PostgreSQL owns appointment occupancy. A manual Google deletion is a
+        // reconciliation conflict, never permission to silently release the
+        // local slot. Intersect both sources so either side can veto a slot.
+        return future.filter(
+          (iso) => !dbBookedSet.has(iso) && gcalFreeSet.has(iso),
+        );
+      } catch {
+        // Falling back to DB-only could advertise a time occupied solely in
+        // Google while that provider is unavailable. Fail closed instead.
+        throw new ServiceUnavailableException(
+          'A agenda externa está temporariamente indisponível. Consulte os horários novamente em instantes.',
+        );
       }
     }
 
     return future.filter((iso) => !dbBookedSet.has(iso));
   }
 
-  private async loadProfessionalSchedule(tenantId: string, professionalId: string): Promise<ProfessionalSchedule> {
+  private async loadProfessionalSchedule(
+    tenantId: string,
+    professionalId: string,
+  ): Promise<ProfessionalSchedule> {
     const prof = await this.prisma.professional.findFirst({
       where: { id: professionalId, tenantId },
       select: { workingHours: true, slotDurationMins: true },
     });
     if (!prof) throw new NotFoundException('Profissional não encontrado');
-    const wh = isValidWorkingHours(prof.workingHours) ? (prof.workingHours as WorkingHours) : DEFAULT_WORKING_HOURS;
+    const wh = isValidWorkingHours(prof.workingHours)
+      ? (prof.workingHours as WorkingHours)
+      : DEFAULT_WORKING_HOURS;
     return { workingHours: wh, slotDurationMins: prof.slotDurationMins ?? 30 };
   }
 
@@ -619,7 +735,15 @@ export class EventsService {
     return e.code === 'P2002';
   }
 
-  async addToWaitlist(tenantId: string, dto: { contactId: string; professionalId?: string; type?: string; notes?: string }) {
+  async addToWaitlist(
+    tenantId: string,
+    dto: {
+      contactId: string;
+      professionalId?: string;
+      type?: string;
+      notes?: string;
+    },
+  ) {
     return this.prisma.waitlist.create({
       data: {
         tenantId,
@@ -633,8 +757,18 @@ export class EventsService {
   }
 
   private toResponse(ev: {
-    id: string; title: string; type: string | null; startsAt: Date; endsAt: Date | null;
-    status: string; metadata: unknown;
+    id: string;
+    title: string;
+    type: string | null;
+    startsAt: Date;
+    endsAt: Date | null;
+    status: string;
+    metadata: unknown;
+    calendarSyncStatus?: CalendarSyncStatus;
+    calendarSyncVersion?: number;
+    calendarSyncedVersion?: number;
+    calendarEventId?: string | null;
+    calendarEventLink?: string | null;
     contact: { id: string; name: string; phone: string | null } | null;
     professional: { name: string } | null;
   }) {
@@ -651,8 +785,13 @@ export class EventsService {
       contactPhone: ev.contact?.phone ?? null,
       professionalName: ev.professional?.name ?? null,
       notes: (meta.notes as string) ?? null,
-      googleEventId: (meta.googleEventId as string) ?? null,
-      googleLink: (meta.googleLink as string) ?? null,
+      googleEventId:
+        ev.calendarEventId ?? (meta.googleEventId as string) ?? null,
+      googleLink: ev.calendarEventLink ?? (meta.googleLink as string) ?? null,
+      calendarSyncStatus:
+        ev.calendarSyncStatus ?? CalendarSyncStatus.NOT_REQUIRED,
+      calendarSyncVersion: ev.calendarSyncVersion ?? 0,
+      calendarSyncedVersion: ev.calendarSyncedVersion ?? 0,
     };
   }
 }

@@ -18,7 +18,7 @@ A WhatsApp-native virtual receptionist (and growing catalog of vertical agents) 
 
 - Classifies intent with a typed Pydantic output — no hallucinated tool calls.
 - Answers clinic-info questions via governed **RAG** over current, tenant-private administrative sources.
-- Books, reschedules, and cancels appointments with **Google Calendar** as the source of truth.
+- Books, reschedules, and cancels appointments in **PostgreSQL**, with a durable and reconciled Google Calendar mirror.
 - Reserves slots with a TTL pre-reservation pattern so concurrent patients never double-book.
 - Escalates to a human attendant on urgent symptoms, jailbreak attempts, or low-confidence intent.
 
@@ -32,8 +32,8 @@ Every node in the agent graph is inspectable — no hidden context, no LLM free-
                 └──────────┬──────────┘
                            │ webhook
                 ┌──────────▼──────────┐         ┌──────────────────┐
-                │  apps/api (NestJS)  │◀───────▶│  Google Calendar │
-                │  • auth (JWT)       │  OAuth  │  (per-pro tokens)│
+                │ API + NestJS worker │────────▶│  Google Calendar │
+                │  • auth (JWT)       │ outbox  │  (per-pro tokens)│
                 │  • tenants/events   │         └──────────────────┘
                 │  • Prisma + Postgres│
                 └──────────┬──────────┘
@@ -243,6 +243,42 @@ refused when provider delivery is ambiguous. Its FIFO ticket is placed at the
 current tail rather than reusing the historical position. A persisted
 generation fences delayed finalizers from the prior run.
 
+## Calendar consistency
+
+PostgreSQL is authoritative for appointments and slot occupancy. A create,
+confirmation, update or cancellation that must be mirrored increments the
+Event's `calendarSyncVersion` and inserts one `CalendarOutboxCommand` in the
+same database transaction. The standalone worker leases commands with
+`FOR UPDATE SKIP LOCKED`; API replicas never call Google Calendar as part of
+the domain transaction.
+
+Calendar writes are replay-safe. Every Event maps to a deterministic Google
+event ID, commands are ordered by aggregate version, and the worker advances
+`calendarSyncedVersion` only while it still owns the PostgreSQL lease. A crash
+before the provider call simply retries; a crash after a successful create
+finds the same owned Google event instead of creating a duplicate.
+Replaying cancellation of an already cancelled Event is a no-op; legacy
+equivalent delete generations are coalesced into one provider outcome.
+Missing/revoked Calendar configuration fails explicitly without blind retries,
+while timeouts, rate limits and provider 5xx responses remain retryable.
+
+Periodic reconciliation compares only fully synced, scheduled Events. Manual
+deletion or an unsafe move never silently frees a PostgreSQL slot: the Event
+becomes `CONFLICT` and a tenant-scoped `CalendarSyncConflict` keeps the
+reference for review. A manual move converges automatically only when the
+destination is free; transient provider failures leave local occupancy
+unchanged for a later pass. The relevant worker settings are:
+
+```text
+CALENDAR_OUTBOX_POLL_MS
+CALENDAR_OUTBOX_BATCH_SIZE
+CALENDAR_OUTBOX_LEASE_MS
+CALENDAR_OUTBOX_MAX_ATTEMPTS
+CALENDAR_RECONCILIATION_INTERVAL_MS
+CALENDAR_RECONCILIATION_BATCH_SIZE
+CALENDAR_RECONCILIATION_STALE_MS
+```
+
 ## Operational observability
 
 Core API, worker and AI Service propagate stable correlation/request/message/
@@ -296,9 +332,11 @@ cd apps/ai-service && python -m pytest
 python -m app.evaluation.cli gate              # 72 synthetic cases, no OpenAI
 python -m app.rag_evaluation.cli               # 18 synthetic RAG cases, no OpenAI
 
-# 3. Concurrency + queue reliability (REAL Postgres + REAL Redis).
+# 3. Concurrency, queue and Calendar consistency (REAL Postgres + REAL Redis).
 #    Proves CAS/idempotency/lock, retry/backoff, crash recovery, deduplicated
-#    response delivery, producer/worker separation and FIFO during retries.
+#    response delivery, FIFO, transactional outbox, idempotent Calendar replay
+#    and safe reconciliation. Google Calendar is replaced by a deterministic
+#    in-process fake, so this command makes no external Calendar calls.
 docker compose up -d postgres redis
 pnpm --filter api prisma:migrate
 pnpm --filter api test:integration

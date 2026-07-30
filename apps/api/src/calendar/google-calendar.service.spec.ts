@@ -36,7 +36,12 @@ jest.mock('googleapis', () => ({
     },
     calendar: jest.fn(() => ({
       freebusy: { query: mockFreebusyQuery },
-      events: { insert: mockEventsInsert, get: mockEventsGet, update: mockEventsUpdate, delete: mockEventsDelete },
+      events: {
+        insert: mockEventsInsert,
+        get: mockEventsGet,
+        update: mockEventsUpdate,
+        delete: mockEventsDelete,
+      },
       calendarList: { list: mockCalendarListList },
     })),
     oauth2: jest.fn(() => ({
@@ -82,7 +87,9 @@ describe('parseState — OAuth state encoding (cat 05/oauth)', () => {
   it('falls back to {tenantId: raw} when input is not base64-JSON (legacy clients)', async () => {
     const svc = await build();
     // Raw tenantId is valid base64 chars but decodes to garbage → JSON.parse throws → fallback.
-    expect(svc.parseState('legacy-tenant-id')).toEqual({ tenantId: 'legacy-tenant-id' });
+    expect(svc.parseState('legacy-tenant-id')).toEqual({
+      tenantId: 'legacy-tenant-id',
+    });
   });
 
   it('falls back when base64 decodes to non-JSON', async () => {
@@ -111,9 +118,16 @@ describe('getAvailableSlots — FreeBusy overlap math (cat 05 sc101/102/103/116/
   });
 
   it('sc101: returns all 20 slots when calendar reports no busy blocks', async () => {
-    mockFreebusyQuery.mockResolvedValue({ data: { calendars: { [CAL_ID]: { busy: [] } } } });
+    mockFreebusyQuery.mockResolvedValue({
+      data: { calendars: { [CAL_ID]: { busy: [] } } },
+    });
     const svc = await build();
-    const slots = await svc.getAvailableSlots(TOKEN, REFRESH, CAL_ID, '2026-07-15');
+    const slots = await svc.getAvailableSlots(
+      TOKEN,
+      REFRESH,
+      CAL_ID,
+      '2026-07-15',
+    );
 
     // 08:00–18:00 BRT step 30min → 20 slots.
     expect(slots).toHaveLength(20);
@@ -127,13 +141,23 @@ describe('getAvailableSlots — FreeBusy overlap math (cat 05 sc101/102/103/116/
       data: {
         calendars: {
           [CAL_ID]: {
-            busy: [{ start: brtIso('2026-07-15', '10:00'), end: brtIso('2026-07-15', '11:00') }],
+            busy: [
+              {
+                start: brtIso('2026-07-15', '10:00'),
+                end: brtIso('2026-07-15', '11:00'),
+              },
+            ],
           },
         },
       },
     });
     const svc = await build();
-    const slots = await svc.getAvailableSlots(TOKEN, REFRESH, CAL_ID, '2026-07-15');
+    const slots = await svc.getAvailableSlots(
+      TOKEN,
+      REFRESH,
+      CAL_ID,
+      '2026-07-15',
+    );
 
     expect(slots).toHaveLength(18);
     expect(slots).not.toContain(brtIso('2026-07-15', '10:00'));
@@ -147,13 +171,23 @@ describe('getAvailableSlots — FreeBusy overlap math (cat 05 sc101/102/103/116/
       data: {
         calendars: {
           [CAL_ID]: {
-            busy: [{ start: brtIso('2026-07-15', '00:00'), end: brtIso('2026-07-16', '00:00') }],
+            busy: [
+              {
+                start: brtIso('2026-07-15', '00:00'),
+                end: brtIso('2026-07-16', '00:00'),
+              },
+            ],
           },
         },
       },
     });
     const svc = await build();
-    const slots = await svc.getAvailableSlots(TOKEN, REFRESH, CAL_ID, '2026-07-15');
+    const slots = await svc.getAvailableSlots(
+      TOKEN,
+      REFRESH,
+      CAL_ID,
+      '2026-07-15',
+    );
     expect(slots).toEqual([]);
   });
 
@@ -165,15 +199,26 @@ describe('getAvailableSlots — FreeBusy overlap math (cat 05 sc101/102/103/116/
         calendars: {
           [CAL_ID]: {
             busy: [
-              { start: brtIso('2026-07-15', '12:00'), end: brtIso('2026-07-15', '13:00') },
-              { start: brtIso('2026-07-15', '15:30'), end: brtIso('2026-07-15', '16:15') },
+              {
+                start: brtIso('2026-07-15', '12:00'),
+                end: brtIso('2026-07-15', '13:00'),
+              },
+              {
+                start: brtIso('2026-07-15', '15:30'),
+                end: brtIso('2026-07-15', '16:15'),
+              },
             ],
           },
         },
       },
     });
     const svc = await build();
-    const slots = await svc.getAvailableSlots(TOKEN, REFRESH, CAL_ID, '2026-07-15');
+    const slots = await svc.getAvailableSlots(
+      TOKEN,
+      REFRESH,
+      CAL_ID,
+      '2026-07-15',
+    );
 
     expect(slots).not.toContain(brtIso('2026-07-15', '12:00'));
     expect(slots).not.toContain(brtIso('2026-07-15', '12:30'));
@@ -186,10 +231,26 @@ describe('getAvailableSlots — FreeBusy overlap math (cat 05 sc101/102/103/116/
   it('sc102 detail: a busy block that overlaps a slot mid-way blocks that slot', async () => {
     // Busy 10:15–10:45 — entirely inside the 10:00 slot and 10:30 slot, blocks both.
     mockFreebusyQuery.mockResolvedValue({
-      data: { calendars: { [CAL_ID]: { busy: [{ start: brtIso('2026-07-15', '10:15'), end: brtIso('2026-07-15', '10:45') }] } } },
+      data: {
+        calendars: {
+          [CAL_ID]: {
+            busy: [
+              {
+                start: brtIso('2026-07-15', '10:15'),
+                end: brtIso('2026-07-15', '10:45'),
+              },
+            ],
+          },
+        },
+      },
     });
     const svc = await build();
-    const slots = await svc.getAvailableSlots(TOKEN, REFRESH, CAL_ID, '2026-07-15');
+    const slots = await svc.getAvailableSlots(
+      TOKEN,
+      REFRESH,
+      CAL_ID,
+      '2026-07-15',
+    );
 
     expect(slots).not.toContain(brtIso('2026-07-15', '10:00'));
     expect(slots).not.toContain(brtIso('2026-07-15', '10:30'));
@@ -199,29 +260,68 @@ describe('getAvailableSlots — FreeBusy overlap math (cat 05 sc101/102/103/116/
   it('sc119: events outside business hours (07:00 BRT) do not impact slot generation', async () => {
     // Busy 06:00–07:30 BRT — fully outside business hours, no slot should be affected.
     mockFreebusyQuery.mockResolvedValue({
-      data: { calendars: { [CAL_ID]: { busy: [{ start: brtIso('2026-07-15', '06:00'), end: brtIso('2026-07-15', '07:30') }] } } },
+      data: {
+        calendars: {
+          [CAL_ID]: {
+            busy: [
+              {
+                start: brtIso('2026-07-15', '06:00'),
+                end: brtIso('2026-07-15', '07:30'),
+              },
+            ],
+          },
+        },
+      },
     });
     const svc = await build();
-    const slots = await svc.getAvailableSlots(TOKEN, REFRESH, CAL_ID, '2026-07-15');
+    const slots = await svc.getAvailableSlots(
+      TOKEN,
+      REFRESH,
+      CAL_ID,
+      '2026-07-15',
+    );
 
     expect(slots).toHaveLength(20);
   });
 
   it('sc122: events after 18:00 BRT do not impact slot generation (business ends 18:00)', async () => {
     mockFreebusyQuery.mockResolvedValue({
-      data: { calendars: { [CAL_ID]: { busy: [{ start: brtIso('2026-07-15', '18:00'), end: brtIso('2026-07-15', '20:00') }] } } },
+      data: {
+        calendars: {
+          [CAL_ID]: {
+            busy: [
+              {
+                start: brtIso('2026-07-15', '18:00'),
+                end: brtIso('2026-07-15', '20:00'),
+              },
+            ],
+          },
+        },
+      },
     });
     const svc = await build();
-    const slots = await svc.getAvailableSlots(TOKEN, REFRESH, CAL_ID, '2026-07-15');
+    const slots = await svc.getAvailableSlots(
+      TOKEN,
+      REFRESH,
+      CAL_ID,
+      '2026-07-15',
+    );
     expect(slots).toHaveLength(20);
   });
 
   it('filters out past slots using 5-min lead time (today)', async () => {
     // Now = 09:55 BRT (12:55 UTC) → first allowed slot is 10:00 BRT (cur >= now + 5min).
     jest.setSystemTime(new Date(brtIso('2026-07-15', '09:55')));
-    mockFreebusyQuery.mockResolvedValue({ data: { calendars: { [CAL_ID]: { busy: [] } } } });
+    mockFreebusyQuery.mockResolvedValue({
+      data: { calendars: { [CAL_ID]: { busy: [] } } },
+    });
     const svc = await build();
-    const slots = await svc.getAvailableSlots(TOKEN, REFRESH, CAL_ID, '2026-07-15');
+    const slots = await svc.getAvailableSlots(
+      TOKEN,
+      REFRESH,
+      CAL_ID,
+      '2026-07-15',
+    );
 
     expect(slots[0]).toBe(brtIso('2026-07-15', '10:00'));
     expect(slots).not.toContain(brtIso('2026-07-15', '09:30'));
@@ -230,10 +330,27 @@ describe('getAvailableSlots — FreeBusy overlap math (cat 05 sc101/102/103/116/
 
   it('supports custom duration (60min → 10 slots, lunch-busy still respected)', async () => {
     mockFreebusyQuery.mockResolvedValue({
-      data: { calendars: { [CAL_ID]: { busy: [{ start: brtIso('2026-07-15', '12:00'), end: brtIso('2026-07-15', '13:00') }] } } },
+      data: {
+        calendars: {
+          [CAL_ID]: {
+            busy: [
+              {
+                start: brtIso('2026-07-15', '12:00'),
+                end: brtIso('2026-07-15', '13:00'),
+              },
+            ],
+          },
+        },
+      },
     });
     const svc = await build();
-    const slots = await svc.getAvailableSlots(TOKEN, REFRESH, CAL_ID, '2026-07-15', 60);
+    const slots = await svc.getAvailableSlots(
+      TOKEN,
+      REFRESH,
+      CAL_ID,
+      '2026-07-15',
+      60,
+    );
 
     // 08:00–18:00 BRT step 60min → 10 slots minus 12:00 → 9.
     expect(slots).toHaveLength(9);
@@ -247,15 +364,27 @@ describe('getAvailableSlots — FreeBusy overlap math (cat 05 sc101/102/103/116/
       data: {
         calendars: {
           [CAL_ID]: {
-            busy: [{ start: brtIso('2026-07-15', '10:00'), end: brtIso('2026-07-15', '11:00') }],
+            busy: [
+              {
+                start: brtIso('2026-07-15', '10:00'),
+                end: brtIso('2026-07-15', '11:00'),
+              },
+            ],
             // hypothetical leaked field — must NOT surface
-            events: [{ summary: 'Reunião confidencial', attendees: ['ceo@x.com'] }],
+            events: [
+              { summary: 'Reunião confidencial', attendees: ['ceo@x.com'] },
+            ],
           },
         },
       },
     });
     const svc = await build();
-    const slots = await svc.getAvailableSlots(TOKEN, REFRESH, CAL_ID, '2026-07-15');
+    const slots = await svc.getAvailableSlots(
+      TOKEN,
+      REFRESH,
+      CAL_ID,
+      '2026-07-15',
+    );
 
     expect(Array.isArray(slots)).toBe(true);
     slots.forEach((s) => {
@@ -265,7 +394,9 @@ describe('getAvailableSlots — FreeBusy overlap math (cat 05 sc101/102/103/116/
   });
 
   it('passes BRT timezone explicitly to the FreeBusy query (sc120 timezone safety)', async () => {
-    mockFreebusyQuery.mockResolvedValue({ data: { calendars: { [CAL_ID]: { busy: [] } } } });
+    mockFreebusyQuery.mockResolvedValue({
+      data: { calendars: { [CAL_ID]: { busy: [] } } },
+    });
     const svc = await build();
     await svc.getAvailableSlots(TOKEN, REFRESH, CAL_ID, '2026-07-15');
 
@@ -290,7 +421,11 @@ describe('refreshIfNeeded — token lifecycle (cat 05 sc117)', () => {
   it('returns {status: fresh} when token is still valid (expiry > now + 60s lead)', async () => {
     const svc = await build();
     const futureExpiry = Date.now() + 10 * 60_000; // 10 minutes away
-    const result = await svc.refreshIfNeeded('current-access', 'refresh', futureExpiry);
+    const result = await svc.refreshIfNeeded(
+      'current-access',
+      'refresh',
+      futureExpiry,
+    );
 
     expect(result).toEqual({ status: 'fresh' });
     expect(mockRefreshAccessToken).not.toHaveBeenCalled();
@@ -304,56 +439,93 @@ describe('refreshIfNeeded — token lifecycle (cat 05 sc117)', () => {
     const svc = await build();
 
     // Within lead window: expiry = now + 30s.
-    const result = await svc.refreshIfNeeded('stale-access', 'refresh', Date.now() + 30_000);
+    const result = await svc.refreshIfNeeded(
+      'stale-access',
+      'refresh',
+      Date.now() + 30_000,
+    );
 
-    expect(result).toEqual({ status: 'refreshed', accessToken: 'refreshed-access', expiry: newExpiry });
-    expect(mockSetCredentials).toHaveBeenCalledWith({ refresh_token: 'refresh' });
+    expect(result).toEqual({
+      status: 'refreshed',
+      accessToken: 'refreshed-access',
+      expiry: newExpiry,
+    });
+    expect(mockSetCredentials).toHaveBeenCalledWith({
+      refresh_token: 'refresh',
+    });
   });
 
   it('refreshes when expiry is 0 (sentinel for "unknown")', async () => {
     mockRefreshAccessToken.mockResolvedValue({
-      credentials: { access_token: 'new-access', expiry_date: Date.now() + 60 * 60_000 },
+      credentials: {
+        access_token: 'new-access',
+        expiry_date: Date.now() + 60 * 60_000,
+      },
     });
     const svc = await build();
     const result = await svc.refreshIfNeeded('stale', 'refresh', 0);
 
     expect(result.status).toBe('refreshed');
-    if (result.status === 'refreshed') expect(result.accessToken).toBe('new-access');
+    if (result.status === 'refreshed')
+      expect(result.accessToken).toBe('new-access');
   });
 
   it('returns {status: failed, error} when refresh throws (does NOT bubble the error)', async () => {
     mockRefreshAccessToken.mockRejectedValue(new Error('invalid_grant'));
     const svc = await build();
-    const result = await svc.refreshIfNeeded('stale', 'bad-refresh', Date.now() - 1000);
+    const result = await svc.refreshIfNeeded(
+      'stale',
+      'bad-refresh',
+      Date.now() - 1000,
+    );
 
     expect(result.status).toBe('failed');
-    if (result.status === 'failed') expect(result.error).toMatch(/invalid_grant/);
+    if (result.status === 'failed')
+      expect(result.error).toMatch(/invalid_grant/);
   });
 
   it('falls back to old access_token when refresh response omits access_token', async () => {
-    mockRefreshAccessToken.mockResolvedValue({ credentials: { expiry_date: Date.now() + 60_000 } });
+    mockRefreshAccessToken.mockResolvedValue({
+      credentials: { expiry_date: Date.now() + 60_000 },
+    });
     const svc = await build();
     const result = await svc.refreshIfNeeded('old-access', 'refresh', 0);
     expect(result.status).toBe('refreshed');
-    if (result.status === 'refreshed') expect(result.accessToken).toBe('old-access');
+    if (result.status === 'refreshed')
+      expect(result.accessToken).toBe('old-access');
   });
 });
 
 describe('createEvent — duration math + payload shape (regression for sc104/sc108)', () => {
   it('uses the default 30-min duration when not provided', async () => {
-    mockEventsInsert.mockResolvedValue({ data: { id: 'evt-1', htmlLink: 'https://x' } });
+    mockEventsInsert.mockResolvedValue({
+      data: { id: 'evt-1', htmlLink: 'https://x' },
+    });
     const svc = await build();
-    await svc.createEvent('a', 'r', 'cal', { title: 'Consulta', startsAt: brtIso('2026-07-15', '10:00') });
+    await svc.createEvent('a', 'r', 'cal', {
+      title: 'Consulta',
+      startsAt: brtIso('2026-07-15', '10:00'),
+    });
 
     const req = mockEventsInsert.mock.calls[0][0];
-    expect(req.requestBody.start).toEqual({ dateTime: brtIso('2026-07-15', '10:00'), timeZone: 'America/Sao_Paulo' });
-    expect(req.requestBody.end).toEqual({ dateTime: brtIso('2026-07-15', '10:30'), timeZone: 'America/Sao_Paulo' });
+    expect(req.requestBody.start).toEqual({
+      dateTime: brtIso('2026-07-15', '10:00'),
+      timeZone: 'America/Sao_Paulo',
+    });
+    expect(req.requestBody.end).toEqual({
+      dateTime: brtIso('2026-07-15', '10:30'),
+      timeZone: 'America/Sao_Paulo',
+    });
   });
 
   it('respects custom durationMins', async () => {
     mockEventsInsert.mockResolvedValue({ data: { id: 'evt-2', htmlLink: '' } });
     const svc = await build();
-    await svc.createEvent('a', 'r', 'cal', { title: 'X', startsAt: brtIso('2026-07-15', '14:00'), durationMins: 45 });
+    await svc.createEvent('a', 'r', 'cal', {
+      title: 'X',
+      startsAt: brtIso('2026-07-15', '14:00'),
+      durationMins: 45,
+    });
 
     const req = mockEventsInsert.mock.calls[0][0];
     expect(req.requestBody.end.dateTime).toBe(brtIso('2026-07-15', '14:45'));
@@ -362,8 +534,102 @@ describe('createEvent — duration math + payload shape (regression for sc104/sc
   it('uses contactName as description when no explicit description is passed', async () => {
     mockEventsInsert.mockResolvedValue({ data: { id: 'evt-3', htmlLink: '' } });
     const svc = await build();
-    await svc.createEvent('a', 'r', 'cal', { title: 'X', startsAt: brtIso('2026-07-15', '10:00'), contactName: 'João' });
+    await svc.createEvent('a', 'r', 'cal', {
+      title: 'X',
+      startsAt: brtIso('2026-07-15', '10:00'),
+      contactName: 'João',
+    });
 
-    expect(mockEventsInsert.mock.calls[0][0].requestBody.description).toBe('Paciente: João');
+    expect(mockEventsInsert.mock.calls[0][0].requestBody.description).toBe(
+      'Paciente: João',
+    );
+  });
+
+  it('uses the caller-supplied deterministic id and ownership marker', async () => {
+    mockEventsInsert.mockResolvedValue({
+      data: { id: 'aivpevent1', htmlLink: 'https://x/event' },
+    });
+    const svc = await build();
+    await svc.createEvent('a', 'r', 'cal', {
+      title: 'Consulta',
+      startsAt: brtIso('2026-07-15', '10:00'),
+      externalId: 'aivpevent1',
+    });
+
+    expect(mockEventsInsert.mock.calls[0][0].requestBody).toEqual(
+      expect.objectContaining({
+        id: 'aivpevent1',
+        extendedProperties: {
+          private: { platformEventId: 'aivpevent1' },
+        },
+      }),
+    );
+  });
+
+  it('treats a 409 with the same ownership marker as an idempotent replay', async () => {
+    mockEventsInsert.mockRejectedValue({ code: 409 });
+    mockEventsGet.mockResolvedValue({
+      data: {
+        id: 'aivpevent1',
+        htmlLink: 'https://x/already-created',
+        extendedProperties: {
+          private: { platformEventId: 'aivpevent1' },
+        },
+      },
+    });
+    const svc = await build();
+
+    await expect(
+      svc.createEvent('a', 'r', 'cal', {
+        title: 'Consulta',
+        startsAt: brtIso('2026-07-15', '10:00'),
+        externalId: 'aivpevent1',
+      }),
+    ).resolves.toEqual({
+      googleEventId: 'aivpevent1',
+      htmlLink: 'https://x/already-created',
+    });
+    expect(mockEventsInsert).toHaveBeenCalledTimes(1);
+    expect(mockEventsGet).toHaveBeenCalledWith({
+      calendarId: 'cal',
+      eventId: 'aivpevent1',
+    });
+  });
+
+  it('rejects a deterministic-id collision not owned by this platform event', async () => {
+    mockEventsInsert.mockRejectedValue({ code: 409 });
+    mockEventsGet.mockResolvedValue({
+      data: {
+        id: 'aivpevent1',
+        extendedProperties: { private: { platformEventId: 'different' } },
+      },
+    });
+    const svc = await build();
+
+    await expect(
+      svc.createEvent('a', 'r', 'cal', {
+        title: 'Consulta',
+        startsAt: brtIso('2026-07-15', '10:00'),
+        externalId: 'aivpevent1',
+      }),
+    ).rejects.toMatchObject({ code: 409 });
+  });
+});
+
+describe('deleteEvent — idempotent external compensation', () => {
+  it.each([404, 410])('treats HTTP %s as already deleted', async (code) => {
+    mockEventsDelete.mockRejectedValue({ code });
+    const svc = await build();
+    await expect(
+      svc.deleteEvent('a', 'r', 'cal', 'aivpevent1'),
+    ).resolves.toBeUndefined();
+  });
+
+  it('preserves other provider failures for the durable outbox retry', async () => {
+    mockEventsDelete.mockRejectedValue({ code: 503 });
+    const svc = await build();
+    await expect(
+      svc.deleteEvent('a', 'r', 'cal', 'aivpevent1'),
+    ).rejects.toMatchObject({ code: 503 });
   });
 });

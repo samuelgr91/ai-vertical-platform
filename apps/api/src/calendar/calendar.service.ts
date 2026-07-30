@@ -1,16 +1,35 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { safeErrorSummary } from '../common/security/safe-error';
 import { GoogleCalendarService } from './google-calendar.service';
 import { CalendarProvider, GoogleCalendarConfig } from './calendar.types';
 
-/** Thrown when a Google Calendar mirror operation fails so the caller can decide
- *  whether to roll back the DB row (creates) or merely flag a sync error
- *  (updates/cancels). Replaces the previous logger.warn + return null pattern
- *  which let the bot confirm appointments that never reached Google Calendar. */
+/**
+ * Typed provider failure consumed by the durable Calendar outbox. The domain
+ * mutation is already committed in PostgreSQL; retryability decides whether
+ * the command remains pending or becomes an explicit terminal failure.
+ */
 export class GoogleCalendarSyncError extends Error {
-  constructor(public readonly op: 'create' | 'update' | 'delete', message: string) {
+  constructor(
+    public readonly op: 'create' | 'update' | 'delete' | 'read',
+    message: string,
+    public readonly statusCode?: number,
+    public readonly retryable = statusCode === undefined ||
+      statusCode === 408 ||
+      statusCode === 429 ||
+      statusCode >= 500,
+  ) {
     super(message);
     this.name = 'GoogleCalendarSyncError';
+  }
+}
+
+class CalendarConfigurationError extends Error {
+  readonly retryable = false;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'CalendarConfigurationError';
   }
 }
 
@@ -35,15 +54,22 @@ export class CalendarService {
     private readonly google: GoogleCalendarService,
   ) {}
 
-  private async getMeta(tenantId: string): Promise<{ tenant: { id: string }; meta: TenantMeta }> {
-    const tenant = await this.prisma.tenant.findUnique({ where: { id: tenantId } });
+  private async getMeta(
+    tenantId: string,
+  ): Promise<{ tenant: { id: string }; meta: TenantMeta }> {
+    const tenant = await this.prisma.tenant.findUnique({
+      where: { id: tenantId },
+    });
     if (!tenant) throw new NotFoundException('Tenant não encontrado');
     return { tenant, meta: (tenant.metadata ?? {}) as TenantMeta };
   }
 
   private async saveMeta(tenantId: string, meta: TenantMeta): Promise<void> {
     // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-    await this.prisma.tenant.update({ where: { id: tenantId }, data: { metadata: JSON.parse(JSON.stringify(meta)) } });
+    await this.prisma.tenant.update({
+      where: { id: tenantId },
+      data: { metadata: JSON.parse(JSON.stringify(meta)) },
+    });
   }
 
   async getStatus(tenantId: string) {
@@ -61,7 +87,10 @@ export class CalendarService {
     };
   }
 
-  async setProvider(tenantId: string, provider: CalendarProvider): Promise<void> {
+  async setProvider(
+    tenantId: string,
+    provider: CalendarProvider,
+  ): Promise<void> {
     const { meta } = await this.getMeta(tenantId);
     await this.saveMeta(tenantId, { ...meta, calendarProvider: provider });
   }
@@ -89,63 +118,117 @@ export class CalendarService {
   async listGoogleCalendars(tenantId: string) {
     const { meta } = await this.getMeta(tenantId);
     const gc = meta.googleCalendar;
-    if (!gc?.accessToken || !gc?.refreshToken) throw new NotFoundException('Google Calendar não conectado');
-    const refreshed = await this.google.refreshIfNeeded(gc.accessToken, gc.refreshToken, gc.tokenExpiry ?? 0);
+    if (!gc?.accessToken || !gc?.refreshToken)
+      throw new NotFoundException('Google Calendar não conectado');
+    const refreshed = await this.google.refreshIfNeeded(
+      gc.accessToken,
+      gc.refreshToken,
+      gc.tokenExpiry ?? 0,
+    );
     if (refreshed.status === 'refreshed') {
       await this.saveMeta(tenantId, {
         ...meta,
-        googleCalendar: { ...gc, accessToken: refreshed.accessToken, tokenExpiry: refreshed.expiry },
+        googleCalendar: {
+          ...gc,
+          accessToken: refreshed.accessToken,
+          tokenExpiry: refreshed.expiry,
+        },
       });
       gc.accessToken = refreshed.accessToken;
     } else if (refreshed.status === 'failed') {
       await this.stampTenantDisconnected(tenantId, meta, gc, refreshed.error);
-      throw new NotFoundException('Google Calendar desconectado — reconecte a conta.');
+      throw new NotFoundException(
+        'Google Calendar desconectado — reconecte a conta.',
+      );
     }
     return this.google.listCalendars(gc.accessToken, gc.refreshToken);
   }
 
-  async setGoogleCalendar(tenantId: string, calendarId: string, calendarName: string): Promise<void> {
+  async setGoogleCalendar(
+    tenantId: string,
+    calendarId: string,
+    calendarName: string,
+  ): Promise<void> {
     const { meta } = await this.getMeta(tenantId);
     await this.saveMeta(tenantId, {
       ...meta,
       calendarProvider: 'google',
-      googleCalendar: { ...(meta.googleCalendar ?? {}), calendarId, calendarName },
+      googleCalendar: {
+        ...(meta.googleCalendar ?? {}),
+        calendarId,
+        calendarName,
+      },
     });
   }
 
   async disconnectGoogle(tenantId: string): Promise<void> {
     const { meta } = await this.getMeta(tenantId);
-    await this.saveMeta(tenantId, { ...meta, calendarProvider: 'internal', googleCalendar: {} });
+    await this.saveMeta(tenantId, {
+      ...meta,
+      calendarProvider: 'internal',
+      googleCalendar: {},
+    });
   }
 
   /** Returns fresh tokens (refreshing if expired) or throws if not connected */
-  async getGoogleTokens(tenantId: string): Promise<{ accessToken: string; refreshToken: string; calendarId: string }> {
+  async getGoogleTokens(tenantId: string): Promise<{
+    accessToken: string;
+    refreshToken: string;
+    calendarId: string;
+  }> {
     const { meta } = await this.getMeta(tenantId);
     const gc = meta.googleCalendar;
     if (!gc?.accessToken || !gc?.refreshToken || !gc?.calendarId) {
-      throw new Error('Google Calendar não configurado para este tenant');
+      throw new CalendarConfigurationError(
+        'Google Calendar não configurado para este tenant',
+      );
     }
-    const refreshed = await this.google.refreshIfNeeded(gc.accessToken, gc.refreshToken, gc.tokenExpiry ?? 0);
+    const refreshed = await this.google.refreshIfNeeded(
+      gc.accessToken,
+      gc.refreshToken,
+      gc.tokenExpiry ?? 0,
+    );
     if (refreshed.status === 'refreshed') {
       await this.saveMeta(tenantId, {
         ...meta,
-        googleCalendar: { ...gc, accessToken: refreshed.accessToken, tokenExpiry: refreshed.expiry },
+        googleCalendar: {
+          ...gc,
+          accessToken: refreshed.accessToken,
+          tokenExpiry: refreshed.expiry,
+        },
       });
-      return { accessToken: refreshed.accessToken, refreshToken: gc.refreshToken, calendarId: gc.calendarId };
+      return {
+        accessToken: refreshed.accessToken,
+        refreshToken: gc.refreshToken,
+        calendarId: gc.calendarId,
+      };
     }
     if (refreshed.status === 'failed') {
       await this.stampTenantDisconnected(tenantId, meta, gc, refreshed.error);
-      throw new Error('Google Calendar desconectado — reconecte a conta no painel.');
+      throw new CalendarConfigurationError(
+        'Google Calendar desconectado — reconecte a conta no painel.',
+      );
     }
-    return { accessToken: gc.accessToken, refreshToken: gc.refreshToken, calendarId: gc.calendarId };
+    return {
+      accessToken: gc.accessToken,
+      refreshToken: gc.refreshToken,
+      calendarId: gc.calendarId,
+    };
   }
 
   /** Save Google tokens for a specific professional (separate Google account per doctor) */
   async saveGoogleTokensForProfessional(
     professionalId: string,
-    tokens: { accessToken: string; refreshToken: string; expiry: number; email?: string },
+    tokens: {
+      accessToken: string;
+      refreshToken: string;
+      expiry: number;
+      email?: string;
+    },
   ): Promise<void> {
-    const prof = await this.prisma.professional.findUnique({ where: { id: professionalId } });
+    const prof = await this.prisma.professional.findUnique({
+      where: { id: professionalId },
+    });
     if (!prof) throw new NotFoundException('Profissional não encontrado');
     const meta = (prof.metadata ?? {}) as ProfessionalMeta;
     const existing = meta.googleCalendar ?? {};
@@ -157,14 +240,19 @@ export class CalendarService {
     let calendarName = existing.calendarName;
     if (!calendarId) {
       try {
-        const cals = await this.google.listCalendars(tokens.accessToken, tokens.refreshToken);
+        const cals = await this.google.listCalendars(
+          tokens.accessToken,
+          tokens.refreshToken,
+        );
         const primary = cals.find((c) => c.primary) ?? cals[0];
         if (primary?.id) {
           calendarId = primary.id;
           calendarName = primary.name;
         }
       } catch (err) {
-        this.logger.warn(`Could not auto-pick primary calendar for prof ${professionalId}: ${String(err)}`);
+        this.logger.warn(
+          `Could not auto-pick primary calendar for prof ${professionalId}: ${String(err)}`,
+        );
       }
     }
 
@@ -174,50 +262,71 @@ export class CalendarService {
     await this.prisma.professional.update({
       where: { id: professionalId },
       data: {
-        metadata: JSON.parse(JSON.stringify({
-          ...meta,
-          googleCalendar: {
-            ...rest,
-            accessToken: tokens.accessToken,
-            refreshToken: tokens.refreshToken,
-            tokenExpiry: tokens.expiry,
-            connectedAt: new Date().toISOString(),
-            connectedEmail: tokens.email ?? existing.connectedEmail ?? '',
-            ...(calendarId && { calendarId, calendarName }),
-          },
-          ...(calendarId && { googleCalendarId: calendarId }),
-        })),
+        metadata: JSON.parse(
+          JSON.stringify({
+            ...meta,
+            googleCalendar: {
+              ...rest,
+              accessToken: tokens.accessToken,
+              refreshToken: tokens.refreshToken,
+              tokenExpiry: tokens.expiry,
+              connectedAt: new Date().toISOString(),
+              connectedEmail: tokens.email ?? existing.connectedEmail ?? '',
+              ...(calendarId && { calendarId, calendarName }),
+            },
+            ...(calendarId && { googleCalendarId: calendarId }),
+          }),
+        ),
       },
     });
   }
 
   async listGoogleCalendarsForProfessional(professionalId: string) {
-    const prof = await this.prisma.professional.findUnique({ where: { id: professionalId } });
+    const prof = await this.prisma.professional.findUnique({
+      where: { id: professionalId },
+    });
     const meta = (prof?.metadata ?? {}) as ProfessionalMeta;
     const gc = meta.googleCalendar;
-    if (!gc?.accessToken || !gc?.refreshToken) throw new NotFoundException('Google Calendar não conectado para este profissional');
+    if (!gc?.accessToken || !gc?.refreshToken)
+      throw new NotFoundException(
+        'Google Calendar não conectado para este profissional',
+      );
     return this.google.listCalendars(gc.accessToken, gc.refreshToken);
   }
 
-  async setGoogleCalendarForProfessional(professionalId: string, calendarId: string, calendarName: string): Promise<void> {
-    const prof = await this.prisma.professional.findUnique({ where: { id: professionalId } });
+  async setGoogleCalendarForProfessional(
+    professionalId: string,
+    calendarId: string,
+    calendarName: string,
+  ): Promise<void> {
+    const prof = await this.prisma.professional.findUnique({
+      where: { id: professionalId },
+    });
     if (!prof) throw new NotFoundException('Profissional não encontrado');
     const meta = (prof.metadata ?? {}) as ProfessionalMeta;
     // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
     await this.prisma.professional.update({
       where: { id: professionalId },
       data: {
-        metadata: JSON.parse(JSON.stringify({
-          ...meta,
-          googleCalendar: { ...(meta.googleCalendar ?? {}), calendarId, calendarName },
-          googleCalendarId: calendarId,
-        })),
+        metadata: JSON.parse(
+          JSON.stringify({
+            ...meta,
+            googleCalendar: {
+              ...(meta.googleCalendar ?? {}),
+              calendarId,
+              calendarName,
+            },
+            googleCalendarId: calendarId,
+          }),
+        ),
       },
     });
   }
 
   async getProfessionalCalendarStatus(professionalId: string) {
-    const prof = await this.prisma.professional.findUnique({ where: { id: professionalId } });
+    const prof = await this.prisma.professional.findUnique({
+      where: { id: professionalId },
+    });
     const meta = (prof?.metadata ?? {}) as ProfessionalMeta;
     const gc = meta.googleCalendar ?? {};
     const disconnected = !!gc.disconnectedAt;
@@ -233,7 +342,9 @@ export class CalendarService {
   }
 
   async disconnectProfessionalGoogle(professionalId: string): Promise<void> {
-    const prof = await this.prisma.professional.findUnique({ where: { id: professionalId } });
+    const prof = await this.prisma.professional.findUnique({
+      where: { id: professionalId },
+    });
     if (!prof) throw new NotFoundException('Profissional não encontrado');
     const meta = (prof.metadata ?? {}) as ProfessionalMeta;
     const { googleCalendar: _gc, googleCalendarId: _gci, ...rest } = meta;
@@ -252,25 +363,64 @@ export class CalendarService {
   async getGoogleTokensFor(
     tenantId: string,
     professionalId?: string,
-  ): Promise<{ accessToken: string; refreshToken: string; calendarId: string }> {
+  ): Promise<{
+    accessToken: string;
+    refreshToken: string;
+    calendarId: string;
+  }> {
     if (professionalId) {
-      const prof = await this.prisma.professional.findUnique({ where: { id: professionalId } });
+      const prof = await this.prisma.professional.findFirst({
+        where: { id: professionalId, tenantId },
+      });
+      if (!prof) {
+        throw new NotFoundException('Profissional não encontrado');
+      }
       const meta = (prof?.metadata ?? {}) as ProfessionalMeta;
       const gc = meta.googleCalendar;
       if (gc?.accessToken && gc?.refreshToken && gc?.calendarId) {
-        const refreshed = await this.google.refreshIfNeeded(gc.accessToken, gc.refreshToken, gc.tokenExpiry ?? 0);
+        const refreshed = await this.google.refreshIfNeeded(
+          gc.accessToken,
+          gc.refreshToken,
+          gc.tokenExpiry ?? 0,
+        );
         if (refreshed.status === 'refreshed') {
           await this.prisma.professional.update({
             where: { id: professionalId },
-            data: { metadata: JSON.parse(JSON.stringify({ ...meta, googleCalendar: { ...gc, accessToken: refreshed.accessToken, tokenExpiry: refreshed.expiry } })) },
+            data: {
+              metadata: JSON.parse(
+                JSON.stringify({
+                  ...meta,
+                  googleCalendar: {
+                    ...gc,
+                    accessToken: refreshed.accessToken,
+                    tokenExpiry: refreshed.expiry,
+                  },
+                }),
+              ),
+            },
           });
-          return { accessToken: refreshed.accessToken, refreshToken: gc.refreshToken, calendarId: gc.calendarId };
+          return {
+            accessToken: refreshed.accessToken,
+            refreshToken: gc.refreshToken,
+            calendarId: gc.calendarId,
+          };
         }
         if (refreshed.status === 'failed') {
-          await this.stampProfessionalDisconnected(professionalId, meta, gc, refreshed.error);
-          throw new Error(`Google Calendar do profissional ${professionalId} desconectado — reconecte a conta.`);
+          await this.stampProfessionalDisconnected(
+            professionalId,
+            meta,
+            gc,
+            refreshed.error,
+          );
+          throw new CalendarConfigurationError(
+            `Google Calendar do profissional ${professionalId} desconectado — reconecte a conta.`,
+          );
         }
-        return { accessToken: gc.accessToken, refreshToken: gc.refreshToken, calendarId: gc.calendarId };
+        return {
+          accessToken: gc.accessToken,
+          refreshToken: gc.refreshToken,
+          calendarId: gc.calendarId,
+        };
       }
     }
     // Fall back to tenant-level tokens
@@ -284,10 +434,16 @@ export class CalendarService {
     gc: GoogleCalendarConfig,
     reason: string,
   ): Promise<void> {
-    this.logger.warn(`Stamping tenant ${tenantId} GCal as disconnected: ${reason}`);
+    this.logger.warn(
+      `Stamping tenant ${tenantId} GCal as disconnected: ${reason}`,
+    );
     await this.saveMeta(tenantId, {
       ...meta,
-      googleCalendar: { ...gc, disconnectedAt: new Date().toISOString(), disconnectedReason: 'refresh_failed' },
+      googleCalendar: {
+        ...gc,
+        disconnectedAt: new Date().toISOString(),
+        disconnectedReason: 'refresh_failed',
+      },
     });
   }
 
@@ -298,14 +454,22 @@ export class CalendarService {
     gc: GoogleCalendarConfig,
     reason: string,
   ): Promise<void> {
-    this.logger.warn(`Stamping professional ${professionalId} GCal as disconnected: ${reason}`);
+    this.logger.warn(
+      `Stamping professional ${professionalId} GCal as disconnected: ${reason}`,
+    );
     await this.prisma.professional.update({
       where: { id: professionalId },
       data: {
-        metadata: JSON.parse(JSON.stringify({
-          ...meta,
-          googleCalendar: { ...gc, disconnectedAt: new Date().toISOString(), disconnectedReason: 'refresh_failed' },
-        })),
+        metadata: JSON.parse(
+          JSON.stringify({
+            ...meta,
+            googleCalendar: {
+              ...gc,
+              disconnectedAt: new Date().toISOString(),
+              disconnectedReason: 'refresh_failed',
+            },
+          }),
+        ),
       },
     });
   }
@@ -316,22 +480,33 @@ export class CalendarService {
    * Used by the bot to refuse offering/confirming slots with a doctor whose
    * calendar can't be safely consulted.
    */
-  async isProfessionalCalendarDisconnected(professionalId: string): Promise<boolean> {
-    const prof = await this.prisma.professional.findUnique({ where: { id: professionalId } });
+  async isProfessionalCalendarDisconnected(
+    professionalId: string,
+  ): Promise<boolean> {
+    const prof = await this.prisma.professional.findUnique({
+      where: { id: professionalId },
+    });
     const meta = (prof?.metadata ?? {}) as ProfessionalMeta;
     const gc = meta.googleCalendar;
     return !!(gc?.accessToken && gc?.disconnectedAt);
   }
 
   /** Set a per-doctor Google Calendar ID (when sharing tenant account) */
-  async setProfessionalCalendar(professionalId: string, googleCalendarId: string): Promise<void> {
-    const prof = await this.prisma.professional.findUnique({ where: { id: professionalId } });
+  async setProfessionalCalendar(
+    professionalId: string,
+    googleCalendarId: string,
+  ): Promise<void> {
+    const prof = await this.prisma.professional.findUnique({
+      where: { id: professionalId },
+    });
     if (!prof) throw new NotFoundException('Profissional não encontrado');
     const meta = (prof.metadata ?? {}) as Record<string, unknown>;
     // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
     await this.prisma.professional.update({
       where: { id: professionalId },
-      data: { metadata: JSON.parse(JSON.stringify({ ...meta, googleCalendarId })) },
+      data: {
+        metadata: JSON.parse(JSON.stringify({ ...meta, googleCalendarId })),
+      },
     });
   }
 
@@ -340,8 +515,17 @@ export class CalendarService {
     return meta.calendarProvider ?? 'internal';
   }
 
-  async professionalHasGoogleCalendar(professionalId: string): Promise<boolean> {
-    const prof = await this.prisma.professional.findUnique({ where: { id: professionalId } });
+  async professionalHasGoogleCalendar(
+    professionalId: string,
+    tenantId?: string,
+  ): Promise<boolean> {
+    const prof = tenantId
+      ? await this.prisma.professional.findFirst({
+          where: { id: professionalId, tenantId },
+        })
+      : await this.prisma.professional.findUnique({
+          where: { id: professionalId },
+        });
     const meta = (prof?.metadata ?? {}) as ProfessionalMeta;
     const gc = meta.googleCalendar;
     // A disconnected calendar still has tokens in metadata (so the operator can see
@@ -352,14 +536,27 @@ export class CalendarService {
     return !!(gc?.accessToken && gc?.refreshToken && gc?.calendarId);
   }
 
-  async getAvailableSlots(tenantId: string, date: string, durationMins = 30): Promise<string[]> {
+  async getAvailableSlots(
+    tenantId: string,
+    date: string,
+    durationMins = 30,
+  ): Promise<string[]> {
     const provider = await this.getProvider(tenantId);
     if (provider === 'google') {
       try {
-        const { accessToken, refreshToken, calendarId } = await this.getGoogleTokens(tenantId);
-        return await this.google.getAvailableSlots(accessToken, refreshToken, calendarId, date, durationMins);
+        const { accessToken, refreshToken, calendarId } =
+          await this.getGoogleTokens(tenantId);
+        return await this.google.getAvailableSlots(
+          accessToken,
+          refreshToken,
+          calendarId,
+          date,
+          durationMins,
+        );
       } catch (err) {
-        this.logger.warn(`Google Calendar slots failed, falling back to internal: ${String(err)}`);
+        this.logger.warn(
+          `Google Calendar slots failed, falling back to internal: ${String(err)}`,
+        );
       }
     }
     return []; // internal handled by EventsService directly
@@ -367,8 +564,14 @@ export class CalendarService {
 
   /** True when SOME Google Calendar is configured (tenant or per-doctor) and the
    *  caller is expected to mirror writes. */
-  async shouldMirrorToGoogle(tenantId: string, professionalId?: string): Promise<boolean> {
-    if (professionalId && (await this.professionalHasGoogleCalendar(professionalId))) {
+  async shouldMirrorToGoogle(
+    tenantId: string,
+    professionalId?: string,
+  ): Promise<boolean> {
+    if (
+      professionalId &&
+      (await this.professionalHasGoogleCalendar(professionalId, tenantId))
+    ) {
       return true;
     }
     return (await this.getProvider(tenantId)) === 'google';
@@ -376,40 +579,90 @@ export class CalendarService {
 
   async createGoogleEvent(
     tenantId: string,
-    event: { title: string; startsAt: string; durationMins?: number; contactName?: string },
+    event: {
+      title: string;
+      startsAt: string;
+      durationMins?: number;
+      contactName?: string;
+      externalId?: string;
+    },
     professionalId?: string,
   ): Promise<{ googleEventId: string; htmlLink: string }> {
     try {
-      const { accessToken, refreshToken, calendarId } = await this.getGoogleTokensFor(tenantId, professionalId);
-      return await this.google.createEvent(accessToken, refreshToken, calendarId, event);
+      const { accessToken, refreshToken, calendarId } =
+        await this.getGoogleTokensFor(tenantId, professionalId);
+      return await this.google.createEvent(
+        accessToken,
+        refreshToken,
+        calendarId,
+        event,
+      );
     } catch (err) {
-      this.logger.error(`Google Calendar create failed: ${String(err)}`);
-      throw new GoogleCalendarSyncError('create', String(err));
+      const status = providerStatus(err);
+      const summary = safeErrorSummary(err);
+      this.logger.error(`Google Calendar create failed (${summary})`);
+      throw new GoogleCalendarSyncError(
+        'create',
+        `Google Calendar create failed (${summary})`,
+        status,
+        providerRetryable(err, status),
+      );
     }
   }
 
   async updateGoogleEvent(
     tenantId: string,
     googleEventId: string,
-    patch: { title?: string; startsAt?: string },
+    patch: { title?: string; startsAt?: string; durationMins?: number },
     professionalId?: string,
   ): Promise<void> {
     try {
-      const { accessToken, refreshToken, calendarId } = await this.getGoogleTokensFor(tenantId, professionalId);
-      await this.google.updateEvent(accessToken, refreshToken, calendarId, googleEventId, patch);
+      const { accessToken, refreshToken, calendarId } =
+        await this.getGoogleTokensFor(tenantId, professionalId);
+      await this.google.updateEvent(
+        accessToken,
+        refreshToken,
+        calendarId,
+        googleEventId,
+        patch,
+      );
     } catch (err) {
-      this.logger.error(`Google Calendar update failed: ${String(err)}`);
-      throw new GoogleCalendarSyncError('update', String(err));
+      const status = providerStatus(err);
+      const summary = safeErrorSummary(err);
+      this.logger.error(`Google Calendar update failed (${summary})`);
+      throw new GoogleCalendarSyncError(
+        'update',
+        `Google Calendar update failed (${summary})`,
+        status,
+        providerRetryable(err, status),
+      );
     }
   }
 
-  async deleteGoogleEvent(tenantId: string, googleEventId: string, professionalId?: string): Promise<void> {
+  async deleteGoogleEvent(
+    tenantId: string,
+    googleEventId: string,
+    professionalId?: string,
+  ): Promise<void> {
     try {
-      const { accessToken, refreshToken, calendarId } = await this.getGoogleTokensFor(tenantId, professionalId);
-      await this.google.deleteEvent(accessToken, refreshToken, calendarId, googleEventId);
+      const { accessToken, refreshToken, calendarId } =
+        await this.getGoogleTokensFor(tenantId, professionalId);
+      await this.google.deleteEvent(
+        accessToken,
+        refreshToken,
+        calendarId,
+        googleEventId,
+      );
     } catch (err) {
-      this.logger.error(`Google Calendar delete failed: ${String(err)}`);
-      throw new GoogleCalendarSyncError('delete', String(err));
+      const status = providerStatus(err);
+      const summary = safeErrorSummary(err);
+      this.logger.error(`Google Calendar delete failed (${summary})`);
+      throw new GoogleCalendarSyncError(
+        'delete',
+        `Google Calendar delete failed (${summary})`,
+        status,
+        providerRetryable(err, status),
+      );
     }
   }
 
@@ -423,21 +676,85 @@ export class CalendarService {
     googleEventId: string,
     professionalId?: string,
   ): Promise<{ startsAt: string; status: string } | null> {
-    const { accessToken, refreshToken, calendarId } = await this.getGoogleTokensFor(tenantId, professionalId);
-    return this.google.getEvent(accessToken, refreshToken, calendarId, googleEventId);
+    const { accessToken, refreshToken, calendarId } =
+      await this.getGoogleTokensFor(tenantId, professionalId);
+    return this.google.getEvent(
+      accessToken,
+      refreshToken,
+      calendarId,
+      googleEventId,
+    );
   }
 
-  async getAvailableSlotsFor(tenantId: string, date: string, durationMins = 30, professionalId?: string): Promise<string[]> {
+  async getAvailableSlotsFor(
+    tenantId: string,
+    date: string,
+    durationMins = 30,
+    professionalId?: string,
+  ): Promise<string[]> {
     const provider = await this.getProvider(tenantId);
-    const profHasGoogle = professionalId ? await this.professionalHasGoogleCalendar(professionalId) : false;
+    const profHasGoogle = professionalId
+      ? await this.professionalHasGoogleCalendar(professionalId, tenantId)
+      : false;
     if (provider === 'google' || profHasGoogle) {
       try {
-        const { accessToken, refreshToken, calendarId } = await this.getGoogleTokensFor(tenantId, professionalId);
-        return await this.google.getAvailableSlots(accessToken, refreshToken, calendarId, date, durationMins);
+        const { accessToken, refreshToken, calendarId } =
+          await this.getGoogleTokensFor(tenantId, professionalId);
+        return await this.google.getAvailableSlots(
+          accessToken,
+          refreshToken,
+          calendarId,
+          date,
+          durationMins,
+        );
       } catch (err) {
-        this.logger.warn(`Google Calendar slots failed, falling back to internal: ${String(err)}`);
+        const status = providerStatus(err);
+        const summary = safeErrorSummary(err);
+        this.logger.warn(`Google Calendar slots failed closed (${summary})`);
+        throw new GoogleCalendarSyncError(
+          'read',
+          `Google Calendar availability failed (${summary})`,
+          status,
+          providerRetryable(err, status),
+        );
       }
     }
     return [];
   }
+}
+
+function providerStatus(error: unknown): number | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  const value = error as {
+    statusCode?: unknown;
+    status?: unknown;
+    code?: unknown;
+    response?: { status?: unknown };
+    getStatus?: () => unknown;
+  };
+  if (typeof value.statusCode === 'number') return value.statusCode;
+  if (typeof value.status === 'number') return value.status;
+  if (typeof value.code === 'number') return value.code;
+  if (typeof value.response?.status === 'number') return value.response.status;
+  if (typeof value.getStatus === 'function') {
+    const status = value.getStatus();
+    if (typeof status === 'number') return status;
+  }
+  return undefined;
+}
+
+function providerRetryable(
+  error: unknown,
+  status: number | undefined,
+): boolean {
+  if (
+    error &&
+    typeof error === 'object' &&
+    typeof (error as { retryable?: unknown }).retryable === 'boolean'
+  ) {
+    return (error as { retryable: boolean }).retryable;
+  }
+  return (
+    status === undefined || status === 408 || status === 429 || status >= 500
+  );
 }

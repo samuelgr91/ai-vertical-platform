@@ -3,6 +3,7 @@ generator client {
   output       = "../src/generated/prisma"
   moduleFormat = "cjs"
 }
+
 datasource db {
   provider = "postgresql"
 }
@@ -103,6 +104,45 @@ enum OutboundDeliveryStatus {
   FAILED
 }
 
+// Point 12 — explicit consistency state between PostgreSQL and Google
+// Calendar. PostgreSQL remains authoritative for slot occupancy while the
+// durable outbox converges the external mirror.
+enum CalendarSyncStatus {
+  NOT_REQUIRED
+  PENDING
+  RETRY_PENDING
+  SYNCED
+  CONFLICT
+  FAILED
+}
+
+enum CalendarCommandOperation {
+  CREATE
+  UPDATE
+  DELETE
+}
+
+enum CalendarOutboxStatus {
+  PENDING
+  PROCESSING
+  RETRY
+  COMPLETED
+  CONFLICT
+  FAILED
+}
+
+enum CalendarConflictType {
+  REMOTE_MISSING
+  REMOTE_TIME_CHANGED
+  SLOT_COLLISION
+  REMOTE_STATUS_MISMATCH
+}
+
+enum CalendarConflictStatus {
+  OPEN
+  RESOLVED
+}
+
 enum ApprovalStatus {
   PENDING
   APPROVED
@@ -120,26 +160,28 @@ model Tenant {
   planExpiresAt DateTime?
   metadata      Json?
 
-  users           User[]
-  roles           Role[]
-  permissions     Permission[]
-  contacts        Contact[]
-  professionals   Professional[]
-  cases           CaseRecord[]
-  events          Event[]
-  documents       Document[]
-  conversations   Conversation[]
-  agents          Agent[]
-  approvals       Approval[]
-  auditLogs       AuditLog[]
-  observabilityEvents AgentObservabilityEvent[]
-  notifications   Notification[]
-  tenantAgents    TenantAgent[]
-  waitlistEntries Waitlist[]
-  studentProfiles StudentProfile[]
-  studioProjects  StudioProject[]
+  users                   User[]
+  roles                   Role[]
+  permissions             Permission[]
+  contacts                Contact[]
+  professionals           Professional[]
+  cases                   CaseRecord[]
+  events                  Event[]
+  documents               Document[]
+  conversations           Conversation[]
+  agents                  Agent[]
+  approvals               Approval[]
+  auditLogs               AuditLog[]
+  observabilityEvents     AgentObservabilityEvent[]
+  notifications           Notification[]
+  tenantAgents            TenantAgent[]
+  waitlistEntries         Waitlist[]
+  studentProfiles         StudentProfile[]
+  studioProjects          StudioProject[]
   conversationAgentStates ConversationAgentState[]
   agentStateMutations     ConversationAgentStateMutation[]
+  calendarOutboxCommands  CalendarOutboxCommand[]
+  calendarSyncConflicts   CalendarSyncConflict[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -155,10 +197,10 @@ model User {
   passwordHash String?
   status       UserStatus @default(ACTIVE)
 
-  tenant     Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  roles      UserRole[]
-  auditLogs  AuditLog[]
-  messages   Message[]
+  tenant    Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  roles     UserRole[]
+  auditLogs AuditLog[]
+  messages  Message[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -169,8 +211,8 @@ model User {
 }
 
 model Role {
-  id          String @id @default(uuid()) @db.Uuid
-  tenantId    String @db.Uuid
+  id          String  @id @default(uuid()) @db.Uuid
+  tenantId    String  @db.Uuid
   name        String
   description String?
 
@@ -187,8 +229,8 @@ model Role {
 }
 
 model Permission {
-  id          String @id @default(uuid()) @db.Uuid
-  tenantId    String @db.Uuid
+  id          String  @id @default(uuid()) @db.Uuid
+  tenantId    String  @db.Uuid
   key         String
   description String?
 
@@ -238,7 +280,7 @@ model Contact {
   documentNumber String?
   metadata       Json?
 
-  tenant          Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenant          Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   cases           CaseRecord[]
   events          Event[]
   documents       Document[]
@@ -311,8 +353,8 @@ model CaseRecord {
   status    String  @default("open")
   metadata  Json?
 
-  tenant    Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  contact   Contact?  @relation(fields: [contactId], references: [id], onDelete: SetNull)
+  tenant    Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  contact   Contact?   @relation(fields: [contactId], references: [id], onDelete: SetNull)
   events    Event[]
   documents Document[]
 
@@ -340,17 +382,94 @@ model Event {
   reservedUntil  DateTime?
   metadata       Json?
 
-  tenant       Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  contact      Contact?      @relation(fields: [contactId], references: [id], onDelete: SetNull)
-  caseRecord   CaseRecord?   @relation(fields: [caseId], references: [id], onDelete: SetNull)
-  professional Professional? @relation(fields: [professionalId], references: [id], onDelete: SetNull)
+  // Point 12 — monotonic mirror generation. A domain mutation that must reach
+  // Google increments calendarSyncVersion and creates the matching outbox row
+  // in the same transaction. calendarSyncedVersion advances only after the
+  // idempotent external command succeeds.
+  calendarSyncStatus    CalendarSyncStatus @default(NOT_REQUIRED)
+  calendarSyncVersion   Int                @default(0)
+  calendarSyncedVersion Int                @default(0)
+  calendarEventId       String?            @db.VarChar(1024)
+  calendarEventLink     String?            @db.VarChar(2048)
+  calendarLastSyncedAt  DateTime?
+  calendarLastCheckedAt DateTime?
+
+  tenant                 Tenant                  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  contact                Contact?                @relation(fields: [contactId], references: [id], onDelete: SetNull)
+  caseRecord             CaseRecord?             @relation(fields: [caseId], references: [id], onDelete: SetNull)
+  professional           Professional?           @relation(fields: [professionalId], references: [id], onDelete: SetNull)
+  calendarOutboxCommands CalendarOutboxCommand[]
+  calendarSyncConflicts  CalendarSyncConflict[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@index([tenantId])
   @@index([tenantId, startsAt])
+  @@index([tenantId, calendarSyncStatus])
+  @@index([calendarSyncStatus, calendarLastCheckedAt])
   @@map("events")
+}
+
+// Point 12 — durable transactional outbox for Google Calendar commands.
+// The payload is intentionally not duplicated here: the processor reloads the
+// tenant-scoped Event from PostgreSQL. One aggregateVersion maps to exactly
+// one external mutation and its deterministic idempotency key.
+model CalendarOutboxCommand {
+  id               String                   @id @default(uuid()) @db.Uuid
+  tenantId         String                   @db.Uuid
+  eventId          String                   @db.Uuid
+  operation        CalendarCommandOperation
+  aggregateVersion Int
+  idempotencyKey   String                   @db.VarChar(200)
+  status           CalendarOutboxStatus     @default(PENDING)
+  attemptCount     Int                      @default(0)
+  availableAt      DateTime                 @default(now())
+  claimedAt        DateTime?
+  leaseExpiresAt   DateTime?
+  claimedBy        String?                  @db.VarChar(100)
+  completedAt      DateTime?
+  lastErrorCode    String?                  @db.VarChar(64)
+  lastErrorMessage String?                  @db.VarChar(256)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  event  Event  @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([tenantId, eventId, aggregateVersion], map: "calendar_outbox_event_version")
+  @@unique([tenantId, idempotencyKey], map: "calendar_outbox_tenant_key")
+  @@index([status, availableAt])
+  @@index([eventId, status, aggregateVersion])
+  @@index([tenantId, status])
+  @@map("calendar_outbox_commands")
+}
+
+// Point 12 — safe, tenant-scoped audit of manual Calendar divergence.
+// Fingerprints collapse repeated observations of the same divergence without
+// storing patient text, OAuth tokens or provider payloads.
+model CalendarSyncConflict {
+  id              String                 @id @default(uuid()) @db.Uuid
+  tenantId        String                 @db.Uuid
+  eventId         String                 @db.Uuid
+  type            CalendarConflictType
+  fingerprint     String                 @db.VarChar(64)
+  status          CalendarConflictStatus @default(OPEN)
+  localStartsAt   DateTime?
+  remoteStartsAt  DateTime?
+  details         Json?
+  firstDetectedAt DateTime               @default(now())
+  lastDetectedAt  DateTime               @default(now())
+  resolvedAt      DateTime?
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  event  Event  @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, eventId, fingerprint], map: "calendar_conflicts_fingerprint")
+  @@index([tenantId, status, lastDetectedAt])
+  @@index([eventId, status])
+  @@map("calendar_sync_conflicts")
 }
 
 model Document {
@@ -390,18 +509,18 @@ model Document {
 }
 
 model DocumentChunk {
-  id              String @id @default(uuid()) @db.Uuid
-  tenantId        String @db.Uuid
-  documentId      String @db.Uuid
-  documentVersion Int    @default(1)
-  chunkIndex      Int    @default(0)
+  id              String                       @id @default(uuid()) @db.Uuid
+  tenantId        String                       @db.Uuid
+  documentId      String                       @db.Uuid
+  documentVersion Int                          @default(1)
+  chunkIndex      Int                          @default(0)
   content         String
-  contentHash     String? @db.VarChar(64)
-  embeddingModel  String @default("text-embedding-3-small") @db.VarChar(100)
-  chunkingVersion String @default("semantic-512-v2") @db.VarChar(32)
+  contentHash     String?                      @db.VarChar(64)
+  embeddingModel  String                       @default("text-embedding-3-small") @db.VarChar(100)
+  chunkingVersion String                       @default("semantic-512-v2") @db.VarChar(32)
   metadata        Json?
   /// pgvector embedding — managed via raw SQL, not Prisma migrations
-  embedding    Unsupported("vector(1536)")?
+  embedding       Unsupported("vector(1536)")?
 
   document Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
 
@@ -428,8 +547,8 @@ model Conversation {
   needsHandoff  Boolean @default(false)
   handoffReason String?
 
-  tenant     Tenant                  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  contact    Contact?                @relation(fields: [contactId], references: [id], onDelete: SetNull)
+  tenant              Tenant                           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  contact             Contact?                         @relation(fields: [contactId], references: [id], onDelete: SetNull)
   messages            Message[]
   agentState          ConversationAgentState?
   agentStateMutations ConversationAgentStateMutation[]
@@ -472,22 +591,22 @@ model Conversation {
 // create restart at 1 would resurrect stale expectedVersion values (the ABA
 // problem). Only the conversation cascade removes it.
 model ConversationAgentState {
-  conversationId String   @id @db.Uuid
-  tenantId       String   @db.Uuid
+  conversationId String @id @db.Uuid
+  tenantId       String @db.Uuid
 
   // Pending-action layer (Point 1).
-  pendingAction  Json?
-  expiresAt      DateTime?
+  pendingAction Json?
+  expiresAt     DateTime?
 
   // Incomplete-flow layer (Point 2). flow/step values are validated at the
   // application boundary (see UpsertAgentStateDto) — kept as plain strings so
   // adding a new flow does not require a migration.
-  flow           String?   @db.VarChar(32)
-  step           String?   @db.VarChar(48)
-  context        Json?
-  flowExpiresAt  DateTime?
+  flow          String?   @db.VarChar(32)
+  step          String?   @db.VarChar(48)
+  context       Json?
+  flowExpiresAt DateTime?
 
-  version        Int      @default(1)
+  version Int @default(1)
 
   conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
   tenant       Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
@@ -549,14 +668,14 @@ model ConversationAgentStateMutation {
 }
 
 model Message {
-  id              String            @id @default(uuid()) @db.Uuid
-  conversationId  String            @db.Uuid
-  userId          String?           @db.Uuid
-  senderType      MessageSenderType
-  content         String
+  id             String            @id @default(uuid()) @db.Uuid
+  conversationId String            @db.Uuid
+  userId         String?           @db.Uuid
+  senderType     MessageSenderType
+  content        String
   // Provider-side message id (Meta/Z-API). Unique → webhook redelivery is a no-op.
-  externalId      String?           @unique
-  metadata        Json?
+  externalId     String?           @unique
+  metadata       Json?
 
   // Point 9 — durable, content-free correlation. A webhook redelivery reuses
   // these values from the original Message instead of opening a second trace.
@@ -588,8 +707,8 @@ model Message {
   conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
   user         User?        @relation(fields: [userId], references: [id], onDelete: SetNull)
 
-  processingAttempts MessageProcessingAttempt[]
-  outboundDeliveries OutboundMessageDelivery[]
+  processingAttempts  MessageProcessingAttempt[]
+  outboundDeliveries  OutboundMessageDelivery[]
   observabilityEvents AgentObservabilityEvent[]
 
   createdAt DateTime @default(now())
@@ -607,15 +726,15 @@ model Message {
 // payloads, tokens, phone numbers and clinical data remain in their
 // authoritative stores and are never copied here.
 model AgentObservabilityEvent {
-  id             String @id @default(uuid()) @db.Uuid
-  tenantId       String @db.Uuid
+  id             String  @id @default(uuid()) @db.Uuid
+  tenantId       String  @db.Uuid
   conversationId String? @db.Uuid
   messageId      String? @db.Uuid
 
-  correlationId String @db.VarChar(64)
+  correlationId String  @db.VarChar(64)
   requestId     String? @db.VarChar(64)
   jobId         String? @db.VarChar(200)
-  traceId       String @db.VarChar(32)
+  traceId       String  @db.VarChar(32)
 
   eventCode  String          @db.VarChar(64)
   stage      String          @db.VarChar(48)
@@ -779,18 +898,18 @@ model SharedDocument {
 }
 
 model SharedDocumentChunk {
-  id              String @id @default(uuid()) @db.Uuid
-  documentId      String @db.Uuid
-  documentVersion Int    @default(1)
-  chunkIndex      Int    @default(0)
+  id              String                       @id @default(uuid()) @db.Uuid
+  documentId      String                       @db.Uuid
+  documentVersion Int                          @default(1)
+  chunkIndex      Int                          @default(0)
   pageNumber      Int?
   content         String
-  contentHash     String? @db.VarChar(64)
-  embeddingModel  String @default("text-embedding-3-small") @db.VarChar(100)
-  chunkingVersion String @default("semantic-512-v2") @db.VarChar(32)
+  contentHash     String?                      @db.VarChar(64)
+  embeddingModel  String                       @default("text-embedding-3-small") @db.VarChar(100)
+  chunkingVersion String                       @default("semantic-512-v2") @db.VarChar(32)
   metadata        Json?
   /// pgvector embedding — managed via raw SQL
-  embedding  Unsupported("vector(1536)")?
+  embedding       Unsupported("vector(1536)")?
 
   document SharedDocument @relation(fields: [documentId], references: [id], onDelete: Cascade)
 
@@ -802,12 +921,12 @@ model SharedDocumentChunk {
 }
 
 model AgentRun {
-  id             String  @id @default(uuid()) @db.Uuid
-  agentId        String  @db.Uuid
-  conversationId String? @db.Uuid
+  id             String   @id @default(uuid()) @db.Uuid
+  agentId        String   @db.Uuid
+  conversationId String?  @db.Uuid
   input          Json?
   output         Json?
-  status         String  @default("created")
+  status         String   @default("created")
   model          String?
   tokensUsed     Int?
   cost           Decimal?
@@ -825,12 +944,12 @@ model AgentRun {
 }
 
 model ToolCall {
-  id        String @id @default(uuid()) @db.Uuid
+  id         String @id @default(uuid()) @db.Uuid
   agentRunId String @db.Uuid
-  toolName  String
-  input     Json?
-  output    Json?
-  status    String @default("created")
+  toolName   String
+  input      Json?
+  output     Json?
+  status     String @default("created")
 
   agentRun AgentRun @relation(fields: [agentRunId], references: [id], onDelete: Cascade)
 
@@ -861,8 +980,8 @@ model Approval {
 }
 
 model AuditLog {
-  id           String @id @default(uuid()) @db.Uuid
-  tenantId     String @db.Uuid
+  id           String  @id @default(uuid()) @db.Uuid
+  tenantId     String  @db.Uuid
   userId       String? @db.Uuid
   action       String
   resourceType String?
@@ -920,19 +1039,19 @@ model Waitlist {
 }
 
 model StudioProject {
-  id            String  @id @default(uuid()) @db.Uuid
-  tenantId      String  @db.Uuid
-  contactId     String? @db.Uuid
-  title         String
-  sourceType    String  @default("file") // "file" | "youtube"
-  sourceRef     String? // original filename or YouTube URL
-  videoUrl      String? // ai-service URL (may be ephemeral for uploads)
-  durationSec   Float?
-  trimStartSec  Float?
-  trimEndSec    Float?
-  segments      Json    // array of { index, start, end, text, bot_reply }
-  styleConfig   Json?   // { previewMode, overlayPos, overlayTint, overlayText, overlayOpacity, subtitlePos, subtitleTint, subtitleText, subtitleOpacity, showSubtitles }
-  metadata      Json?
+  id           String  @id @default(uuid()) @db.Uuid
+  tenantId     String  @db.Uuid
+  contactId    String? @db.Uuid
+  title        String
+  sourceType   String  @default("file") // "file" | "youtube"
+  sourceRef    String? // original filename or YouTube URL
+  videoUrl     String? // ai-service URL (may be ephemeral for uploads)
+  durationSec  Float?
+  trimStartSec Float?
+  trimEndSec   Float?
+  segments     Json // array of { index, start, end, text, bot_reply }
+  styleConfig  Json? // { previewMode, overlayPos, overlayTint, overlayText, overlayOpacity, subtitlePos, subtitleTint, subtitleText, subtitleOpacity, showSubtitles }
+  metadata     Json?
 
   tenant  Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   contact Contact? @relation(fields: [contactId], references: [id], onDelete: SetNull)

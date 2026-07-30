@@ -74,12 +74,12 @@ jobs:
       - name: Jest (unit)
         run: pnpm --filter api test
 
-  # Points 3–11 cannot be proven with mocks alone, so this job runs the
+  # Points 3–12 cannot be proven with mocks alone, so this job runs the
   # integration suite against REAL PostgreSQL and REAL Redis. No external
   # service is contacted: the LLM, Google Calendar and WhatsApp are never
   # involved, and no real credential exists in this file.
   concurrency-integration:
-    name: Points 3–11 — state, queue, security, trace and governed RAG
+    name: Points 3–12 — state, queue, security, RAG and calendar consistency
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -126,6 +126,15 @@ jobs:
       READINESS_TIMEOUT_MS: "2000"
       OBSERVABILITY_EVENT_RETENTION_DAYS: "30"
       OBSERVABILITY_RETENTION_INTERVAL_MS: "3600000"
+      # Point 12 — fast deterministic polling for the real-PostgreSQL outbox
+      # tests. Google Calendar itself is replaced by an in-process fake.
+      CALENDAR_OUTBOX_POLL_MS: "100"
+      CALENDAR_OUTBOX_BATCH_SIZE: "10"
+      CALENDAR_OUTBOX_LEASE_MS: "1000"
+      CALENDAR_OUTBOX_MAX_ATTEMPTS: "3"
+      CALENDAR_RECONCILIATION_INTERVAL_MS: "1000"
+      CALENDAR_RECONCILIATION_BATCH_SIZE: "25"
+      CALENDAR_RECONCILIATION_STALE_MS: "1000"
     steps:
       - uses: actions/checkout@v4
 
@@ -156,9 +165,10 @@ jobs:
       - name: Build (API + worker entrypoints)
         run: pnpm --filter api build
 
-      - name: Integration tests (locking, queue, recovery, security and trace continuity)
+      - name: Integration tests (locking, queue, recovery, security, trace and calendar outbox)
         # Also covers Point 5 attempt history, retry/backoff, response/output
-        # idempotency, orphan recovery and terminal fallback.
+        # idempotency, orphan recovery, terminal fallback and Point 12 crash /
+        # replay / reconciliation behavior against real PostgreSQL.
         run: pnpm --filter api test:integration
 
       - name: Install AI dependencies for real pgvector integration

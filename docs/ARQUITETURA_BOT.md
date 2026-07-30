@@ -14,7 +14,7 @@
 | **Banco**        | —           | Postgres 16 + pgvector                  | Relacional + busca vetorial no mesmo motor (sem precisar de Pinecone/Qdrant)                |
 | **Mensageria**   | —           | Redis 7                                 | Dedup, idempotência                                                                         |
 | **Canal**        | —           | WhatsApp Cloud API (Meta)               | Webhook HTTP entra na API                                                                   |
-| **Calendário**   | —           | Google Calendar API                     | Fonte de verdade pros eventos confirmados                                                   |
+| **Calendário**   | —           | Google Calendar API                     | Espelho externo via outbox; PostgreSQL controla compromissos e disponibilidade              |
 | **Tunnel local** | —           | ngrok                                   | Expõe `localhost:3000` pra Meta conseguir mandar webhook                                    |
 
 **Por que dois backends?** A API TypeScript é a "porta da empresa" — auth, dados, integrações. O ai-service Python é uma **camada especialista** que só sabe rodar agentes. Eles falam HTTP entre si. Se amanhã trocar o ai-service por outro motor (ex: Anthropic, vLLM local), a API nem precisa saber.
@@ -228,7 +228,7 @@ vê o nome completo sem permitir que o modelo invente um profissional.
 2. **LLM só na borda.** Classificar (entrada) e gerar resposta de RAG (saída de RAG). Decisões de agendar, cancelar, escolher médico, escolher slot → Python puro.
 3. **Pydantic guarda o tipo.** `IntentResult` proíbe campos extras; saída inválida vira fallback `unknown` seguro e não chega a uma mutação.
 4. **Pre-reserva, não create otimista.** Antes de perguntar "posso confirmar?", reservamos o slot com TTL. Se o paciente sumir, o slot libera sozinho.
-5. **GCal é fonte de verdade pra confirmados.** Depois que o `Event` vira `scheduled` e espelha no Google, GCal ganha em qualquer conflito. Reconciliamos órfãos periodicamente.
+5. **PostgreSQL é a fonte de verdade dos horários.** Mudança de domínio e comando de Calendar são gravados juntos; o worker espelha com idempotência. Alteração manual só converge quando é segura, senão abre conflito sem liberar o slot local.
 6. **Tenant scope em toda query.** Sem exceção. Cada Prisma query e cada RAG search filtra por `tenant_id`.
 7. **Não invente.** Se o LLM não tem certeza, devolve confidence baixo → nó decide se pergunta de novo ou faz handoff.
 

@@ -1,11 +1,8 @@
-import { ServiceUnavailableException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { EventsService } from './events.service';
 import { PrismaService } from '../prisma/prisma.service';
-import {
-  CalendarService,
-  GoogleCalendarSyncError,
-} from '../calendar/calendar.service';
+import { CalendarService } from '../calendar/calendar.service';
+import { CalendarReconciliationService } from '../calendar-consistency/calendar-reconciliation.service';
 
 // Default schedule: 08:00–12:00 + 13:00–18:00 BRT (1h lunch break), 30-min steps.
 // = 11:00–15:00 UTC + 16:00–21:00 UTC. Total slots/day = 4*2 + 5*2 = 18.
@@ -62,12 +59,22 @@ function makeCalendarMock(
   return mock;
 }
 
-async function build(prisma: any, calendar: any): Promise<EventsService> {
+async function build(
+  prisma: any,
+  calendar: any,
+  reconciliation: any = {
+    reconcileTenantEvents: jest.fn().mockResolvedValue(undefined),
+  },
+): Promise<EventsService> {
   const moduleRef: TestingModule = await Test.createTestingModule({
     providers: [
       EventsService,
       { provide: PrismaService, useValue: prisma },
       { provide: CalendarService, useValue: calendar },
+      {
+        provide: CalendarReconciliationService,
+        useValue: reconciliation,
+      },
     ],
   }).compile();
   return moduleRef.get(EventsService);
@@ -178,12 +185,9 @@ describe('EventsService.getAvailableSlots', () => {
       ]);
     });
 
-    it('treats DB rows as orphans when GCal says the slot is free, auto-cancels them, and returns the slot as available', async () => {
-      // Real-world: a doctor deletes the event directly in the Google Calendar UI.
-      // The DB row stays 'scheduled' but GCal no longer holds it. GCal is the
-      // source of truth, so the slot must be returned as available — and we have
-      // to cancel the orphan row so the next reserve isn't blocked by the partial
-      // unique index on (tenant, professional, startsAt).
+    it('keeps a PostgreSQL booking blocked when GCal reports the slot free', async () => {
+      // A manual remote deletion is a reconciliation conflict. It must not
+      // silently release the authoritative local appointment.
       const prisma = makePrismaMock();
       prisma.event.findMany.mockResolvedValue([
         {
@@ -201,22 +205,8 @@ describe('EventsService.getAvailableSlots', () => {
       const svc = await build(prisma, calendar);
       const slots = await svc.getAvailableSlots(tenantId, '2026-07-16', proId);
 
-      expect(slots).toEqual([
-        '2026-07-16T11:00:00.000Z',
-        '2026-07-16T12:00:00.000Z',
-      ]);
-      expect(prisma.event.update).toHaveBeenCalledWith(
-        expect.objectContaining({
-          where: { id: 'orphan-1' },
-          data: expect.objectContaining({
-            status: 'cancelled',
-            metadata: expect.objectContaining({
-              googleEventId: 'g-deleted',
-              autoCancelledReason: 'gcal-deleted-externally',
-            }),
-          }),
-        }),
-      );
+      expect(slots).toEqual(['2026-07-16T11:00:00.000Z']);
+      expect(prisma.event.update).not.toHaveBeenCalled();
     });
 
     it('does NOT auto-cancel an active pre-reservation even if GCal lists the slot as free', async () => {
@@ -245,14 +235,16 @@ describe('EventsService.getAvailableSlots', () => {
       expect(prisma.event.update).not.toHaveBeenCalled();
     });
 
-    it('falls back to DB-only when GCal call throws', async () => {
+    it('fails closed when the connected GCal cannot be consulted', async () => {
       const calendar = makeCalendarMock({
         profHasGcal: true,
         gcalSlots: new Error('gcal down'),
       });
       const svc = await build(makePrismaMock(), calendar);
-      const slots = await svc.getAvailableSlots(tenantId, '2026-07-16', proId);
-      expect(slots).toHaveLength(SLOTS_PER_DAY_30M); // empty DB → all slots
+      await expect(
+        svc.getAvailableSlots(tenantId, '2026-07-16', proId),
+      ).rejects.toMatchObject({ status: 503 });
+      expect(calendar.getAvailableSlotsFor).toHaveBeenCalledTimes(1);
     });
 
     it('does NOT call GCal when professional has no GCal connection (silent disconnect safe)', async () => {
@@ -370,10 +362,7 @@ describe('EventsService.create — Google Calendar mirror', () => {
     jest.restoreAllMocks();
   });
 
-  function makeCreateMocks(opts: {
-    mirror: boolean;
-    createOutcome: 'ok' | 'sync-error';
-  }) {
+  function makeCreateMocks(opts: { mirror: boolean }) {
     const createdEvent = {
       id: 'ev-1',
       title: 'Consulta',
@@ -382,11 +371,15 @@ describe('EventsService.create — Google Calendar mirror', () => {
       endsAt: null,
       status: 'scheduled',
       metadata: {},
+      calendarSyncStatus: opts.mirror ? 'PENDING' : 'NOT_REQUIRED',
+      calendarSyncVersion: opts.mirror ? 1 : 0,
+      calendarSyncedVersion: 0,
+      calendarEventId: null,
+      calendarEventLink: null,
       contact: { id: contactId, name: 'Maria', phone: null },
       professional: { name: 'Dr. A' },
     };
     const prisma = {
-      contact: { findFirst: jest.fn().mockResolvedValue({ name: 'Maria' }) },
       professional: {
         findFirst: jest
           .fn()
@@ -404,25 +397,19 @@ describe('EventsService.create — Google Calendar mirror', () => {
         updateMany: jest.fn().mockResolvedValue({ count: 0 }),
         delete: jest.fn().mockResolvedValue({ id: 'ev-1' }),
       },
+      calendarOutboxCommand: {
+        create: jest.fn().mockResolvedValue({ id: 'cmd-1' }),
+      },
     };
+    (prisma as any).$transaction = jest.fn(async (callback: any) =>
+      callback(prisma),
+    );
     const calendar: any = {
       getProvider: jest.fn().mockResolvedValue('internal'),
       professionalHasGoogleCalendar: jest.fn().mockResolvedValue(false),
       shouldMirrorToGoogle: jest.fn().mockResolvedValue(opts.mirror),
       createGoogleEvent: jest.fn(),
     };
-    if (opts.mirror) {
-      if (opts.createOutcome === 'ok') {
-        calendar.createGoogleEvent.mockResolvedValue({
-          googleEventId: 'g-1',
-          htmlLink: 'https://gcal.example/e/g-1',
-        });
-      } else {
-        calendar.createGoogleEvent.mockRejectedValue(
-          new GoogleCalendarSyncError('create', 'token expired'),
-        );
-      }
-    }
     return { prisma, calendar };
   }
 
@@ -435,45 +422,51 @@ describe('EventsService.create — Google Calendar mirror', () => {
   };
 
   it('skips GCal mirror when not configured (mirror=false) — booking succeeds without a Google event id', async () => {
-    const { prisma, calendar } = makeCreateMocks({
-      mirror: false,
-      createOutcome: 'ok',
-    });
+    const { prisma, calendar } = makeCreateMocks({ mirror: false });
     const svc = await build(prisma as any, calendar);
     const res = await svc.create(tenantId, dto);
     expect(res.googleEventId).toBeNull();
     expect(calendar.createGoogleEvent).not.toHaveBeenCalled();
-    expect(prisma.event.delete).not.toHaveBeenCalled();
+    expect(prisma.calendarOutboxCommand.create).not.toHaveBeenCalled();
   });
 
-  it('attaches googleEventId when mirror succeeds', async () => {
-    const { prisma, calendar } = makeCreateMocks({
-      mirror: true,
-      createOutcome: 'ok',
-    });
+  it('atomically persists the event and a pending Calendar command', async () => {
+    const { prisma, calendar } = makeCreateMocks({ mirror: true });
     const svc = await build(prisma as any, calendar);
     const res = await svc.create(tenantId, dto);
-    expect(calendar.createGoogleEvent).toHaveBeenCalled();
-    expect(prisma.event.update).toHaveBeenCalledWith(
+    expect(calendar.createGoogleEvent).not.toHaveBeenCalled();
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    expect(prisma.event.create).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({
-          metadata: expect.objectContaining({ googleEventId: 'g-1' }),
+          calendarSyncStatus: 'PENDING',
+          calendarSyncVersion: 1,
         }),
       }),
     );
+    expect(prisma.calendarOutboxCommand.create).toHaveBeenCalledWith({
+      data: {
+        tenantId,
+        eventId: 'ev-1',
+        operation: 'CREATE',
+        aggregateVersion: 1,
+        idempotencyKey: 'calendar:ev-1:v1:create',
+      },
+    });
     expect(res.id).toBe('ev-1');
+    expect(res.calendarSyncStatus).toBe('PENDING');
   });
 
-  it('rolls back the DB row and throws 503 when GCal mirror fails (no silent confirmations)', async () => {
-    const { prisma, calendar } = makeCreateMocks({
-      mirror: true,
-      createOutcome: 'sync-error',
-    });
+  it('does not call Google in the domain transaction, so provider downtime cannot erase the event', async () => {
+    const { prisma, calendar } = makeCreateMocks({ mirror: true });
+    calendar.createGoogleEvent.mockRejectedValue(new Error('provider down'));
     const svc = await build(prisma as any, calendar);
-    await expect(svc.create(tenantId, dto as any)).rejects.toBeInstanceOf(
-      ServiceUnavailableException,
-    );
-    expect(prisma.event.delete).toHaveBeenCalledWith({ where: { id: 'ev-1' } });
+    await expect(svc.create(tenantId, dto as any)).resolves.toMatchObject({
+      id: 'ev-1',
+      calendarSyncStatus: 'PENDING',
+    });
+    expect(calendar.createGoogleEvent).not.toHaveBeenCalled();
+    expect(prisma.calendarOutboxCommand.create).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -491,6 +484,11 @@ describe('EventsService.findAll — GCal reconciliation (reconcile=true)', () =>
       endsAt: null,
       status: 'scheduled',
       metadata: { googleEventId: 'g-A' },
+      calendarSyncStatus: 'SYNCED',
+      calendarSyncVersion: 1,
+      calendarSyncedVersion: 1,
+      calendarEventId: 'g-A',
+      calendarEventLink: null,
       professionalId: proId,
       contact: { id: contactId, name: 'Maria', phone: null },
       professional: { name: 'Dr. A' },
@@ -503,41 +501,33 @@ describe('EventsService.findAll — GCal reconciliation (reconcile=true)', () =>
     const prisma = {
       event: {
         findMany: jest.fn().mockResolvedValue([row]),
-        update: jest.fn(),
       },
     };
-    const calendar: any = {
-      shouldMirrorToGoogle: jest.fn(),
-      getGoogleEvent: jest.fn(),
+    const reconciliation = {
+      reconcileTenantEvents: jest.fn(),
     };
-    const svc = await build(prisma as any, calendar);
+    const svc = await build(prisma as any, {}, reconciliation);
     const res = await svc.findAll(tenantId, undefined, undefined, contactId);
-    expect(calendar.shouldMirrorToGoogle).not.toHaveBeenCalled();
-    expect(calendar.getGoogleEvent).not.toHaveBeenCalled();
-    expect(prisma.event.update).not.toHaveBeenCalled();
+    expect(reconciliation.reconcileTenantEvents).not.toHaveBeenCalled();
+    expect(prisma.event.findMany).toHaveBeenCalledTimes(1);
     expect(res).toHaveLength(1);
   });
 
-  it('marks DB row as cancelled when GCal reports the event no longer exists', async () => {
+  it('keeps a missing remote event scheduled and exposes an explicit conflict', async () => {
     const row = makeRow();
+    const conflicted = makeRow({ calendarSyncStatus: 'CONFLICT' });
     const prisma = {
       event: {
-        findMany: jest.fn().mockResolvedValue([row]),
-        update: jest.fn().mockResolvedValue({
-          ...row,
-          status: 'cancelled',
-          metadata: {
-            googleEventId: 'g-A',
-            autoCancelledReason: 'gcal-deleted-externally',
-          },
-        }),
+        findMany: jest
+          .fn()
+          .mockResolvedValueOnce([row])
+          .mockResolvedValueOnce([conflicted]),
       },
     };
-    const calendar: any = {
-      shouldMirrorToGoogle: jest.fn().mockResolvedValue(true),
-      getGoogleEvent: jest.fn().mockResolvedValue(null),
+    const reconciliation = {
+      reconcileTenantEvents: jest.fn().mockResolvedValue(undefined),
     };
-    const svc = await build(prisma as any, calendar);
+    const svc = await build(prisma as any, {}, reconciliation);
     const res = await svc.findAll(
       tenantId,
       undefined,
@@ -546,50 +536,34 @@ describe('EventsService.findAll — GCal reconciliation (reconcile=true)', () =>
       undefined,
       true,
     );
-    expect(calendar.getGoogleEvent).toHaveBeenCalledWith(
+    expect(reconciliation.reconcileTenantEvents).toHaveBeenCalledWith(
       tenantId,
-      'g-A',
-      proId,
+      ['ev-A'],
     );
-    expect(prisma.event.update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: { id: 'ev-A' },
-        data: expect.objectContaining({
-          status: 'cancelled',
-          metadata: expect.objectContaining({
-            autoCancelledReason: 'gcal-deleted-externally',
-          }),
-        }),
-      }),
-    );
-    expect(res[0].status).toBe('cancelled');
+    expect(res[0].status).toBe('scheduled');
+    expect(res[0].calendarSyncStatus).toBe('CONFLICT');
   });
 
-  it('updates DB startsAt when doctor moved the event in GCal UI', async () => {
+  it('returns the reconciled PostgreSQL time after a safe remote move', async () => {
     const row = makeRow();
     const movedStart = '2026-07-20T15:00:00.000Z';
+    const moved = makeRow({
+      startsAt: new Date(movedStart),
+      calendarSyncVersion: 2,
+      calendarSyncedVersion: 2,
+    });
     const prisma = {
       event: {
-        findMany: jest.fn().mockResolvedValue([row]),
-        findFirst: jest.fn().mockResolvedValue(null), // no conflict at target slot
-        update: jest.fn().mockResolvedValue({
-          ...row,
-          startsAt: new Date(movedStart),
-          metadata: {
-            googleEventId: 'g-A',
-            reconciledStartsAt: 'X',
-            previousStartsAt: row.startsAt.toISOString(),
-          },
-        }),
+        findMany: jest
+          .fn()
+          .mockResolvedValueOnce([row])
+          .mockResolvedValueOnce([moved]),
       },
     };
-    const calendar: any = {
-      shouldMirrorToGoogle: jest.fn().mockResolvedValue(true),
-      getGoogleEvent: jest
-        .fn()
-        .mockResolvedValue({ startsAt: movedStart, status: 'confirmed' }),
+    const reconciliation = {
+      reconcileTenantEvents: jest.fn().mockResolvedValue(undefined),
     };
-    const svc = await build(prisma as any, calendar);
+    const svc = await build(prisma as any, {}, reconciliation);
     const res = await svc.findAll(
       tenantId,
       undefined,
@@ -598,37 +572,29 @@ describe('EventsService.findAll — GCal reconciliation (reconcile=true)', () =>
       undefined,
       true,
     );
-    expect(prisma.event.update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: { id: 'ev-A' },
-        data: expect.objectContaining({
-          startsAt: new Date(movedStart),
-          metadata: expect.objectContaining({
-            reconciledStartsAt: expect.any(String),
-          }),
-        }),
-      }),
+    expect(reconciliation.reconcileTenantEvents).toHaveBeenCalledWith(
+      tenantId,
+      ['ev-A'],
     );
     expect(res[0].startsAt).toBe(movedStart);
+    expect(res[0].calendarSyncVersion).toBe(2);
   });
 
-  it('does NOT update when GCal startsAt matches DB (idempotent)', async () => {
+  it('refreshes the row after an idempotent reconciliation pass', async () => {
     const row = makeRow();
     const prisma = {
       event: {
-        findMany: jest.fn().mockResolvedValue([row]),
-        update: jest.fn(),
+        findMany: jest
+          .fn()
+          .mockResolvedValueOnce([row])
+          .mockResolvedValueOnce([row]),
       },
     };
-    const calendar: any = {
-      shouldMirrorToGoogle: jest.fn().mockResolvedValue(true),
-      getGoogleEvent: jest.fn().mockResolvedValue({
-        startsAt: row.startsAt.toISOString(),
-        status: 'confirmed',
-      }),
+    const reconciliation = {
+      reconcileTenantEvents: jest.fn().mockResolvedValue(undefined),
     };
-    const svc = await build(prisma as any, calendar);
-    await svc.findAll(
+    const svc = await build(prisma as any, {}, reconciliation);
+    const result = await svc.findAll(
       tenantId,
       undefined,
       undefined,
@@ -636,22 +602,24 @@ describe('EventsService.findAll — GCal reconciliation (reconcile=true)', () =>
       undefined,
       true,
     );
-    expect(prisma.event.update).not.toHaveBeenCalled();
+    expect(prisma.event.findMany).toHaveBeenCalledTimes(2);
+    expect(result[0].startsAt).toBe(row.startsAt.toISOString());
   });
 
-  it('keeps the original event when GCal lookup throws (resilient to transient errors)', async () => {
+  it('keeps the original event when reconciliation defers a transient failure', async () => {
     const row = makeRow();
     const prisma = {
       event: {
-        findMany: jest.fn().mockResolvedValue([row]),
-        update: jest.fn(),
+        findMany: jest
+          .fn()
+          .mockResolvedValueOnce([row])
+          .mockResolvedValueOnce([row]),
       },
     };
-    const calendar: any = {
-      shouldMirrorToGoogle: jest.fn().mockResolvedValue(true),
-      getGoogleEvent: jest.fn().mockRejectedValue(new Error('network down')),
+    const reconciliation = {
+      reconcileTenantEvents: jest.fn().mockResolvedValue(undefined),
     };
-    const svc = await build(prisma as any, calendar);
+    const svc = await build(prisma as any, {}, reconciliation);
     const res = await svc.findAll(
       tenantId,
       undefined,
@@ -660,24 +628,29 @@ describe('EventsService.findAll — GCal reconciliation (reconcile=true)', () =>
       undefined,
       true,
     );
-    expect(prisma.event.update).not.toHaveBeenCalled();
+    expect(reconciliation.reconcileTenantEvents).toHaveBeenCalledTimes(1);
     expect(res).toHaveLength(1);
     expect(res[0].status).toBe('scheduled');
   });
 
-  it('skips events without googleEventId (e.g. clinics not using GCal mirror)', async () => {
-    const row = makeRow({ metadata: {} });
+  it('delegates provider filtering to the tenant-scoped reconciliation service', async () => {
+    const row = makeRow({
+      metadata: {},
+      calendarEventId: null,
+      calendarSyncStatus: 'NOT_REQUIRED',
+    });
     const prisma = {
       event: {
-        findMany: jest.fn().mockResolvedValue([row]),
-        update: jest.fn(),
+        findMany: jest
+          .fn()
+          .mockResolvedValueOnce([row])
+          .mockResolvedValueOnce([row]),
       },
     };
-    const calendar: any = {
-      shouldMirrorToGoogle: jest.fn(),
-      getGoogleEvent: jest.fn(),
+    const reconciliation = {
+      reconcileTenantEvents: jest.fn().mockResolvedValue(undefined),
     };
-    const svc = await build(prisma as any, calendar);
+    const svc = await build(prisma as any, {}, reconciliation);
     await svc.findAll(
       tenantId,
       undefined,
@@ -686,27 +659,27 @@ describe('EventsService.findAll — GCal reconciliation (reconcile=true)', () =>
       undefined,
       true,
     );
-    expect(calendar.getGoogleEvent).not.toHaveBeenCalled();
-    expect(prisma.event.update).not.toHaveBeenCalled();
+    expect(reconciliation.reconcileTenantEvents).toHaveBeenCalledWith(
+      tenantId,
+      ['ev-A'],
+    );
   });
 
-  it('skips time-shift when target slot is already booked (would violate unique index)', async () => {
+  it('keeps the old local time and exposes conflict when the remote target is occupied', async () => {
     const row = makeRow();
-    const movedStart = '2026-07-20T15:00:00.000Z';
+    const conflicted = makeRow({ calendarSyncStatus: 'CONFLICT' });
     const prisma = {
       event: {
-        findMany: jest.fn().mockResolvedValue([row]),
-        findFirst: jest.fn().mockResolvedValue({ id: 'ev-other' }), // conflict at target
-        update: jest.fn(),
+        findMany: jest
+          .fn()
+          .mockResolvedValueOnce([row])
+          .mockResolvedValueOnce([conflicted]),
       },
     };
-    const calendar: any = {
-      shouldMirrorToGoogle: jest.fn().mockResolvedValue(true),
-      getGoogleEvent: jest
-        .fn()
-        .mockResolvedValue({ startsAt: movedStart, status: 'confirmed' }),
+    const reconciliation = {
+      reconcileTenantEvents: jest.fn().mockResolvedValue(undefined),
     };
-    const svc = await build(prisma as any, calendar);
+    const svc = await build(prisma as any, {}, reconciliation);
     const res = await svc.findAll(
       tenantId,
       undefined,
@@ -715,8 +688,8 @@ describe('EventsService.findAll — GCal reconciliation (reconcile=true)', () =>
       undefined,
       true,
     );
-    expect(prisma.event.update).not.toHaveBeenCalled();
     expect(res[0].startsAt).toBe(row.startsAt.toISOString());
+    expect(res[0].calendarSyncStatus).toBe('CONFLICT');
   });
 });
 
@@ -724,36 +697,83 @@ describe('EventsService.remove — Google Calendar mirror', () => {
   const tenantId = '00000000-0000-0000-0000-000000000000';
   const evId = 'ev-1';
 
-  it('stamps googleSyncError metadata when delete-mirror fails — but DOES NOT un-cancel', async () => {
-    const meta = { googleEventId: 'g-1' };
+  it('commits cancellation and DELETE command together without calling Google inline', async () => {
     const prisma = {
       event: {
         findFirst: jest.fn().mockResolvedValue({
           id: evId,
-          metadata: meta,
           professionalId: 'p-1',
+          status: 'scheduled',
+          calendarEventId: 'g-1',
+          calendarSyncVersion: 2,
         }),
-        update: jest.fn().mockResolvedValue({ id: evId, status: 'cancelled' }),
+        update: jest.fn().mockResolvedValue({
+          id: evId,
+          status: 'cancelled',
+          calendarSyncVersion: 3,
+        }),
+      },
+      calendarOutboxCommand: {
+        create: jest.fn().mockResolvedValue({ id: 'cmd-delete' }),
       },
     };
+    (prisma as any).$transaction = jest.fn(async (callback: any) =>
+      callback(prisma),
+    );
     const calendar: any = {
-      deleteGoogleEvent: jest
-        .fn()
-        .mockRejectedValue(new GoogleCalendarSyncError('delete', 'gcal 500')),
+      shouldMirrorToGoogle: jest.fn(),
+      deleteGoogleEvent: jest.fn(),
     };
     const svc = await build(prisma as any, calendar);
     await svc.remove(tenantId, evId);
-    // First call cancels; second stamps sync error.
-    expect(prisma.event.update).toHaveBeenCalledTimes(2);
-    const stampCall = prisma.event.update.mock.calls[1][0];
-    expect(stampCall.data.metadata).toMatchObject({
-      googleSyncError: { op: 'delete', message: 'gcal 500' },
-    });
-    // Cancel itself never gets un-done.
-    expect(prisma.event.update.mock.calls[0][0]).toEqual({
+    expect(prisma.event.update).toHaveBeenCalledWith({
       where: { id: evId },
-      data: { status: 'cancelled' },
+      data: {
+        status: 'cancelled',
+        calendarSyncStatus: 'PENDING',
+        calendarSyncVersion: { increment: 1 },
+      },
     });
+    expect(prisma.calendarOutboxCommand.create).toHaveBeenCalledWith({
+      data: {
+        tenantId,
+        eventId: evId,
+        operation: 'DELETE',
+        aggregateVersion: 3,
+        idempotencyKey: 'calendar:ev-1:v3:delete',
+      },
+    });
+    expect(calendar.deleteGoogleEvent).not.toHaveBeenCalled();
+  });
+
+  it('does not advance the generation or enqueue again when cancellation is replayed', async () => {
+    const prisma = {
+      event: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: evId,
+          professionalId: 'p-1',
+          status: 'cancelled',
+          calendarEventId: 'g-1',
+          calendarSyncVersion: 3,
+        }),
+        update: jest.fn(),
+      },
+      calendarOutboxCommand: { create: jest.fn() },
+      $transaction: jest.fn(),
+    };
+    const calendar = {
+      shouldMirrorToGoogle: jest.fn(),
+      deleteGoogleEvent: jest.fn(),
+    };
+    const svc = await build(prisma as never, calendar as never);
+
+    await expect(svc.remove(tenantId, evId)).resolves.toEqual({ id: evId });
+
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+    expect(prisma.event.update).not.toHaveBeenCalled();
+    expect(prisma.calendarOutboxCommand.create).not.toHaveBeenCalled();
+    expect(calendar.shouldMirrorToGoogle).not.toHaveBeenCalled();
+    expect(calendar.deleteGoogleEvent).not.toHaveBeenCalled();
   });
 });
 

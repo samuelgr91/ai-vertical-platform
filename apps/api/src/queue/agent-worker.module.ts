@@ -10,6 +10,7 @@ import { AgentQueueModule } from './agent-queue.module';
 import { InboundMessageProcessor } from './inbound-message.processor';
 import { OutboundDeliveryService } from './outbound-delivery.service';
 import { ObservabilityModule } from '../observability/observability.module';
+import { CalendarConsistencyWorkerModule } from '../calendar-consistency/calendar-consistency-worker.module';
 
 /**
  * Point 4 — the consumer side, bootstrapped by `src/worker.ts`.
@@ -34,6 +35,9 @@ import { ObservabilityModule } from '../observability/observability.module';
     AgentQueueModule,
     WhatsAppModule,
     ConversationsModule,
+    // Point 12: only this standalone process polls the transactional Calendar
+    // outbox and performs periodic reconciliation.
+    CalendarConsistencyWorkerModule,
   ],
   providers: [
     AgentJobRecoveryService,
