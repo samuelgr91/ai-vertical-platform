@@ -64,12 +64,13 @@ flowchart TB
   IN([entrada: message + history + contact_id + tenant_id])
   IN --> INIT[initial_state<br/>monta AgentState dict]
 
-  INIT --> CLF{{"🤖 classify_intent<br/>━━━━━━━━━━━━<br/>LLM: gpt-4o-mini<br/>Pydantic IntentResult<br/>━━━━━━━━━━━━<br/>+ resolved_query<br/>(resolve pronomes)"}}
+  INIT --> CLF{{"🤖 classify_intent<br/>━━━━━━━━━━━━<br/>LLM: gpt-4o-mini-2024-07-18<br/>Pydantic IntentResult estrito"}}
+  CLF --> CTX["conversation_context.py<br/>━━━━━━━━━━━━<br/>estado persistido autoritativo<br/>papéis + janela de histórico<br/>confirmação/opção/correferência"]
 
-  CLF -->|risk=urgent| URG[urgent_node<br/>SAMU 192 + handoff]
-  CLF -->|risk=medical_advice| MED[advice_refusal<br/>+ handoff]
+  CTX -->|risk=urgent| URG[urgent_node<br/>SAMU 192 + handoff]
+  CTX -->|risk=medical_advice| MED[advice_refusal<br/>+ handoff]
 
-  CLF --> ROUTER{intent?}
+  CTX --> ROUTER{intent?}
 
   ROUTER -->|greeting| G[greeting_node]
   ROUTER -->|clinic_info| RAG[clinic_info_node<br/>━━━━━━━━<br/>1️⃣ embed resolved_query<br/>2️⃣ pgvector hybrid search<br/>3️⃣ LLM gera resposta<br/>grounded nos chunks]
@@ -129,14 +130,14 @@ flowchart TB
   classDef confirm fill:#f3e8ff,stroke:#9333ea,stroke-width:2px,color:#000
 
   class CLF,RAG llm
-  class INIT,ROUTER,EXE,G,LD,RD1,RD2,LMA1,LMA2,MA,RSC,CNC,DCL,UNK,OOS,NOOP,ASK1,ASK2 python
+  class INIT,CTX,ROUTER,EXE,G,LD,RD1,RD2,LMA1,LMA2,MA,RSC,CNC,DCL,UNK,OOS,NOOP,ASK1,ASK2 python
   class AVL,PROP,APS,APR,APC io
   class URG,MED,H danger
   class CASK confirm
 ```
 
 **Legenda:**
-- 🟨 **Amarelo** = LLM (gpt-4o-mini). Só dois nós no grafo inteiro.
+- 🟨 **Amarelo** = LLM (classificador versionado + gerador RAG). Só interpreta linguagem ou redige com fontes.
 - 🟦 **Azul** = lógica Python pura. Sem aleatoriedade, sem LLM.
 - 🟩 **Verde** = I/O pra API/Postgres.
 - 🟥 **Vermelho** = caminho de segurança (handoff pra humano).
@@ -149,7 +150,8 @@ flowchart TB
 ```
 apps/ai-service/app/services/verticals/healthcare/agent/
 ├── state.py        ← TypedDict AgentState (estado compartilhado por TODOS os nós)
-├── intent.py       ← Classificador LLM (Pydantic IntentResult + resolved_query)
+├── intent.py       ← Classificador LLM versionado (Pydantic IntentResult estrito)
+├── conversation_context.py ← Janela/papéis, regras determinísticas e correferência grounded
 ├── graph.py        ← Monta o grafo LangGraph (edges, condicional routing)
 ├── nodes.py        ← TODOS os nós (uma função Python cada)
 ├── renderer.py     ← Templates de resposta em pt-BR (sem LLM)
@@ -175,21 +177,22 @@ sequenceDiagram
   participant W as WhatsApp
   participant N as apps/api (NestJS)
   participant A as apps/ai-service<br/>(LangGraph)
-  participant L as OpenAI gpt-4o-mini
+  participant L as OpenAI gpt-4o-mini-2024-07-18
   participant V as pgvector
 
   P->>W: "qual a especialidade dela?"
   W->>N: POST webhook
   N->>N: dedup por externalId
-  N->>N: salva message + busca histórico (últimas 6)
-  N->>A: POST /recepcionista/run<br/>{message, history, contact_id, tenant_id}
+  N->>N: salva Message e o worker monta histórico canônico (últimas 10)
+  N->>A: POST /recepcionista/run<br/>{message, history, contact_id, tenant_id,<br/>conversation_id, request_id, lock_token}
 
   rect rgba(254,243,199,0.4)
     note over A,L: classify_intent
-    A->>L: prompt com histórico + msg + schema IntentResult
-    L-->>A: {intent:"clinic_info", confidence:0.9,<br/>resolved_query:"qual a especialidade<br/>da Dra. Camila Ramos?"}
+    A->>L: prompt v2 + papéis reais + estado sem IDs + schema IntentResult
+    L-->>A: {intent:"clinic_info", confidence:0.9, ...}
   end
 
+  note over A: conversation_context resolve "dela"<br/>contra estado/histórico estruturado<br/>→ Dra. Camila Ramos
   note over A: router decide → clinic_info_node
 
   rect rgba(220,252,231,0.4)
@@ -210,7 +213,10 @@ sequenceDiagram
 **O que o `resolved_query` resolveu:**
 Antes do fix, o RAG buscava por `"qual a especialidade dela?"` — sem nome de médica nenhum. O retriever não trazia nada útil porque os chunks falam de "Dra. Camila Ramos", não de "dela". Resultado: bot caía no fallback rag_empty.
 
-Agora o classificador, com as 6 últimas mensagens no contexto, reescreve a pergunta como self-contained antes de qualquer nó downstream consumir. RAG vê o nome completo, acha os chunks certos, gera resposta correta.
+Agora o classificador recebe no máximo as 10 mensagens recentes com papéis
+`user`/`assistant` corretos. O código reconcilia a interpretação com o estado
+persistido e só substitui “dela” quando existe uma antecedente inequívoca. O RAG
+vê o nome completo sem permitir que o modelo invente um profissional.
 
 ---
 
@@ -218,7 +224,7 @@ Agora o classificador, com as 6 últimas mensagens no contexto, reescreve a perg
 
 1. **Sem memória escondida.** Tudo que um nó precisa está no `AgentState`. Nada de "o LLM lembra".
 2. **LLM só na borda.** Classificar (entrada) e gerar resposta de RAG (saída de RAG). Decisões de agendar, cancelar, escolher médico, escolher slot → Python puro.
-3. **Pydantic guarda o tipo.** `with_structured_output(IntentResult)` garante que o classificador nunca devolve texto livre.
+3. **Pydantic guarda o tipo.** `IntentResult` proíbe campos extras; saída inválida vira fallback `unknown` seguro e não chega a uma mutação.
 4. **Pre-reserva, não create otimista.** Antes de perguntar "posso confirmar?", reservamos o slot com TTL. Se o paciente sumir, o slot libera sozinho.
 5. **GCal é fonte de verdade pra confirmados.** Depois que o `Event` vira `scheduled` e espelha no Google, GCal ganha em qualquer conflito. Reconciliamos órfãos periodicamente.
 6. **Tenant scope em toda query.** Sem exceção. Cada Prisma query e cada RAG search filtra por `tenant_id`.
@@ -236,10 +242,12 @@ curl -X POST http://127.0.0.1:8000/recepcionista/run \
     "message": "qual a proxima data da doutora camila?",
     "contact_id": "<seed contact>",
     "tenant_id": "<seed tenant>",
+    "conversation_id": "<conversa real>",
+    "request_id": "<id estável da Message>",
     "history": []
   }'
 
-# 2. Suíte E2E (38 cenários adversariais)
+# 2. Suíte E2E (45 cenários adversariais)
 cd apps/ai-service && python tests/test_agent_e2e.py
 
 # 3. Ver o trace de um turno (que nós foram visitados)
@@ -254,6 +262,7 @@ cd apps/ai-service && python tests/test_agent_e2e.py
 | --- | --- |
 | Por que LangGraph e não chain | [`graph.py`](../apps/ai-service/app/services/verticals/healthcare/agent/graph.py) — vê o roteamento condicional |
 | Como classificador "pensa" | [`intent.py`](../apps/ai-service/app/services/verticals/healthcare/agent/intent.py) — prompt + schema Pydantic |
+| Como histórico/estado vencem texto livre | [`conversation_context.py`](../apps/ai-service/app/services/verticals/healthcare/agent/conversation_context.py) |
 | Como RAG é montado | [`clinic_info_node` em `nodes.py`](../apps/ai-service/app/services/verticals/healthcare/agent/nodes.py) |
 | Race condition de booking | [`events.service.spec.ts`](../apps/api/src/events/events.service.spec.ts) — TTL pre-reservation tests |
 | Webhook + dedup | [`webhooks.service.ts`](../apps/api/src/webhooks/webhooks.service.ts) |

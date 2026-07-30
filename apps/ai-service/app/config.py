@@ -12,7 +12,7 @@ class Settings(BaseSettings):
 
     OPENAI_API_KEY: str = ""
     OPENAI_EMBEDDING_MODEL: str = "text-embedding-3-small"
-    OPENAI_CHAT_MODEL: str = "gpt-4o-mini"
+    OPENAI_CHAT_MODEL: str = "gpt-4o-mini-2024-07-18"
 
     DATABASE_URL: str = ""
     INTERNAL_SERVICE_TOKEN: str = ""

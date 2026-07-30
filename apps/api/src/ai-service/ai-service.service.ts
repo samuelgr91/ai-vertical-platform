@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { safeErrorSummary } from '../common/security/safe-error';
+import type { AgentHistoryMessage } from '../conversations/agent-history';
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const FormData = require('form-data') as typeof import('form-data');
 import { firstValueFrom } from 'rxjs';
@@ -353,7 +354,7 @@ export class AiServiceService {
     contactId: string,
     tenantId: string,
     conversationId: string,
-    history: { role: string; content: string }[] = [],
+    history: AgentHistoryMessage[] = [],
     // Point 3 — request_id makes every state mutation idempotent across
     // retries; lock_token lets the Core API reject writes from an execution
     // whose lock has already been taken over.
@@ -415,7 +416,7 @@ export class AiServiceService {
     contactId: string,
     tenantId: string,
     conversationId: string,
-    history: { role: string; content: string }[] = [],
+    history: AgentHistoryMessage[] = [],
   ): Promise<ReceptionistReply | null> {
     try {
       const response = await this.http.axiosRef.post<{ reply?: string }>(

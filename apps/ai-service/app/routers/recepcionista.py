@@ -1,17 +1,20 @@
 """Receptionist router — wires HTTP to the LangGraph state machine."""
+from typing import Literal
+
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from app.config import get_settings
 from app.security import INTERNAL_ERROR_MESSAGE
 from app.services.verticals.healthcare.agent import run_receptionist
+from app.services.verticals.healthcare.agent.intent import DEFAULT_CLASSIFIER_MODEL
 
 router = APIRouter(tags=["Recepcionista"])
 
 
 class HistoryMessage(BaseModel):
-    role: str
-    content: str
+    role: Literal["user", "assistant"]
+    content: str = Field(..., min_length=1, max_length=4_000)
 
 
 class RecepcionistaRequest(BaseModel):
@@ -24,8 +27,8 @@ class RecepcionistaRequest(BaseModel):
     # 422 (Pydantic contract error), not as a conversational handoff — that
     # would hide a wiring bug behind a user-facing message.
     conversation_id: str = Field(..., min_length=1)
-    history: list[HistoryMessage] = []
-    model: str = "gpt-4o-mini"
+    history: list[HistoryMessage] = Field(default_factory=list, max_length=50)
+    model: str | None = Field(default=None, min_length=1)
     # Point 3 — stable id of the inbound request (the Core API sends the
     # Message row id). Every state mutation derives its idempotency key from
     # it, so a redelivery replays instead of executing twice. A fresh id per
@@ -50,7 +53,7 @@ async def recepcionista_run(req: RecepcionistaRequest):
             conversation_id=req.conversation_id,
             api_key=settings.OPENAI_API_KEY,
             history=[h.model_dump() for h in req.history],
-            model=req.model,
+            model=req.model or DEFAULT_CLASSIFIER_MODEL,
             request_id=req.request_id,
             lock_token=req.lock_token,
         )

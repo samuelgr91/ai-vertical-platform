@@ -9,6 +9,9 @@ from datetime import datetime, timedelta
 from app.database import get_pool
 from app.services.verticals.healthcare.agent import renderer as R
 from app.services.verticals.healthcare.agent.backend import BackendClient
+from app.services.verticals.healthcare.agent.conversation_context import (
+    extract_option_number,
+)
 from app.services.verticals.healthcare.agent.dates import (
     TZ,
     brt_to_utc_iso,
@@ -22,7 +25,11 @@ from app.services.verticals.healthcare.agent.doctors import (
     find_doctor_by_name,
     find_doctors_by_specialty,
 )
-from app.services.verticals.healthcare.agent.intent import classify_intent
+from app.services.verticals.healthcare.agent.intent import (
+    CLASSIFIER_PROMPT_VERSION,
+    DEFAULT_CLASSIFIER_MODEL,
+    classify_intent,
+)
 from app.services.verticals.healthcare.agent.medical_safety import (
     SafetyDecision,
     evaluate_input,
@@ -93,14 +100,14 @@ async def classify_node(state: AgentState) -> dict:
         message=state["message"],
         history=state.get("history", []),
         api_key=state["api_key"],
-        model=state.get("model", "gpt-4o-mini"),
+        model=state.get("model", DEFAULT_CLASSIFIER_MODEL),
         # Point 2 §3.3: the classifier sees the structured flow snapshot, not
         # just raw history — "a segunda", "com ele", "sim" are interpreted
         # against the SAME persisted state the code will resolve them with.
         flow=state.get("active_flow"),
         step=state.get("current_step"),
         flow_context=state.get("flow_context"),
-        pending_summary=pending.get("summary"),
+        pending_action=pending,
     )
     decision = reconcile_classifier_risk(
         state["message"],
@@ -114,6 +121,8 @@ async def classify_node(state: AgentState) -> dict:
             "intent": intent.intent,
             "confidence": intent.confidence,
             "risk": intent.risk,
+            "prompt_version": CLASSIFIER_PROMPT_VERSION,
+            "model_version": state.get("model", DEFAULT_CLASSIFIER_MODEL),
         },
     )
     tool_calls.append(
@@ -213,6 +222,29 @@ async def resolve_doctor_node(state: AgentState) -> dict:
 
     all_docs = await client.list_professionals()
 
+    # Persisted state is authoritative. Once a doctor was selected and stored,
+    # a name inferred from later free-form text/history cannot silently replace
+    # that ID. The user may start another flow explicitly; flow_gate clears the
+    # old state before that new intent reaches this node.
+    fctx = state.get("flow_context") or {}
+    if state.get("active_flow") == "SCHEDULE" and fctx.get("doctorId"):
+        pinned = next((d for d in all_docs if d.get("id") == fctx["doctorId"]), None)
+        if pinned is not None:
+            return {
+                "resolved_doctor": pinned,
+                "doctor_resolution": "exact",
+                "doctor_candidates": [],
+                "all_doctors_cache": all_docs,
+                "trace": _trace(state, "resolve_doctor:from_flow_context"),
+            }
+        return {
+            "resolved_doctor": None,
+            "doctor_resolution": "none",
+            "doctor_candidates": [],
+            "all_doctors_cache": all_docs,
+            "trace": _trace(state, "resolve_doctor:persisted_doctor_missing"),
+        }
+
     if raw_name:
         match = await find_doctor_by_name(client=client, raw_name=raw_name, cache=all_docs)
         return {
@@ -253,21 +285,6 @@ async def resolve_doctor_node(state: AgentState) -> dict:
             "all_doctors_cache": all_docs,
             "trace": _trace(state, "resolve_doctor:by_specialty_none"),
         }
-
-    # Point 2: mid-flow the doctor may already be pinned in the persisted
-    # context (picked on a previous turn — possibly before a service restart).
-    # Recover it deterministically instead of asking again.
-    fctx = state.get("flow_context") or {}
-    if state.get("active_flow") == "SCHEDULE" and fctx.get("doctorId"):
-        pinned = next((d for d in all_docs if d.get("id") == fctx["doctorId"]), None)
-        if pinned is not None:
-            return {
-                "resolved_doctor": pinned,
-                "doctor_resolution": "exact",
-                "doctor_candidates": [],
-                "all_doctors_cache": all_docs,
-                "trace": _trace(state, "resolve_doctor:from_flow_context"),
-            }
 
     return {
         "resolved_doctor": None,
@@ -401,7 +418,7 @@ async def clinic_info_node(state: AgentState) -> dict:
             question=query,
             chunks=chunks[:3],
             api_key=state["api_key"],
-            model=state.get("model", "gpt-4o-mini"),
+            model=state.get("model", DEFAULT_CLASSIFIER_MODEL),
         )
         return {
             "reply": R.clinic_info_from_rag(answer),
@@ -1507,19 +1524,10 @@ def _reservation_id_in_state(state: AgentState) -> str | None:
     return (pending.get("payload") or {}).get("reservation_id")
 
 
-_OPTION_WORD_RE = re.compile(r"op[cç][aã]o\s*(\d{1,2})", re.IGNORECASE)
-_BARE_NUMBER_RE = re.compile(r"^\s*(\d{1,2})\s*$")
-
-
 def _extract_option_number(message: str) -> int | None:
-    """Deterministic option pick from the patient's own words.
+    """Compatibility wrapper around the Point 8 context policy."""
 
-    Matches ONLY an explicit "opção N" anywhere, or a message that is nothing
-    but a number. Times like "11h" or dates never match — those must go
-    through the classifier's date/time extraction, not the option path.
-    """
-    m = _OPTION_WORD_RE.search(message) or _BARE_NUMBER_RE.match(message)
-    return int(m.group(1)) if m else None
+    return extract_option_number(message)
 
 
 _PRONOUN_MASC_RE = re.compile(r"\b(com\s+)?(ele|dele|nele)\b", re.IGNORECASE)

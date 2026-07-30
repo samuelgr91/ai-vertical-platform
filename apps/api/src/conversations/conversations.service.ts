@@ -7,6 +7,11 @@ import {
   RagSource,
 } from '../ai-service/ai-service.service';
 import { safeErrorSummary } from '../common/security/safe-error';
+import {
+  AGENT_HISTORY_MAX_MESSAGES,
+  type AgentHistoryMessage,
+  buildAgentHistory,
+} from './agent-history';
 import { ConversationAgentRunnerService } from './conversation-agent-runner.service';
 import { CreateConversationDto } from './dto/create-conversation.dto';
 
@@ -141,7 +146,7 @@ export class ConversationsService {
     if (!conv) throw new NotFoundException('Conversa não encontrada');
 
     // Build history BEFORE saving current message so it is not passed twice to the agent
-    const history: { role: string; content: string }[] = conv.contactId
+    const history: AgentHistoryMessage[] = conv.contactId
       ? await this._buildHistory(conversationId)
       : [];
 
@@ -244,18 +249,15 @@ export class ConversationsService {
 
   private async _buildHistory(
     conversationId: string,
-    limit = 20,
-  ): Promise<{ role: string; content: string }[]> {
+    limit = AGENT_HISTORY_MAX_MESSAGES,
+  ): Promise<AgentHistoryMessage[]> {
     const msgs = await this.prisma.message.findMany({
       where: { conversationId },
-      orderBy: { createdAt: 'asc' },
-      take: limit,
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take: limit * 2,
       select: { senderType: true, content: true },
     });
-    return msgs.map((m) => ({
-      role: m.senderType === MessageSenderType.USER ? 'user' : 'assistant',
-      content: m.content,
-    }));
+    return buildAgentHistory(msgs.reverse(), limit);
   }
 
   private toMessageResponse(m: {
@@ -267,7 +269,10 @@ export class ConversationsService {
   }) {
     const meta = (m.metadata ?? {}) as MessageMeta;
     const role: 'user' | 'assistant' =
-      m.senderType === MessageSenderType.USER ? 'user' : 'assistant';
+      m.senderType === MessageSenderType.USER ||
+      m.senderType === MessageSenderType.CONTACT
+        ? 'user'
+        : 'assistant';
 
     return {
       id: m.id,

@@ -7,7 +7,7 @@ Python service that hosts every AI agent in the platform. The main entrypoint is
 - **Python 3.11+**
 - **FastAPI 0.115** — HTTP server
 - **LangGraph 0.3** — agent state machine
-- **LangChain OpenAI** — GPT-4o-mini for classification + generation, `text-embedding-3-small` for embeddings
+- **LangChain OpenAI** — versioned `gpt-4o-mini-2024-07-18` default for classification + generation, `text-embedding-3-small` for embeddings
 - **asyncpg** + **pgvector** — RAG hybrid search
 - **OpenAI Whisper** / GPT-4o-audio — patient voice messages → text
 - **Pydantic v2** — structured LLM outputs (no free-form parsing)
@@ -42,7 +42,8 @@ Key files:
 | File | Responsibility |
 | --- | --- |
 | [`agent/state.py`](app/services/verticals/healthcare/agent/state.py) | `AgentState` TypedDict — every field every node reads/writes |
-| [`agent/intent.py`](app/services/verticals/healthcare/agent/intent.py) | Pydantic classifier (intent, doctor, date, **resolved_query** for pronoun resolution) |
+| [`agent/intent.py`](app/services/verticals/healthcare/agent/intent.py) | Versioned, concise Pydantic classifier for linguistic interpretation |
+| [`agent/conversation_context.py`](app/services/verticals/healthcare/agent/conversation_context.py) | Deterministic history window, confirmations, option parsing, state authority and grounded coreference |
 | [`agent/medical_safety.py`](app/services/verticals/healthcare/agent/medical_safety.py) | Versioned pre-LLM policy, classifier reconciliation and post-output guard |
 | [`agent/nodes.py`](app/services/verticals/healthcare/agent/nodes.py) | All graph nodes — one Python function each |
 | [`agent/graph.py`](app/services/verticals/healthcare/agent/graph.py) | LangGraph wiring + routing edges |
@@ -55,8 +56,11 @@ Key files:
 - **No hidden context.** The full conversation state lives in `AgentState`. If a node needs something, it must be in state.
 - **LLM only at the boundary.** Intent classification + RAG answer generation. Booking decisions, doctor resolution, slot picking — pure Python.
 - **Medical policy is code.** Evident emergencies and prohibited medical advice bypass the classifier; generated output is independently checked before delivery.
-- **Pydantic guards.** The classifier `with_structured_output(IntentResult)` guarantees shape; downstream nodes can `assert` on fields.
-- **Correference resolved upstream.** The classifier rewrites `"qual a especialidade dela?"` → `"qual a especialidade da Dra. Camila Ramos?"` into `resolved_query`. RAG and lookup nodes consume that, never the raw message.
+- **Strict structured output.** `IntentResult` rejects unknown fields and invalid values. Invalid model output becomes a safe `unknown` result; it never reaches an operational node.
+- **Persisted state is authoritative.** Doctor IDs, appointment IDs, reservations, offered options, selected slots and pending actions come from PostgreSQL-backed state or operational APIs, never from the model or chat text.
+- **Grounded coreference.** `"ela"`, `"esse horário"` and `"o segundo"` are resolved in code against structured state first and a bounded, correctly-role-tagged history only when unambiguous.
+- **Bounded history.** Only the latest 10 canonical `user`/`assistant` messages are sent to the classifier, with per-message and total character ceilings and a deterministic omission summary.
+- **Versioned interpretation.** The active classifier prompt is `healthcare-intent-v2.0.0`; the default model is the pinned `gpt-4o-mini-2024-07-18` snapshot. Both are visible in the classifier audit tool call.
 - **Pre-reservation, not optimistic create.** Before asking "Posso confirmar?", we reserve the slot with a TTL. If the patient says no (or times out), the slot frees.
 
 ## Setup
@@ -101,6 +105,8 @@ The suite covers **45 adversarial scenarios** including:
 Other suites:
 
 ```bash
+python -m pytest -q
+python -m pytest tests/test_context_interpretation.py
 python -m pytest tests/test_agent_doctor_resolution.py
 python -m pytest tests/test_handoff_persistence.py
 python -m pytest tests/test_reservation_and_dedup.py

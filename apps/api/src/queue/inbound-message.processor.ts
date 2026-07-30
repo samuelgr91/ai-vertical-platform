@@ -1,5 +1,9 @@
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import {
+  type AgentHistoryMessage,
+  buildAgentHistory,
+} from '../conversations/agent-history';
 import { ConversationAgentRunnerService } from '../conversations/conversation-agent-runner.service';
 import { MessageSenderType } from '../generated/prisma/enums';
 import { PrismaService } from '../prisma/prisma.service';
@@ -339,7 +343,7 @@ export class InboundMessageProcessor {
     currentCreatedAt: Date,
     currentSeq: number,
     limit = 10,
-  ): Promise<{ role: string; content: string }[]> {
+  ): Promise<AgentHistoryMessage[]> {
     const messages = await this.prisma.message.findMany({
       where: {
         conversationId,
@@ -368,23 +372,14 @@ export class InboundMessageProcessor {
         ticketValues[index],
       ]),
     );
-    return messages
-      .reverse()
-      .filter((message) => {
-        if (message.senderType !== MessageSenderType.CONTACT) return true;
-        const ticket = tickets.get(message.id);
-        return ticket !== null && ticket !== undefined
-          ? ticket < currentSeq
-          : message.createdAt < currentCreatedAt;
-      })
-      .slice(-limit)
-      .map((message) => ({
-        role:
-          message.senderType === MessageSenderType.CONTACT
-            ? 'user'
-            : 'assistant',
-        content: message.content,
-      }));
+    const priorMessages = messages.reverse().filter((message) => {
+      if (message.senderType !== MessageSenderType.CONTACT) return true;
+      const ticket = tickets.get(message.id);
+      return ticket !== null && ticket !== undefined
+        ? ticket < currentSeq
+        : message.createdAt < currentCreatedAt;
+    });
+    return buildAgentHistory(priorMessages, limit);
   }
 
   private async resolveMessageContent(params: {

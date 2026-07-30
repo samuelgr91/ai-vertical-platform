@@ -407,10 +407,22 @@ describe('InboundMessageProcessor', () => {
         createdAt: new Date('2026-07-28T12:00:02.000Z'),
       },
       {
+        id: 'system-event',
+        senderType: 'SYSTEM',
+        content: 'evento interno',
+        createdAt: new Date('2026-07-28T12:00:01.500Z'),
+      },
+      {
         id: 'future-contact',
         senderType: 'CONTACT',
         content: 'mensagem futura',
         createdAt: new Date('2026-07-28T12:00:01.000Z'),
+      },
+      {
+        id: 'dashboard-user',
+        senderType: 'USER',
+        content: 'mensagem do painel',
+        createdAt: new Date('2026-07-28T12:00:00.000Z'),
       },
       {
         id: 'previous-contact',
@@ -436,6 +448,7 @@ describe('InboundMessageProcessor', () => {
       expect.objectContaining({
         history: [
           { role: 'user', content: 'mensagem anterior' },
+          { role: 'user', content: 'mensagem do painel' },
           { role: 'assistant', content: 'resposta anterior' },
         ],
       }),

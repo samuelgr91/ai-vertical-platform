@@ -4,6 +4,7 @@ import {
   ReceptionistReply,
 } from '../ai-service/ai-service.service';
 import { ConversationLockService } from '../redis/conversation-lock.service';
+import type { AgentHistoryMessage } from './agent-history';
 
 export interface AgentRunRequest {
   tenantId: string;
@@ -12,7 +13,7 @@ export interface AgentRunRequest {
   /** Defaults to HEALTHCARE for existing dashboard callers. */
   vertical?: string;
   message: string;
-  history: { role: string; content: string }[];
+  history: AgentHistoryMessage[];
   /**
    * Stable id for this inbound request — the Message row id. It must survive
    * retries unchanged: the AI service derives every mutation's idempotency

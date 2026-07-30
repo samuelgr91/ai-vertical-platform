@@ -36,6 +36,7 @@ from app.services.verticals.healthcare.agent.constants import (
     FLOW_TTL_SECONDS,
 )
 from app.services.verticals.healthcare.agent.graph import build_graph
+from app.services.verticals.healthcare.agent.intent import DEFAULT_CLASSIFIER_MODEL
 from app.services.verticals.healthcare.agent.medical_safety import (
     POLICY_VERSION,
     SafetyDecision,
@@ -281,7 +282,7 @@ async def run_receptionist(
     conversation_id: str | None,
     api_key: str,
     history: list[dict] | None = None,
-    model: str = "gpt-4o-mini",
+    model: str = DEFAULT_CLASSIFIER_MODEL,
     request_id: str | None = None,
     lock_token: str | None = None,
 ) -> Result:
