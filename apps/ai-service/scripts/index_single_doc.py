@@ -26,7 +26,13 @@ from pgvector.asyncpg import register_vector
 from urllib.parse import urlparse, urlencode, parse_qs, urlunparse
 
 from app.config import get_settings
-from app.services.rag_service import embed_texts
+from app.services.rag_service import (
+    KnowledgeScope,
+    SHARED_CHUNKING_VERSION,
+    embed_texts,
+    prepare_shared_document_version,
+    store_shared_chunks,
+)
 
 
 def clean_url(url: str) -> str:
@@ -95,49 +101,6 @@ def extract_html_text(content: bytes) -> str:
     return text.strip()
 
 
-async def upsert_shared_doc(conn, name: str, category: str, file_url: str) -> str:
-    import uuid
-    row = await conn.fetchrow("SELECT id FROM shared_documents WHERE name = $1", name)
-    if row:
-        doc_id = str(row["id"])
-        await conn.execute(
-            'UPDATE shared_documents SET status = \'PROCESSING\'::"DocumentStatus", "fileUrl" = $2, "updatedAt" = now() WHERE id = $1',
-            doc_id, file_url or None,
-        )
-        return doc_id
-
-    doc_id = str(uuid.uuid4())
-    await conn.execute(
-        """
-        INSERT INTO shared_documents (id, name, category, vertical, "fileUrl", status, "chunkCount", "createdAt", "updatedAt")
-        VALUES ($1::uuid, $2, $3, 'HEALTHCARE'::"TenantVertical", $4, 'PROCESSING'::"DocumentStatus", 0, now(), now())
-        """,
-        doc_id, name, category, file_url or None,
-    )
-    return doc_id
-
-
-async def store_chunks(pool, doc_id: str, chunks: list, embeddings: list, page_numbers: list) -> int:
-    from pgvector.asyncpg import Vector
-    async with pool.acquire() as conn:
-        await conn.execute('DELETE FROM shared_document_chunks WHERE "documentId" = $1', doc_id)
-        for idx, (chunk, embedding) in enumerate(zip(chunks, embeddings)):
-            page_num = page_numbers[idx] if page_numbers and idx < len(page_numbers) else None
-            await conn.execute(
-                """
-                INSERT INTO shared_document_chunks
-                  (id, "documentId", "chunkIndex", "pageNumber", content, embedding, "createdAt")
-                VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, now())
-                """,
-                doc_id, idx, page_num, chunk, Vector(embedding),
-            )
-        await conn.execute(
-            'UPDATE shared_documents SET "chunkCount" = $1, status = \'PROCESSED\'::"DocumentStatus", "updatedAt" = now() WHERE id = $2',
-            len(chunks), doc_id,
-        )
-    return len(chunks)
-
-
 async def main(args) -> None:
     settings = get_settings()
     if not settings.OPENAI_API_KEY:
@@ -197,10 +160,24 @@ async def main(args) -> None:
         print(f"   Gerando embeddings ({len(chunks)} chunks)...")
         embeddings = await embed_texts(chunks, settings.OPENAI_API_KEY)
 
-        # Store
-        async with pool.acquire() as conn:
-            doc_id = await upsert_shared_doc(conn, args.name, args.category, source_url)
-        count = await store_chunks(pool, doc_id, chunks, embeddings, page_numbers)
+        # Store as one immutable clinical-source version.
+        doc_id = await prepare_shared_document_version(
+            pool,
+            name=args.name,
+            category=args.category,
+            vertical="HEALTHCARE",
+            scope=KnowledgeScope.CLINICAL,
+            chunks=chunks,
+            file_url=source_url,
+            chunking_version=SHARED_CHUNKING_VERSION,
+        )
+        count = await store_shared_chunks(
+            pool,
+            doc_id,
+            chunks,
+            embeddings,
+            page_numbers,
+        )
         print(f"\nOK: '{args.name}' indexado: {count} chunks armazenados")
 
     finally:

@@ -100,7 +100,19 @@ def _build_tools(
             try:
                 async with pool.acquire() as conn:
                     rows = await conn.fetch(
-                        "SELECT title FROM documents WHERE tenant_id = $1 AND status = 'PROCESSED' LIMIT 20",
+                        """
+                        SELECT title
+                        FROM documents
+                        WHERE "tenantId" = $1
+                          AND status = 'PROCESSED'::"DocumentStatus"
+                          AND "knowledgeScope" = 'ADMINISTRATIVE'::"KnowledgeScope"
+                          AND "isCurrent" = true
+                          AND "validFrom" <= now()
+                          AND ("validUntil" IS NULL OR "validUntil" > now())
+                          AND "contactId" IS NULL
+                          AND "caseId" IS NULL
+                        LIMIT 20
+                        """,
                         tenant_id,
                     )
                 result = (

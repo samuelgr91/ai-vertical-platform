@@ -14,17 +14,18 @@ Python service that hosts every AI agent in the platform. The main entrypoint is
 
 ## HTTP endpoints
 
-| Route                     | Purpose                                                       |
-| ------------------------- | ------------------------------------------------------------- |
-| `POST /recepcionista/run` | Healthcare receptionist — one turn                            |
-| `POST /tutor/run`         | English tutor — one turn                                      |
-| `POST /rag/index`         | Chunk + embed a document and store vectors                    |
-| `POST /audio/transcribe`  | Whisper transcription                                         |
-| `POST /agents/run`        | Vertical-agnostic router (used by the NestJS `agents` module) |
-| `GET /health`             | Backward-compatible service summary                           |
-| `GET /health/live`        | Process liveness                                              |
-| `GET /health/ready`       | PostgreSQL and required configuration readiness               |
-| `GET /metrics`            | Prometheus metrics                                            |
+| Route                     | Purpose                                                        |
+| ------------------------- | -------------------------------------------------------------- |
+| `POST /recepcionista/run` | Healthcare receptionist — one turn                             |
+| `POST /tutor/run`         | English tutor — one turn                                       |
+| `POST /rag/index/{id}`    | Validate ownership, chunk/embed one current document version   |
+| `POST /rag/query`         | Scoped retrieval plus grounded/cited answer or safe abstention |
+| `POST /audio/transcribe`  | Whisper transcription                                          |
+| `POST /agents/run`        | Vertical-agnostic router (used by the NestJS `agents` module)  |
+| `GET /health`             | Backward-compatible service summary                            |
+| `GET /health/live`        | Process liveness                                               |
+| `GET /health/ready`       | PostgreSQL and required configuration readiness                |
+| `GET /metrics`            | Prometheus metrics                                             |
 
 ## Receptionist agent — LangGraph design
 
@@ -65,6 +66,14 @@ Key files:
 - **Bounded history.** Only the latest 10 canonical `user`/`assistant` messages are sent to the classifier, with per-message and total character ceilings and a deterministic omission summary.
 - **Versioned interpretation.** The active classifier prompt is `healthcare-intent-v2.0.0`; the default model is the pinned `gpt-4o-mini-2024-07-18` snapshot. Both are visible in the classifier audit tool call.
 - **Measured interpretation.** A 72-case synthetic dataset, reviewed live-model snapshot and deterministic CI gate measure intent/safety/entities/actions and bind the snapshot to the exact classifier contract. The calibrated action threshold is `0.80`; see [`evaluation/README.md`](evaluation/README.md).
+- **Governed RAG.** Administrative, clinical and educational sources are
+  separated in SQL. Source versions, validity, embedding/chunking metadata and
+  tenant ownership are checked before retrieval. Patient-facing generation
+  accepts only validated citations and abstains on missing/conflicting sources.
+- **Measured RAG.** An independent 18-case synthetic gate calibrates
+  administrative `top_k=4` and relevance `0.45`, then scores retrieval and
+  generation on a held-out split. See
+  [`evaluation/rag/README.md`](evaluation/rag/README.md).
 - **Pre-reservation, not optimistic create.** Before asking "Posso confirmar?", we reserve the slot with a TTL. If the patient says no (or times out), the slot frees.
 
 ## Setup
@@ -116,6 +125,8 @@ python -m pytest -q
 python -m pytest tests/test_context_interpretation.py
 python -m pytest tests/test_agent_doctor_resolution.py
 python -m app.evaluation.cli gate
+python -m app.rag_evaluation.cli
+python -m pytest -q integration/test_rag_pgvector.py  # migrated test DB
 python -m pytest tests/test_handoff_persistence.py
 python -m pytest tests/test_reservation_and_dedup.py
 ```

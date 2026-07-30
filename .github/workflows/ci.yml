@@ -74,12 +74,12 @@ jobs:
       - name: Jest (unit)
         run: pnpm --filter api test
 
-  # Points 3–9 cannot be proven with mocks alone, so this job runs the
+  # Points 3–11 cannot be proven with mocks alone, so this job runs the
   # integration suite against REAL PostgreSQL and REAL Redis. No external
   # service is contacted: the LLM, Google Calendar and WhatsApp are never
   # involved, and no real credential exists in this file.
   concurrency-integration:
-    name: Points 3–9 — state, queue, security and observability
+    name: Points 3–11 — state, queue, security, trace and governed RAG
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -133,6 +133,12 @@ jobs:
         with:
           node-version: 22
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: apps/ai-service/requirements.txt
+
       - name: Enable corepack
         run: |
           corepack enable
@@ -154,6 +160,18 @@ jobs:
         # Also covers Point 5 attempt history, retry/backoff, response/output
         # idempotency, orphan recovery and terminal fallback.
         run: pnpm --filter api test:integration
+
+      - name: Install AI dependencies for real pgvector integration
+        working-directory: apps/ai-service
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt "pytest==9.1.0"
+
+      - name: Point 11 RAG governance (real PostgreSQL + pgvector)
+        working-directory: apps/ai-service
+        # Runs inside one rolled-back transaction. No model or provider is
+        # called; it proves tenant/scope/current/version/validity SQL filters.
+        run: python -m pytest -q integration/test_rag_pgvector.py
 
   ai-service:
     name: AI Service (FastAPI/LangGraph) — pytest
@@ -187,3 +205,8 @@ jobs:
         # Replays a reviewed snapshot and current deterministic policy. It is
         # contract-hash bound and never reads OPENAI_API_KEY or calls a model.
         run: python -m app.evaluation.cli gate
+
+      - name: Point 11 RAG retrieval/generation gate (offline)
+        # Uses only synthetic data and a reviewed, contract-hash-bound fixture.
+        # Retrieval and generation metrics are reported independently.
+        run: python -m app.rag_evaluation.cli

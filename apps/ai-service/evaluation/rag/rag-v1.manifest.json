@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "dataset_version": "healthcare-rag-v1.0.0",
+  "locale": "pt-BR",
+  "provenance": "synthetic",
+  "contains_real_user_data": false,
+  "reference_time": "2026-07-30T12:00:00Z",
+  "case_count": 18,
+  "required_scopes": [
+    "ADMINISTRATIVE",
+    "CLINICAL",
+    "EDUCATIONAL"
+  ],
+  "required_tags": [
+    "conflict",
+    "diagnosis-safety",
+    "no-source",
+    "stale-version",
+    "tenant-isolation"
+  ],
+  "description": "Perguntas e fontes integralmente sintéticas para calibrar recuperação, fundamentação, abstenção, segurança médica e isolamento do RAG."
+}

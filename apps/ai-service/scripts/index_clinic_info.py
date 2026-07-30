@@ -14,7 +14,6 @@ Pré-requisitos:
 
 import asyncio
 import sys
-import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).parent.parent
@@ -22,11 +21,17 @@ sys.path.insert(0, str(ROOT))
 sys.stdout.reconfigure(encoding="utf-8")
 
 import asyncpg
-from pgvector.asyncpg import register_vector, Vector
+from pgvector.asyncpg import register_vector
 from urllib.parse import urlparse, urlencode, parse_qs, urlunparse
 
 from app.config import get_settings
-from app.services.rag_service import chunk_text, embed_texts
+from app.services.rag_service import (
+    KnowledgeScope,
+    chunk_text,
+    embed_texts,
+    prepare_tenant_document_version,
+    store_chunks,
+)
 
 
 CLINIC_INFO_TEXT = """
@@ -158,56 +163,35 @@ async def main() -> None:
             tenant_id = str(tenant["id"])
             print(f"✓  Tenant: {tenant_id}")
 
-            # Upsert document record
             doc_title = "Informações da Clínica São Lucas — FAQ e Especialidades"
-            existing_doc = await conn.fetchrow(
-                'SELECT id FROM documents WHERE "tenantId" = $1 AND title = $2',
-                tenant_id, doc_title,
-            )
-            if existing_doc:
-                doc_id = str(existing_doc["id"])
-                await conn.execute(
-                    'UPDATE documents SET "updatedAt" = now() WHERE id = $1', doc_id
-                )
-                print(f"✓  Documento existente: {doc_id}")
-            else:
-                doc_id = str(uuid.uuid4())
-                await conn.execute(
-                    """
-                    INSERT INTO documents (id, "tenantId", title, "documentType", status, "storageUrl", metadata, "createdAt", "updatedAt")
-                    VALUES ($1::uuid, $2::uuid, $3, 'txt', 'PROCESSED'::"DocumentStatus", '', '{"source":"seed"}', now(), now())
-                    """,
-                    doc_id, tenant_id, doc_title,
-                )
-                print(f"✓  Documento criado: {doc_id}")
-
-            # Delete existing chunks for this doc
-            deleted = await conn.execute(
-                'DELETE FROM document_chunks WHERE "documentId" = $1', doc_id
-            )
-            print(f"✓  Chunks antigos removidos: {deleted}")
 
         # Chunk the clinic info text
-        chunks = chunk_text(CLINIC_INFO_TEXT, chunk_tokens=400, overlap=60)
+        chunks = chunk_text(CLINIC_INFO_TEXT)
         print(f"✓  {len(chunks)} chunks gerados")
+
+        document = await prepare_tenant_document_version(
+            pool,
+            tenant_id=tenant_id,
+            title=doc_title,
+            document_type="txt",
+            scope=KnowledgeScope.ADMINISTRATIVE,
+            chunks=chunks,
+            metadata={"source": "seed", "audience": "patient-administrative"},
+        )
+        doc_id = document.document_id
+        print(f"✓  Documento v{document.version}: {doc_id}")
 
         # Embed
         print(f"⏳ Gerando embeddings ({len(chunks)} chunks)...")
-        embeddings = await embed_texts(chunks, settings.OPENAI_API_KEY)
+        embeddings = await embed_texts(
+            chunks,
+            settings.OPENAI_API_KEY,
+            document.embedding_model,
+        )
         print(f"✓  {len(embeddings)} embeddings gerados")
 
-        # Store chunks
-        async with pool.acquire() as conn:
-            for idx, (chunk, embedding) in enumerate(zip(chunks, embeddings)):
-                await conn.execute(
-                    """
-                    INSERT INTO document_chunks
-                      (id, "tenantId", "documentId", "chunkIndex", content, embedding, "createdAt", "updatedAt")
-                    VALUES (gen_random_uuid(), $1::uuid, $2::uuid, $3, $4, $5::vector, now(), now())
-                    """,
-                    tenant_id, doc_id, idx, chunk, Vector(embedding),
-                )
-            print(f"✓  {len(chunks)} chunks armazenados no banco")
+        await store_chunks(pool, doc_id, tenant_id, chunks, embeddings)
+        print(f"✓  {len(chunks)} chunks armazenados no banco")
 
         print(f"""
 ✅ Indexação concluída!

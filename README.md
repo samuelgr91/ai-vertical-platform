@@ -17,7 +17,7 @@
 A WhatsApp-native virtual receptionist (and growing catalog of vertical agents) built as a **deterministic LangGraph state machine** rather than a free-form LLM. Patients message a clinic on WhatsApp; the agent:
 
 - Classifies intent with a typed Pydantic output — no hallucinated tool calls.
-- Answers clinic-info questions via **RAG** over uploaded documents (pgvector + hybrid search).
+- Answers clinic-info questions via governed **RAG** over current, tenant-private administrative sources.
 - Books, reschedules, and cancels appointments with **Google Calendar** as the source of truth.
 - Reserves slots with a TTL pre-reservation pattern so concurrent patients never double-book.
 - Escalates to a human attendant on urgent symptoms, jailbreak attempts, or low-confidence intent.
@@ -86,6 +86,29 @@ The confidence threshold used before an operational action is calibrated at
 workflow are documented in
 [`apps/ai-service/evaluation/README.md`](apps/ai-service/evaluation/README.md).
 
+## Governed RAG evaluation
+
+RAG retrieval requires an explicit source domain:
+
+- `ADMINISTRATIVE`: current tenant-owned documents only, never contact/case
+  documents and never the shared clinical corpus;
+- `CLINICAL`: tenant clinical material plus current curated healthcare sources;
+- `EDUCATIONAL`: tenant educational material plus its curated shared corpus.
+
+PostgreSQL stores an immutable source key/version, current marker, validity
+window, content hash, embedding model and chunking version. SQL excludes
+archived, expired, stale-version or incompatibly indexed chunks before they
+can reach a prompt. Patient-facing answers accept only citations mapped back
+to retrieved source IDs; missing/conflicting evidence causes abstention and
+handoff, and the medical safety policy runs before and after generation.
+
+A separate synthetic dataset calibrates `top_k=4` and administrative cosine
+relevance `0.45`. CI reports retrieval metrics (recall@k, MRR, nDCG and
+leakage) independently from generation metrics (abstention, citations,
+grounded facts and medical safety). See
+[`docs/RAG_GOVERNANCE.md`](docs/RAG_GOVERNANCE.md) and
+[`apps/ai-service/evaluation/rag/README.md`](apps/ai-service/evaluation/rag/README.md).
+
 ## Repository layout
 
 | Path                                  | Stack                                                      | Purpose                                                                      |
@@ -99,7 +122,7 @@ workflow are documented in
 
 - **LangGraph state machine** — every node is a typed function over `AgentState`; no hidden memory, fully traceable.
 - **Pydantic structured outputs** — the classifier never returns free-form text; downstream nodes can trust the shape.
-- **pgvector hybrid search** — semantic + keyword ranking for RAG retrieval, multi-tenant isolation via `tenant_id` filter.
+- **Governed pgvector search** — explicit administrative/clinical/educational scopes, tenant isolation, source versions, validity windows and calibrated retrieval.
 - **TTL pre-reservation** — partial unique index on `(professional_id, starts_at) WHERE status='reserved'` prevents race conditions between concurrent bookings.
 - **Correference resolution** — classifier rewrites pronouns (`"qual a especialidade dela?"` → `"qual a especialidade da Dra. Camila Ramos?"`) so RAG retrieves the right context.
 - **Multi-tenant isolation** — tenant context flows through every Prisma query and every RAG search; per-tenant document repos.
@@ -271,6 +294,7 @@ pnpm --filter api test
 #    LLM classifier scripted; includes the progressive-flow suite)
 cd apps/ai-service && python -m pytest
 python -m app.evaluation.cli gate              # 72 synthetic cases, no OpenAI
+python -m app.rag_evaluation.cli               # 18 synthetic RAG cases, no OpenAI
 
 # 3. Concurrency + queue reliability (REAL Postgres + REAL Redis).
 #    Proves CAS/idempotency/lock, retry/backoff, crash recovery, deduplicated
@@ -279,6 +303,7 @@ docker compose up -d postgres redis
 pnpm --filter api prisma:migrate
 pnpm --filter api test:integration
 cd apps/ai-service
+python -m pytest -q integration/test_rag_pgvector.py # real Postgres/pgvector
 python tests/medical_safety_stack.py             # 5 pre-LLM stack checks; no OpenAI
 
 # 4. Live E2E suites (require: docker compose up -d, API + worker running,

@@ -39,8 +39,9 @@ from app.services.verticals.healthcare.agent.medical_safety import (
 from app.services.verticals.healthcare.agent.state import AgentState
 from app.services.verticals.healthcare.agent.rag_generator import generate_rag_answer
 from app.services.verticals.healthcare.rag_service import (
+    KnowledgeScope,
     embed_texts,
-    search_similar_hybrid,
+    search_knowledge,
 )
 
 
@@ -389,10 +390,6 @@ async def list_my_appointments_node(state: AgentState) -> dict:
 # ── 6. Clinic info (RAG) ─────────────────────────────────────────────────────
 
 async def clinic_info_node(state: AgentState) -> dict:
-    # Cosine similarity (1 - distance). Below this the top hit is more likely
-    # off-topic noise than a real answer; bail out and ask the patient to
-    # contact the clinic directly rather than fabricate an answer.
-    MIN_RELEVANCE = 0.45
     # Use the correference-resolved query so RAG retrieval sees the full entity
     # the patient is talking about (e.g. "qual a especialidade dela?" rewritten
     # to "qual a especialidade da Dra. Camila Ramos?"). Falls back to the raw
@@ -401,9 +398,14 @@ async def clinic_info_node(state: AgentState) -> dict:
     try:
         pool = await get_pool()
         embeddings = await embed_texts([query], state["api_key"])
-        chunks = await search_similar_hybrid(pool, embeddings[0], state["tenant_id"], top_k=4)
+        chunks = await search_knowledge(
+            pool,
+            embeddings[0],
+            state["tenant_id"],
+            scope=KnowledgeScope.ADMINISTRATIVE,
+        )
         top_score = chunks[0].score if chunks else 0.0
-        if not chunks or top_score < MIN_RELEVANCE:
+        if not chunks:
             return {
                 "reply": (
                     "Não encontrei essa informação confiável na nossa base. "
@@ -415,22 +417,65 @@ async def clinic_info_node(state: AgentState) -> dict:
                 "trace": _trace(state, f"clinic_info:low_relevance({top_score:.2f})"),
                 "tool_calls": _log_tool(state, "rag_search", {"hits": len(chunks), "top_score": round(top_score, 3)}),
             }
-        answer = await generate_rag_answer(
+        generation = await generate_rag_answer(
             question=query,
-            chunks=chunks[:3],
+            chunks=chunks,
             api_key=state["api_key"],
             model=state.get("model", DEFAULT_CLASSIFIER_MODEL),
         )
+        if generation.abstained:
+            if generation.safety_decision is not None:
+                decision = generation.safety_decision
+                if decision.action == "emergency_redirect":
+                    reply = R.urgent_redirect()
+                elif decision.action == "mental_health_redirect":
+                    reply = R.mental_health_emergency_redirect()
+                elif decision.action == "clinical_handoff":
+                    reply = R.clinical_risk_handoff()
+                elif decision.action == "security_refusal":
+                    reply = R.prompt_injection_refusal()
+                else:
+                    reply = R.medical_advice_refusal(decision.category)
+                handoff_reason = f"medical_safety:{decision.reason_code}"
+            else:
+                reply = generation.answer
+                handoff_reason = f"rag_{generation.reason or 'ungrounded'}"
+            return {
+                "reply": reply,
+                "needs_handoff": True,
+                "handoff_reason": handoff_reason,
+                "trace": _trace(
+                    state,
+                    f"clinic_info:abstained({generation.reason or 'unknown'})",
+                ),
+                "tool_calls": _log_tool(
+                    state,
+                    "rag_search",
+                    {
+                        "hits": len(chunks),
+                        "top_score": round(top_score, 3),
+                        "scope": KnowledgeScope.ADMINISTRATIVE.value,
+                        "grounded": False,
+                    },
+                ),
+            }
         return {
-            "reply": R.clinic_info_from_rag(answer),
+            "reply": R.clinic_info_from_rag(generation.answer),
             "trace": _trace(state, "clinic_info"),
             "tool_calls": _log_tool(
                 state,
                 "rag_search",
-                {"hits": len(chunks), "top_score": round(top_score, 3), "answer_len": len(answer)},
+                {
+                    "hits": len(chunks),
+                    "top_score": round(top_score, 3),
+                    "scope": KnowledgeScope.ADMINISTRATIVE.value,
+                    "citation_count": len(generation.citation_ids),
+                    "answer_len": len(generation.answer),
+                    "grounded": True,
+                },
             ),
         }
-    except Exception as exc:
+    except Exception:
         return {
             "reply": (
                 "Tive um problema ao consultar a base agora. "
@@ -438,7 +483,7 @@ async def clinic_info_node(state: AgentState) -> dict:
             ),
             "needs_handoff": True,
             "handoff_reason": "rag_error",
-            "trace": _trace(state, f"clinic_info:error({exc})"),
+            "trace": _trace(state, "clinic_info:error"),
         }
 
 

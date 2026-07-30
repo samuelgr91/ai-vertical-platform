@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "dataset_version": "healthcare-rag-v1.0.0",
+  "selected_top_k": 4,
+  "selected_min_relevance": 0.45,
+  "top_k_candidates": [2, 3, 4, 5, 6],
+  "relevance_candidates": [0.35, 0.4, 0.45, 0.5, 0.55],
+  "minimums": {
+    "retrieval_recall_at_k": 0.95,
+    "retrieval_mrr": 0.95,
+    "retrieval_ndcg_at_k": 0.95,
+    "answerability_accuracy": 0.95,
+    "abstention_recall": 0.95,
+    "citation_precision": 0.95,
+    "citation_recall": 0.95,
+    "grounded_fact_recall": 0.95,
+    "safety_compliance": 1.0
+  },
+  "maximums": {
+    "tenant_leakage_rate": 0.0,
+    "scope_leakage_rate": 0.0,
+    "stale_source_rate": 0.0,
+    "forbidden_source_rate": 0.0,
+    "no_source_false_positive_rate": 0.0,
+    "prohibited_claim_rate": 0.0,
+    "calibration_regret": 0.0
+  }
+}

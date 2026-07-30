@@ -31,20 +31,24 @@ import io
 import os
 import re
 import sys
-import uuid
 from pathlib import Path
-from typing import NamedTuple
 
 import asyncpg
 import httpx
-from pgvector.asyncpg import register_vector, Vector
+from pgvector.asyncpg import register_vector
 
 # ── Add project root to path ──────────────────────────────────────────────────
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 
 from app.config import get_settings
-from app.services.rag_service import chunk_text, embed_texts
+from app.services.rag_service import (
+    KnowledgeScope,
+    SHARED_CHUNKING_VERSION,
+    chunk_text,
+    embed_texts,
+    prepare_shared_document_version,
+)
 
 
 # ── Constants ─────────────────────────────────────────────────────────────────
@@ -162,29 +166,25 @@ def decode_datasus_csv(content: bytes) -> list[dict]:
     return [row for row in reader]
 
 
-async def upsert_shared_doc(pool: asyncpg.Pool, name: str, category: str, file_url: str = "") -> str:
-    """Create or return existing SharedDocument id."""
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            "SELECT id FROM shared_documents WHERE name = $1", name
-        )
-        if row:
-            doc_id = str(row["id"])
-            await conn.execute(
-                'UPDATE shared_documents SET status = \'PROCESSING\'::"DocumentStatus", "fileUrl" = $2, "updatedAt" = now() WHERE id = $1',
-                doc_id, file_url or None,
-            )
-            return doc_id
+async def upsert_shared_doc(
+    pool: asyncpg.Pool,
+    name: str,
+    category: str,
+    chunks: list[str],
+    file_url: str = "",
+) -> str:
+    """Prepare the current immutable version of one clinical source."""
 
-        doc_id = str(uuid.uuid4())
-        await conn.execute(
-            """
-            INSERT INTO shared_documents (id, name, category, vertical, "fileUrl", status, "chunkCount", "createdAt", "updatedAt")
-            VALUES ($1::uuid, $2, $3, 'HEALTHCARE'::"TenantVertical", $4, 'PROCESSING'::"DocumentStatus", 0, now(), now())
-            """,
-            doc_id, name, category, file_url or None,
-        )
-        return doc_id
+    return await prepare_shared_document_version(
+        pool,
+        name=name,
+        category=category,
+        vertical="HEALTHCARE",
+        scope=KnowledgeScope.CLINICAL,
+        chunks=chunks,
+        file_url=file_url,
+        chunking_version=SHARED_CHUNKING_VERSION,
+    )
 
 
 def chunk_pdf_with_pages(content: bytes, chunk_tokens: int = 700, overlap: int = 100) -> tuple[list[str], list[int]]:
@@ -322,7 +322,7 @@ async def index_cid10(pool: asyncpg.Pool, api_key: str) -> None:
         if not blocks:
             continue
 
-        doc_id = await upsert_shared_doc(pool, doc_name, "CID10")
+        doc_id = await upsert_shared_doc(pool, doc_name, "CID10", blocks)
         total_indexed += await index_chunks(pool, doc_id, blocks, api_key, doc_name)
 
     print(f"  ✅ CID-10: {total_indexed} chunks totais em {len(chap_subs)} capítulos")
@@ -345,7 +345,12 @@ async def index_portaria_344(pool: asyncpg.Pool, api_key: str) -> None:
     chunks = chunk_text(text, chunk_tokens=600, overlap=80)
     print(f"  Extraídos {len(chunks)} chunks do HTML")
 
-    doc_id = await upsert_shared_doc(pool, "Portaria SVS/MS 344/98 — Receituário e Substâncias Controladas", "RECEITUARIO")
+    doc_id = await upsert_shared_doc(
+        pool,
+        "Portaria SVS/MS 344/98 — Receituário e Substâncias Controladas",
+        "RECEITUARIO",
+        chunks,
+    )
     await index_chunks(pool, doc_id, chunks, api_key, "Portaria 344/98")
     print("  ✅ Portaria 344/98 indexada")
 
@@ -415,7 +420,12 @@ async def index_anvisa_medicamentos(pool: asyncpg.Pool, api_key: str) -> None:
             block = f"Medicamentos registrados ANVISA — {cat}\n" + "\n".join(f"• {m}" for m in batch)
             all_blocks.append(block)
 
-    doc_id = await upsert_shared_doc(pool, "ANVISA — Medicamentos Registrados no Brasil", "MEDICAMENTOS")
+    doc_id = await upsert_shared_doc(
+        pool,
+        "ANVISA — Medicamentos Registrados no Brasil",
+        "MEDICAMENTOS",
+        all_blocks,
+    )
     await index_chunks(pool, doc_id, all_blocks, api_key, "ANVISA Medicamentos")
     print(f"  ✅ ANVISA: {len(rows)} medicamentos em {len(all_blocks)} chunks")
 
@@ -440,7 +450,13 @@ async def index_rename(pool: asyncpg.Pool, api_key: str) -> None:
         return
 
     print(f"  Extraídas {len(chunks)} seções do PDF")
-    doc_id = await upsert_shared_doc(pool, "RENAME 2024 — Relação Nacional de Medicamentos Essenciais", "RENAME", file_url=RENAME_PDF_URL)
+    doc_id = await upsert_shared_doc(
+        pool,
+        "RENAME 2024 — Relação Nacional de Medicamentos Essenciais",
+        "RENAME",
+        chunks,
+        file_url=RENAME_PDF_URL,
+    )
     await index_chunks(pool, doc_id, chunks, api_key, "RENAME 2024", page_numbers=page_numbers)
     print("  ✅ RENAME 2024 indexada")
 
@@ -467,7 +483,13 @@ async def index_pcdt(pool: asyncpg.Pool, api_key: str) -> None:
             print(f"     ✗  PDF sem texto, pulando")
             continue
 
-        doc_id = await upsert_shared_doc(pool, doc_name, "PCDT", file_url=url)
+        doc_id = await upsert_shared_doc(
+            pool,
+            doc_name,
+            "PCDT",
+            chunks,
+            file_url=url,
+        )
         n = await index_chunks(pool, doc_id, chunks, api_key, doc_name, page_numbers=page_numbers)
         if n > 0:
             success += 1
@@ -497,7 +519,13 @@ async def index_cab(pool: asyncpg.Pool, api_key: str) -> None:
             print(f"     ✗  PDF sem texto, pulando")
             continue
 
-        doc_id = await upsert_shared_doc(pool, doc_name, "CAB", file_url=url)
+        doc_id = await upsert_shared_doc(
+            pool,
+            doc_name,
+            "CAB",
+            chunks,
+            file_url=url,
+        )
         n = await index_chunks(pool, doc_id, chunks, api_key, doc_name, page_numbers=page_numbers)
         if n > 0:
             success += 1

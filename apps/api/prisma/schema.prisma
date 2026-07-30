@@ -55,6 +55,13 @@ enum DocumentStatus {
   ARCHIVED
 }
 
+// Point 11: retrieval callers select one knowledge domain explicitly.
+enum KnowledgeScope {
+  ADMINISTRATIVE
+  CLINICAL
+  EDUCATIONAL
+}
+
 enum ConversationChannel {
   WEB
   WHATSAPP
@@ -347,15 +354,24 @@ model Event {
 }
 
 model Document {
-  id           String         @id @default(uuid()) @db.Uuid
-  tenantId     String         @db.Uuid
-  contactId    String?        @db.Uuid
-  caseId       String?        @db.Uuid
-  title        String
-  documentType String
-  storageUrl   String?
-  status       DocumentStatus @default(PENDING)
-  metadata     Json?
+  id              String         @id @default(uuid()) @db.Uuid
+  tenantId        String         @db.Uuid
+  contactId       String?        @db.Uuid
+  caseId          String?        @db.Uuid
+  title           String
+  documentType    String
+  storageUrl      String?
+  status          DocumentStatus @default(PENDING)
+  knowledgeScope  KnowledgeScope @default(CLINICAL)
+  sourceKey       String         @default(uuid()) @db.Uuid
+  version         Int            @default(1)
+  isCurrent       Boolean        @default(true)
+  validFrom       DateTime       @default(now())
+  validUntil      DateTime?
+  contentHash     String?        @db.VarChar(64)
+  embeddingModel  String         @default("text-embedding-3-small") @db.VarChar(100)
+  chunkingVersion String         @default("semantic-512-v2") @db.VarChar(32)
+  metadata        Json?
 
   tenant     Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   contact    Contact?        @relation(fields: [contactId], references: [id], onDelete: SetNull)
@@ -365,18 +381,25 @@ model Document {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
+  @@unique([tenantId, sourceKey, version])
   @@index([tenantId])
   @@index([tenantId, documentType])
+  @@index([tenantId, knowledgeScope, isCurrent, status])
+  @@index([sourceKey, version])
   @@map("documents")
 }
 
 model DocumentChunk {
-  id           String @id @default(uuid()) @db.Uuid
-  tenantId     String @db.Uuid
-  documentId   String @db.Uuid
-  chunkIndex   Int    @default(0)
-  content      String
-  metadata     Json?
+  id              String @id @default(uuid()) @db.Uuid
+  tenantId        String @db.Uuid
+  documentId      String @db.Uuid
+  documentVersion Int    @default(1)
+  chunkIndex      Int    @default(0)
+  content         String
+  contentHash     String? @db.VarChar(64)
+  embeddingModel  String @default("text-embedding-3-small") @db.VarChar(100)
+  chunkingVersion String @default("semantic-512-v2") @db.VarChar(32)
+  metadata        Json?
   /// pgvector embedding — managed via raw SQL, not Prisma migrations
   embedding    Unsupported("vector(1536)")?
 
@@ -387,6 +410,7 @@ model DocumentChunk {
 
   @@index([tenantId])
   @@index([documentId])
+  @@index([documentId, documentVersion])
   @@map("document_chunks")
 }
 
@@ -726,28 +750,45 @@ model TenantAgent {
 }
 
 model SharedDocument {
-  id         String         @id @default(uuid()) @db.Uuid
-  name       String
-  category   String
-  vertical   TenantVertical
-  fileUrl    String?
-  status     DocumentStatus @default(PENDING)
-  chunkCount Int            @default(0)
+  id              String         @id @default(uuid()) @db.Uuid
+  name            String
+  category        String
+  vertical        TenantVertical
+  knowledgeScope  KnowledgeScope @default(CLINICAL)
+  fileUrl         String?
+  status          DocumentStatus @default(PENDING)
+  chunkCount      Int            @default(0)
+  sourceKey       String         @default(uuid()) @db.Uuid
+  version         Int            @default(1)
+  isCurrent       Boolean        @default(true)
+  validFrom       DateTime       @default(now())
+  validUntil      DateTime?
+  contentHash     String?        @db.VarChar(64)
+  embeddingModel  String         @default("text-embedding-3-small") @db.VarChar(100)
+  chunkingVersion String         @default("semantic-512-v2") @db.VarChar(32)
 
   chunks SharedDocumentChunk[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
+  @@unique([sourceKey, version])
+  @@index([vertical, knowledgeScope, isCurrent, status])
+  @@index([sourceKey, version])
   @@map("shared_documents")
 }
 
 model SharedDocumentChunk {
-  id         String @id @default(uuid()) @db.Uuid
-  documentId String @db.Uuid
-  chunkIndex Int    @default(0)
-  pageNumber Int?
-  content    String
+  id              String @id @default(uuid()) @db.Uuid
+  documentId      String @db.Uuid
+  documentVersion Int    @default(1)
+  chunkIndex      Int    @default(0)
+  pageNumber      Int?
+  content         String
+  contentHash     String? @db.VarChar(64)
+  embeddingModel  String @default("text-embedding-3-small") @db.VarChar(100)
+  chunkingVersion String @default("semantic-512-v2") @db.VarChar(32)
+  metadata        Json?
   /// pgvector embedding — managed via raw SQL
   embedding  Unsupported("vector(1536)")?
 
@@ -756,6 +797,7 @@ model SharedDocumentChunk {
   createdAt DateTime @default(now())
 
   @@index([documentId])
+  @@index([documentId, documentVersion])
   @@map("shared_document_chunks")
 }
 

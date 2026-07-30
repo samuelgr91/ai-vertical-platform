@@ -17,7 +17,12 @@ from dataclasses import dataclass
 import asyncpg
 from langchain_openai import ChatOpenAI
 
-from .rag_service import embed_texts, search_similar_hybrid, ChunkResult
+from .rag_service import (
+    ChunkResult,
+    KnowledgeScope,
+    embed_texts,
+    search_similar_hybrid,
+)
 
 
 # ── Query Expansion ───────────────────────────────────────────────────────────
@@ -135,7 +140,13 @@ async def _retrieve(
     # 3. Search with each query (broad: top_k*2 per query)
     search_k = max(top_k * 2, 12)
     tasks = [
-        search_similar_hybrid(pool, emb, tenant_id, top_k=search_k)
+        search_similar_hybrid(
+            pool,
+            emb,
+            tenant_id,
+            top_k=search_k,
+            scope=KnowledgeScope.CLINICAL,
+        )
         for emb in embeddings
     ]
     results_per_query = await asyncio.gather(*tasks)

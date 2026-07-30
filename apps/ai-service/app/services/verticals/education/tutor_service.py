@@ -381,12 +381,24 @@ async def run_tutor(
         """
         try:
             from app.database import get_pool
-            from app.services.verticals.healthcare.rag_service import embed_texts, search_similar_hybrid
+            from app.services.verticals.healthcare.rag_service import (
+                KnowledgeScope,
+                embed_texts,
+                search_similar_hybrid,
+            )
             pool = await get_pool()
-            embeddings = await embed_texts([query])
+            settings = get_settings()
+            embeddings = await embed_texts([query], settings.OPENAI_API_KEY)
             if not embeddings:
                 return "Conteúdo pedagógico não encontrado."
-            chunks = await search_similar_hybrid(pool, embeddings[0], tenant_id, top_k=4, vertical="EDUCATION")
+            chunks = await search_similar_hybrid(
+                pool,
+                embeddings[0],
+                tenant_id,
+                top_k=4,
+                vertical="EDUCATION",
+                scope=KnowledgeScope.EDUCATIONAL,
+            )
             if not chunks:
                 return "Nenhum conteúdo pedagógico encontrado para essa consulta na base compartilhada."
             parts = []

@@ -2,7 +2,7 @@ import { config } from 'dotenv';
 import { resolve } from 'node:path';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient } from '../src/generated/prisma/client';
-import { TenantVertical, DocumentStatus, MessageSenderType, ApprovalStatus, Plan, AgentSlug } from '../src/generated/prisma/enums';
+import { TenantVertical, DocumentStatus, KnowledgeScope, MessageSenderType, ApprovalStatus, Plan, AgentSlug } from '../src/generated/prisma/enums';
 
 config({ path: resolve(process.cwd(), '../../.env') });
 
@@ -383,6 +383,8 @@ async function main() {
       title: 'Protocolo de Anamnese Cardiovascular',
       documentType: 'pdf',
       status: DocumentStatus.PROCESSED,
+      knowledgeScope: KnowledgeScope.CLINICAL,
+      chunkingVersion: 'seed-static-v1',
       storageUrl: 'https://res.cloudinary.com/dbt5xxaqn/image/upload/v1/ai-vertical/placeholder-cardio.pdf',
       metadata: { pages: 12, source: 'seed' },
     },
@@ -397,6 +399,8 @@ async function main() {
       title: 'Orientações Pós-Consulta Ortopédica',
       documentType: 'pdf',
       status: DocumentStatus.PROCESSED,
+      knowledgeScope: KnowledgeScope.CLINICAL,
+      chunkingVersion: 'seed-static-v1',
       storageUrl: 'https://res.cloudinary.com/dbt5xxaqn/image/upload/v1/ai-vertical/placeholder-ortho.pdf',
       metadata: { pages: 8, source: 'seed' },
     },
@@ -418,10 +422,14 @@ async function main() {
   for (const chunk of [...chunksCardio, ...chunksOrtho]) {
     const documentId = chunksCardio.includes(chunk) ? docCardio.id : docOrtho.id;
     await prisma.$executeRaw`
-      INSERT INTO document_chunks (id, "tenantId", "documentId", "chunkIndex", content, embedding, "createdAt", "updatedAt")
+      INSERT INTO document_chunks (
+        id, "tenantId", "documentId", "documentVersion", "chunkIndex",
+        content, "embeddingModel", "chunkingVersion", embedding,
+        "createdAt", "updatedAt"
+      )
       VALUES (
-        ${chunk.id}::uuid, ${tenant.id}::uuid, ${documentId}::uuid,
-        ${chunk.idx}, ${chunk.content},
+        ${chunk.id}::uuid, ${tenant.id}::uuid, ${documentId}::uuid, 1,
+        ${chunk.idx}, ${chunk.content}, 'text-embedding-3-small', 'seed-static-v1',
         ${zeroVector}::vector,
         NOW(), NOW()
       ) ON CONFLICT (id) DO NOTHING
@@ -576,7 +584,15 @@ O campo aviso deve sempre conter: "Este documento é um rascunho gerado por IA. 
     const existing = await prisma.sharedDocument.findFirst({ where: { name: doc.name } });
     if (!existing) {
       await prisma.sharedDocument.create({
-        data: { name: doc.name, category: doc.category, vertical: TenantVertical.HEALTHCARE, status: DocumentStatus.PENDING, chunkCount: 0 },
+        data: {
+          name: doc.name,
+          category: doc.category,
+          vertical: TenantVertical.HEALTHCARE,
+          knowledgeScope: KnowledgeScope.CLINICAL,
+          status: DocumentStatus.PENDING,
+          chunkCount: 0,
+          chunkingVersion: 'seed-static-v1',
+        },
       });
     }
   }

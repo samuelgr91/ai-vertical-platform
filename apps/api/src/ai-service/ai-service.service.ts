@@ -8,6 +8,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { safeErrorSummary } from '../common/security/safe-error';
 import type { AgentHistoryMessage } from '../conversations/agent-history';
+import { KnowledgeScope } from '../generated/prisma/enums';
 import { MetricsService } from '../observability/metrics.service';
 import { ObservabilityContextService } from '../observability/observability-context.service';
 import { StructuredLoggerService } from '../observability/structured-logger.service';
@@ -30,6 +31,14 @@ export interface RagSource {
   chunk_index: number;
   snippet: string;
   score: number;
+  document_version: number;
+  knowledge_scope: KnowledgeScope;
+  source_kind: 'TENANT' | 'SHARED';
+  citation_id: string;
+  cited: boolean;
+  source_url: string;
+  page_number: number | null;
+  category: string;
 }
 
 export interface RagQueryResponse {
@@ -37,6 +46,11 @@ export interface RagQueryResponse {
   sources: RagSource[];
   model: string;
   tokens_used: number;
+  grounded: boolean;
+  abstained: boolean;
+  handoff_required: boolean;
+  handoff_reason: string | null;
+  safety_decision?: Record<string, string> | null;
 }
 
 export interface ReceptionistReply {
@@ -349,7 +363,10 @@ export class AiServiceService {
   async queryRag(
     query: string,
     tenantId: string,
-    topK = 5,
+    topK?: number,
+    knowledgeScope: KnowledgeScope = KnowledgeScope.ADMINISTRATIVE,
+    minRelevance?: number,
+    documentIds?: string[],
   ): Promise<RagQueryResponse> {
     const { data } = await firstValueFrom(
       this.http.post<RagQueryResponse>(
@@ -358,6 +375,9 @@ export class AiServiceService {
           query,
           tenant_id: tenantId,
           top_k: topK,
+          knowledge_scope: knowledgeScope,
+          min_relevance: minRelevance,
+          document_ids: documentIds,
         },
         { headers: this.internalAuthHeaders() },
       ),

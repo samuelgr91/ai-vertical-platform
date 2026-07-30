@@ -1,11 +1,26 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
 import * as path from 'node:path';
-import { DocumentStatus } from '../generated/prisma/enums';
+import { Prisma } from '../generated/prisma/client';
+import {
+  DocumentStatus,
+  KnowledgeScope,
+  TenantVertical,
+} from '../generated/prisma/enums';
 import { PrismaService } from '../prisma/prisma.service';
 import { StorageService } from '../storage/storage.service';
 import { AiServiceService } from '../ai-service/ai-service.service';
 import { safeErrorSummary } from '../common/security/safe-error';
-import { CreateDocumentDto } from './dto/create-document.dto';
+import {
+  CreateDocumentDto,
+  DocumentGovernanceDto,
+  UploadDocumentOptionsDto,
+} from './dto/create-document.dto';
 
 const STATUS_MAP: Record<DocumentStatus, 'processing' | 'indexed' | 'failed'> =
   {
@@ -28,7 +43,7 @@ export class DocumentsService {
 
   async findAll(tenantId: string) {
     const docs = await this.prisma.document.findMany({
-      where: { tenantId },
+      where: { tenantId, isCurrent: true },
       include: { _count: { select: { chunks: true } } },
       orderBy: { createdAt: 'desc' },
     });
@@ -45,20 +60,24 @@ export class DocumentsService {
   }
 
   async create(tenantId: string, dto: CreateDocumentDto, uploadedBy: string) {
-    const doc = await this.prisma.document.create({
-      data: {
-        tenantId,
-        title: dto.title,
-        documentType: dto.documentType,
-        contactId: dto.contactId,
-        caseId: dto.caseId,
-        status: DocumentStatus.PENDING,
-        metadata: {
-          sizeKb: dto.sizeKb ?? 0,
-          uploadedBy: dto.uploadedBy ?? uploadedBy,
-        },
+    const governance = await this.resolveGovernance(
+      tenantId,
+      dto,
+      dto.contactId,
+      dto.caseId,
+    );
+    const doc = await this.createVersion({
+      tenantId,
+      title: dto.title,
+      documentType: dto.documentType,
+      contactId: dto.contactId,
+      caseId: dto.caseId,
+      status: DocumentStatus.PENDING,
+      metadata: {
+        sizeKb: dto.sizeKb ?? 0,
+        uploadedBy: dto.uploadedBy ?? uploadedBy,
       },
-      include: { _count: { select: { chunks: true } } },
+      ...governance,
     });
     return this.toResponse(doc);
   }
@@ -67,7 +86,7 @@ export class DocumentsService {
     tenantId: string,
     file: Express.Multer.File,
     uploadedBy: string,
-    extra: { contactId?: string; caseId?: string },
+    extra: UploadDocumentOptionsDto,
   ) {
     const { publicUrl, storagePath } = await this.storage.saveFile(
       file,
@@ -78,23 +97,27 @@ export class DocumentsService {
       'DOCUMENTO';
     const sizeKb = Math.round(file.size / 1024);
 
-    const doc = await this.prisma.document.create({
-      data: {
-        tenantId,
-        title: file.originalname,
-        documentType: ext,
-        storageUrl: publicUrl,
-        contactId: extra.contactId,
-        caseId: extra.caseId,
-        status: DocumentStatus.PROCESSING,
-        metadata: {
-          sizeKb,
-          uploadedBy,
-          storagePath,
-          mimeType: file.mimetype,
-        },
+    const governance = await this.resolveGovernance(
+      tenantId,
+      extra,
+      extra.contactId,
+      extra.caseId,
+    );
+    const doc = await this.createVersion({
+      tenantId,
+      title: file.originalname,
+      documentType: ext,
+      storageUrl: publicUrl,
+      contactId: extra.contactId,
+      caseId: extra.caseId,
+      status: DocumentStatus.PROCESSING,
+      metadata: {
+        sizeKb,
+        uploadedBy,
+        storagePath,
+        mimeType: file.mimetype,
       },
-      include: { _count: { select: { chunks: true } } },
+      ...governance,
     });
 
     // Fire-and-forget: index in the AI Service asynchronously
@@ -118,11 +141,115 @@ export class DocumentsService {
     return this.toResponse(doc);
   }
 
+  private async resolveGovernance(
+    tenantId: string,
+    input: DocumentGovernanceDto,
+    contactId?: string,
+    caseId?: string,
+  ) {
+    let knowledgeScope = input.knowledgeScope;
+    if (!knowledgeScope) {
+      if (contactId || caseId) {
+        knowledgeScope = KnowledgeScope.CLINICAL;
+      } else {
+        const tenant = await this.prisma.tenant.findUnique({
+          where: { id: tenantId },
+          select: { vertical: true },
+        });
+        knowledgeScope =
+          tenant?.vertical === TenantVertical.EDUCATION
+            ? KnowledgeScope.EDUCATIONAL
+            : KnowledgeScope.ADMINISTRATIVE;
+      }
+    }
+    if (
+      knowledgeScope === KnowledgeScope.ADMINISTRATIVE &&
+      (contactId || caseId)
+    ) {
+      throw new BadRequestException(
+        'INVALID_KNOWLEDGE_SCOPE: administrative sources cannot be linked to a contact or case',
+      );
+    }
+
+    const validFrom = input.validFrom ? new Date(input.validFrom) : new Date();
+    const validUntil = input.validUntil
+      ? new Date(input.validUntil)
+      : undefined;
+    if (validUntil && validUntil <= validFrom) {
+      throw new BadRequestException(
+        'INVALID_VALIDITY_WINDOW: validUntil must be later than validFrom',
+      );
+    }
+
+    return {
+      knowledgeScope,
+      sourceKey: input.sourceKey,
+      validFrom,
+      validUntil,
+    };
+  }
+
+  private async createVersion(
+    data: Omit<Prisma.DocumentCreateManyInput, 'version' | 'isCurrent'>,
+  ) {
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        let version = 1;
+        if (data.sourceKey) {
+          const latest = await tx.document.findFirst({
+            where: {
+              tenantId: data.tenantId,
+              sourceKey: data.sourceKey,
+            },
+            orderBy: { version: 'desc' },
+            select: { version: true },
+          });
+          version = (latest?.version ?? 0) + 1;
+          await tx.document.updateMany({
+            where: {
+              tenantId: data.tenantId,
+              sourceKey: data.sourceKey,
+              isCurrent: true,
+            },
+            data: { isCurrent: false },
+          });
+        }
+
+        return tx.document.create({
+          data: {
+            ...data,
+            version,
+            isCurrent: true,
+          },
+          include: { _count: { select: { chunks: true } } },
+        });
+      });
+    } catch (error: unknown) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+      ) {
+        throw new ConflictException(
+          'DOCUMENT_VERSION_CONFLICT: retry from the current source version',
+        );
+      }
+      throw error;
+    }
+  }
+
   private toResponse(doc: {
     id: string;
     title: string;
     documentType: string;
     status: DocumentStatus;
+    knowledgeScope: KnowledgeScope;
+    sourceKey: string;
+    version: number;
+    isCurrent: boolean;
+    validFrom: Date;
+    validUntil: Date | null;
+    embeddingModel: string;
+    chunkingVersion: string;
     metadata: unknown;
     createdAt: Date;
     _count: { chunks: number };
@@ -135,6 +262,14 @@ export class DocumentsService {
       sizeKb: (meta.sizeKb as number) ?? 0,
       status: STATUS_MAP[doc.status] ?? 'processing',
       chunks: doc._count.chunks,
+      knowledgeScope: doc.knowledgeScope,
+      sourceKey: doc.sourceKey,
+      version: doc.version,
+      isCurrent: doc.isCurrent,
+      validFrom: doc.validFrom.toISOString(),
+      validUntil: doc.validUntil?.toISOString() ?? null,
+      embeddingModel: doc.embeddingModel,
+      chunkingVersion: doc.chunkingVersion,
       uploadedBy: (meta.uploadedBy as string) ?? '',
       uploadedAt: doc.createdAt.toISOString(),
     };
