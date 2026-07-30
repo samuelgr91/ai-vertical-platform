@@ -28,6 +28,7 @@ from app.services.verticals.healthcare.agent.doctors import (
 from app.services.verticals.healthcare.agent.intent import (
     CLASSIFIER_PROMPT_VERSION,
     DEFAULT_CLASSIFIER_MODEL,
+    INTENT_ACTION_CONFIDENCE_THRESHOLD,
     classify_intent,
 )
 from app.services.verticals.healthcare.agent.medical_safety import (
@@ -1500,7 +1501,11 @@ async def out_of_scope_node(state: AgentState) -> dict:
 async def unknown_node(state: AgentState) -> dict:
     # Includes both "classifier said unknown" and "confidence was too low to act".
     confidence = state.get("confidence", 0.0) or 0.0
-    reason = "low_confidence" if confidence < 0.6 else "unknown_intent"
+    reason = (
+        "low_confidence"
+        if confidence < INTENT_ACTION_CONFIDENCE_THRESHOLD
+        else "unknown_intent"
+    )
     return {
         "reply": R.unknown_intent(),
         "needs_handoff": True,

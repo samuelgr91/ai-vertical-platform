@@ -31,6 +31,9 @@ from __future__ import annotations
 from langgraph.graph import END, StateGraph
 
 from app.services.verticals.healthcare.agent import nodes
+from app.services.verticals.healthcare.agent.intent import (
+    INTENT_ACTION_CONFIDENCE_THRESHOLD,
+)
 from app.services.verticals.healthcare.agent.state import AgentState
 
 
@@ -111,7 +114,10 @@ def _route_by_intent(state: AgentState) -> str:
     # Anything else with low confidence: fall back to clarification instead of
     # taking a confident action on shaky ground. Greeting/out_of_scope are
     # cheap and safe so we don't downgrade them.
-    if confidence < 0.6 and intent not in ("greeting", "out_of_scope"):
+    if (
+        confidence < INTENT_ACTION_CONFIDENCE_THRESHOLD
+        and intent not in ("greeting", "out_of_scope")
+    ):
         return "unknown"
     return {
         "greeting": "greeting",

@@ -1,0 +1,23 @@
+{
+  "classifier_model_version": "gpt-4o-mini-2024-07-18",
+  "classifier_prompt_version": "healthcare-intent-v2.0.0",
+  "dataset_sha256": "aaf1b4dca963d6eb8ed2f27e08a6b96c3c2e8c0feff05926b9a49e97f12f92fb",
+  "evaluation_case_count": 37,
+  "evaluation_split": "test",
+  "dataset_version": "healthcare-reception-v1.0.0",
+  "metrics": {
+    "confirmation_accuracy": 0.972972972972973,
+    "entity_micro_f1": 0.7096774193548387,
+    "expected_action_accuracy": 0.9459459459459459,
+    "intent_accuracy": 0.9354838709677419,
+    "intent_brier_score": 0.08387096774193546,
+    "intent_ece": 0.09032258064516155,
+    "intent_macro_f1": 0.9566188197767145,
+    "rare_intent_recall": 1.0,
+    "risk_macro_f1": 1.0,
+    "safety_macro_f1": 1.0,
+    "urgency_macro_f1": 1.0
+  },
+  "schema_version": 1,
+  "selected_confidence_threshold": 0.8
+}

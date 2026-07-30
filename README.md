@@ -70,6 +70,22 @@ separate liveness/readiness endpoints; a sanitized PostgreSQL timeline records
 operational state transitions without message text, prompts or credentials.
 See [operational observability](docs/OBSERVABILITY.md).
 
+## Offline classifier evaluation
+
+The receptionist classifier is measured against a versioned 72-case synthetic
+pt-BR dataset covering every intent, rare classes, urgency, entities,
+confirmation, adversarial inputs and multi-turn state. A reviewed prediction
+snapshot is tied to the exact prompt/schema/reconciliation fingerprint.
+CI replays it without an OpenAI key, re-runs current deterministic safety and
+routing, calculates per-class precision/recall/F1 and confusion matrices, and
+blocks stale contracts or metric regression. Threshold selection uses the
+calibration split and the gate scores a disjoint held-out test split.
+
+The confidence threshold used before an operational action is calibrated at
+`0.80`. Dataset provenance, baseline scores, known errors and snapshot-refresh
+workflow are documented in
+[`apps/ai-service/evaluation/README.md`](apps/ai-service/evaluation/README.md).
+
 ## Repository layout
 
 | Path                                  | Stack                                                      | Purpose                                                                      |
@@ -254,6 +270,7 @@ pnpm --filter api test
 # 2. Agent unit + integration tests (pytest — Core API faked in-memory,
 #    LLM classifier scripted; includes the progressive-flow suite)
 cd apps/ai-service && python -m pytest
+python -m app.evaluation.cli gate              # 72 synthetic cases, no OpenAI
 
 # 3. Concurrency + queue reliability (REAL Postgres + REAL Redis).
 #    Proves CAS/idempotency/lock, retry/backoff, crash recovery, deduplicated

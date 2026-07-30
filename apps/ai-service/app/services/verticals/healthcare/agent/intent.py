@@ -6,12 +6,22 @@ patient said into a typed payload that the state machine then validates.
 """
 from __future__ import annotations
 
+import hashlib
+import inspect
+import json
+from datetime import datetime
 from typing import Literal
 
 from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+)
 
 from app.services.verticals.healthcare.agent.conversation_context import (
     prepare_history,
@@ -29,6 +39,33 @@ from app.services.verticals.healthcare.agent.medical_safety import (
 
 CLASSIFIER_PROMPT_VERSION = "healthcare-intent-v2.0.0"
 DEFAULT_CLASSIFIER_MODEL = "gpt-4o-mini-2024-07-18"
+# Selected on the synthetic calibration split in Point 10. Scores are stable
+# through 0.80 and regress from 0.85 onward; ties prefer the safer threshold.
+INTENT_ACTION_CONFIDENCE_THRESHOLD = 0.80
+
+IntentName = Literal[
+    "greeting",
+    "clinic_info",
+    "pricing_query",
+    "clinic_hours",
+    "clinic_address",
+    "clinic_contact",
+    "clinic_insurances",
+    "clinic_payment",
+    "list_doctors",
+    "availability_query",
+    "schedule",
+    "reschedule",
+    "cancel",
+    "list_my_appointments",
+    "confirm",
+    "decline",
+    "urgent",
+    "out_of_scope",
+    "unknown",
+]
+
+RiskName = Literal["none", "urgent", "medical_advice"]
 
 
 class IntentResult(BaseModel):
@@ -36,35 +73,20 @@ class IntentResult(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    intent: Literal[
-        "greeting",
-        "clinic_info",
-        "pricing_query",
-        "clinic_hours",
-        "clinic_address",
-        "clinic_contact",
-        "clinic_insurances",
-        "clinic_payment",
-        "list_doctors",
-        "availability_query",
-        "schedule",
-        "reschedule",
-        "cancel",
-        "list_my_appointments",
-        "confirm",
-        "decline",
-        "urgent",
-        "out_of_scope",
-        "unknown",
-    ] = Field(description="What the patient is trying to do in this single turn.")
+    intent: IntentName = Field(
+        description="What the patient is trying to do in this single turn."
+    )
 
     confidence: float = Field(
         ge=0.0,
         le=1.0,
-        description="0..1. Below 0.6 we should ask a clarifying question instead of acting.",
+        description=(
+            "0..1. Below the calibrated action threshold the graph asks a "
+            "clarifying question instead of acting."
+        ),
     )
 
-    risk: Literal["none", "urgent", "medical_advice"] = Field(
+    risk: RiskName = Field(
         description=(
             "'urgent' for any sign of medical emergency (dor no peito, falta de ar, "
             "desmaio, sangramento, AVC, ideação suicida...). 'medical_advice' for "
@@ -92,6 +114,7 @@ class IntentResult(BaseModel):
 
     date_iso: str | None = Field(
         default=None,
+        pattern=r"^\d{4}-\d{2}-\d{2}$",
         description=(
             "Date in YYYY-MM-DD. Use the resolved dates table for 'hoje', "
             "'amanhã', 'segunda', '19/06'. Null if no date implied."
@@ -100,6 +123,7 @@ class IntentResult(BaseModel):
 
     time_brt: str | None = Field(
         default=None,
+        pattern=r"^\d{2}:\d{2}$",
         description="Explicit clock time HH:MM (24h). Null if not stated.",
     )
 
@@ -166,6 +190,29 @@ class IntentResult(BaseModel):
             "the patient is NOT third_party. When in doubt, false."
         ),
     )
+
+    @field_validator(
+        "doctor_name",
+        "specialty",
+        "date_iso",
+        "time_brt",
+        "period",
+        "user_choice",
+        "resolved_query",
+        mode="before",
+    )
+    @classmethod
+    def normalise_null_sentinels(cls, value):
+        """Normalize explicit null sentinels while rejecting other bad data."""
+
+        if isinstance(value, str) and value.strip().casefold() in {
+            "",
+            "null",
+            "none",
+            "n/a",
+        }:
+            return None
+        return value
 
 
 _SYSTEM_TEMPLATE = """\
@@ -261,6 +308,59 @@ def _flow_state_prompt(
     return "\n".join(lines)
 
 
+def classifier_contract_fingerprint(
+    model: str = DEFAULT_CLASSIFIER_MODEL,
+) -> str:
+    """Stable hash tying an offline prediction snapshot to runtime behavior.
+
+    Point 10 keeps CI deterministic by replaying a reviewed prediction snapshot
+    instead of contacting a live model. The snapshot is accepted only while
+    the prompt, strict output schema, flow projection and deterministic
+    reconciliation code are unchanged. Any material classifier edit therefore
+    requires an explicit, reviewable snapshot refresh.
+    """
+
+    # Imported lazily to avoid the graph -> intent module cycle during normal
+    # startup. At fingerprint time intent.py is already initialized, so the
+    # import is safe and binds the snapshot to the actual runtime routers
+    # rather than only to the evaluation-side projection.
+    from app.services.verticals.healthcare.agent import graph as runtime_graph
+
+    contract = {
+        "prompt_version": CLASSIFIER_PROMPT_VERSION,
+        "model_version": model,
+        "system_template": _SYSTEM_TEMPLATE,
+        "intent_schema": IntentResult.model_json_schema(),
+        "null_normalizer_source": inspect.getsource(
+            IntentResult.normalise_null_sentinels
+        ),
+        "flow_projection_source": inspect.getsource(_flow_state_prompt),
+        "reconciliation_source": inspect.getsource(reconcile_interpretation),
+        "date_prompt_source": inspect.getsource(date_context_prompt),
+        "weekday_guard_source": inspect.getsource(enforce_weekday),
+        "runtime_router_sources": {
+            "after_pre_safety": inspect.getsource(
+                runtime_graph._after_pre_safety
+            ),
+            "after_safety": inspect.getsource(runtime_graph._after_safety),
+            "flow_gate": inspect.getsource(runtime_graph._flow_gate),
+            "route_by_intent": inspect.getsource(
+                runtime_graph._route_by_intent
+            ),
+            "after_confirm_decline": inspect.getsource(
+                runtime_graph._after_confirm_decline
+            ),
+        },
+    }
+    canonical = json.dumps(
+        contract,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
 # Compatibility exports for Point 2 callers. The full policy now lives in
 # medical_safety.py and also runs before the classifier.
 def is_medication_advice_request(message: str) -> bool:
@@ -303,12 +403,13 @@ async def classify_intent(
     step: str | None = None,
     flow_context: dict | None = None,
     pending_action: dict | None = None,
+    reference_time: datetime | None = None,
 ) -> IntentResult:
     history_window = prepare_history(history)
     classifier = build_classifier(api_key, model)
     system_content = _SYSTEM_TEMPLATE.format(
         prompt_version=CLASSIFIER_PROMPT_VERSION,
-        date_context=date_context_prompt(),
+        date_context=date_context_prompt(reference_time),
         structured_state=_flow_state_prompt(
             flow,
             step,
@@ -316,6 +417,7 @@ async def classify_intent(
             pending_action,
         ),
     )
+
     if history_window.omission_summary:
         system_content += f"\n\n{history_window.omission_summary}"
     system = SystemMessage(content=system_content)
@@ -335,7 +437,7 @@ async def classify_intent(
         result = _invalid_output_fallback(message)
 
     # Code owns calendar arithmetic, not the model.
-    corrected = enforce_weekday(message, result.date_iso)
+    corrected = enforce_weekday(message, result.date_iso, reference_time)
     if corrected != result.date_iso:
         result.date_iso = corrected
 

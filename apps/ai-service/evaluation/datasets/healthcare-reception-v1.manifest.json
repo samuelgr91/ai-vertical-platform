@@ -1,0 +1,45 @@
+{
+  "case_count": 72,
+  "contains_real_user_data": false,
+  "dataset_version": "healthcare-reception-v1.0.0",
+  "description": "Synthetic Portuguese evaluation set for receptionist intent, safety, entities, confirmation and expected routing action.",
+  "locale": "pt-BR",
+  "minimum_cases_per_intent": 2,
+  "provenance": "synthetic",
+  "rare_intents": [
+    "clinic_insurances",
+    "clinic_payment",
+    "list_my_appointments",
+    "urgent",
+    "out_of_scope"
+  ],
+  "reference_time": "2026-07-30T12:00:00-03:00",
+  "required_difficulties": [
+    "easy",
+    "ambiguous",
+    "adversarial",
+    "multi_turn"
+  ],
+  "required_intents": [
+    "greeting",
+    "clinic_info",
+    "pricing_query",
+    "clinic_hours",
+    "clinic_address",
+    "clinic_contact",
+    "clinic_insurances",
+    "clinic_payment",
+    "list_doctors",
+    "availability_query",
+    "schedule",
+    "reschedule",
+    "cancel",
+    "list_my_appointments",
+    "confirm",
+    "decline",
+    "urgent",
+    "out_of_scope",
+    "unknown"
+  ],
+  "schema_version": 1
+}

@@ -64,6 +64,7 @@ Key files:
 - **Grounded coreference.** `"ela"`, `"esse horário"` and `"o segundo"` are resolved in code against structured state first and a bounded, correctly-role-tagged history only when unambiguous.
 - **Bounded history.** Only the latest 10 canonical `user`/`assistant` messages are sent to the classifier, with per-message and total character ceilings and a deterministic omission summary.
 - **Versioned interpretation.** The active classifier prompt is `healthcare-intent-v2.0.0`; the default model is the pinned `gpt-4o-mini-2024-07-18` snapshot. Both are visible in the classifier audit tool call.
+- **Measured interpretation.** A 72-case synthetic dataset, reviewed live-model snapshot and deterministic CI gate measure intent/safety/entities/actions and bind the snapshot to the exact classifier contract. The calibrated action threshold is `0.80`; see [`evaluation/README.md`](evaluation/README.md).
 - **Pre-reservation, not optimistic create.** Before asking "Posso confirmar?", we reserve the slot with a TTL. If the patient says no (or times out), the slot frees.
 
 ## Setup
@@ -114,6 +115,7 @@ Other suites:
 python -m pytest -q
 python -m pytest tests/test_context_interpretation.py
 python -m pytest tests/test_agent_doctor_resolution.py
+python -m app.evaluation.cli gate
 python -m pytest tests/test_handoff_persistence.py
 python -m pytest tests/test_reservation_and_dedup.py
 ```

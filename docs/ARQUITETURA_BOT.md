@@ -252,7 +252,10 @@ curl -X POST http://127.0.0.1:8000/recepcionista/run \
 # 2. Suíte E2E (45 cenários adversariais)
 cd apps/ai-service && python tests/test_agent_e2e.py
 
-# 3. Ver o trace de um turno (que nós foram visitados)
+# 3. Avaliação offline versionada (72 casos sintéticos, sem OpenAI)
+python -m app.evaluation.cli gate
+
+# 4. Ver o trace de um turno (que nós foram visitados)
 # → no response JSON, campo "trace" lista os nodes em ordem
 ```
 
@@ -270,6 +273,7 @@ cd apps/ai-service && python tests/test_agent_e2e.py
 | Webhook + dedup                                     | [`webhooks.service.ts`](../apps/api/src/webhooks/webhooks.service.ts)                                           |
 | Cliente HTTP que o agente usa                       | [`backend.py`](../apps/ai-service/app/services/verticals/healthcare/agent/backend.py)                           |
 | Correlação, métricas e auditoria sem dados clínicos | [`OBSERVABILITY.md`](OBSERVABILITY.md)                                                                          |
+| Dataset, calibração e matriz de confusão            | [`evaluation/README.md`](../apps/ai-service/evaluation/README.md)                                               |
 
 ---
 
