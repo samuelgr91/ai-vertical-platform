@@ -20,5 +20,7 @@ python-multipart==0.0.12
 langgraph==0.3.5
 langchain-openai==0.3.18
 langchain-core==0.3.61
+# Point 9: Prometheus exposition for HTTP, agent and dependency metrics.
+prometheus-client==0.26.0
 # Studio (YouTube ingest)
 yt-dlp==2025.1.26

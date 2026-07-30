@@ -36,6 +36,9 @@ import { ConversationLockService } from '../src/redis/conversation-lock.service'
 import { RedisService } from '../src/redis/redis.service';
 import type { EventsService } from '../src/events/events.service';
 import type { PrismaService } from '../src/prisma/prisma.service';
+import { MetricsService } from '../src/observability/metrics.service';
+import { ObservabilityContextService } from '../src/observability/observability-context.service';
+import { ObservabilityEventService } from '../src/observability/observability-event.service';
 
 const DATABASE_URL = process.env.DATABASE_URL;
 
@@ -93,7 +96,8 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
   let pending: PendingActionPayload;
 
   beforeAll(async () => {
-    if (!DATABASE_URL) throw new Error('DATABASE_URL required for integration tests');
+    if (!DATABASE_URL)
+      throw new Error('DATABASE_URL required for integration tests');
     clientA = makeClient();
     clientB = makeClient();
     await clientA.$connect();
@@ -120,7 +124,11 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
     // tests never interfere and nothing pre-existing is mutated.
     const suffix = randomUUID().slice(0, 8);
     const tenant = await clientA.tenant.create({
-      data: { name: `p3-${suffix}`, slug: `p3-${suffix}`, vertical: 'HEALTHCARE' },
+      data: {
+        name: `p3-${suffix}`,
+        slug: `p3-${suffix}`,
+        vertical: 'HEALTHCARE',
+      },
     });
     tenantId = tenant.id;
     const contact = await clientA.contact.create({
@@ -170,9 +178,68 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
     expect(row?.version).toBe(1);
   });
 
+  it('persists a sanitized state-mutation audit event with version evidence', async () => {
+    const context = new ObservabilityContextService();
+    const metrics = new MetricsService();
+    const audit = new ObservabilityEventService(
+      clientA as unknown as PrismaService,
+      context,
+      metrics,
+    );
+    const instrumented = new ConversationAgentStateService(
+      clientA as unknown as PrismaService,
+      eventsStub,
+      locks,
+      context,
+      metrics,
+      audit,
+    );
+    const correlationId = `point9-state-${randomUUID()}`;
+    const root = context.createRoot('core-api', { correlationId });
+
+    const result = await context.run(root, () =>
+      instrumented.upsertPendingAction(
+        tenantId,
+        conversationId,
+        pending,
+        null,
+        opts(0, 'point9-state-mutation'),
+      ),
+    );
+    expect(result.version).toBe(1);
+
+    const event = await clientA.agentObservabilityEvent.findFirstOrThrow({
+      where: {
+        conversationId,
+        eventCode: 'agent_state.mutation.completed',
+      },
+    });
+    expect(event).toMatchObject({
+      tenantId,
+      conversationId,
+      correlationId,
+      stage: 'state_mutation',
+      outcome: 'success',
+      errorCode: null,
+    });
+    expect(event.attributes).toEqual({
+      operation: 'UPSERT_PENDING_ACTION',
+      expectedVersion: 0,
+      resultVersion: 1,
+      replayed: false,
+    });
+    expect(JSON.stringify(event)).not.toContain(pending.summary);
+  });
+
   it('refuses a create when the caller claims a version it cannot have', async () => {
     await expect(
-      svcA.upsertPendingAction(tenantId, conversationId, pending, null, opts(5)),
+      svcA.upsertPendingAction(
+        tenantId,
+        conversationId,
+        pending,
+        null,
+        opts(5),
+      ),
     ).rejects.toBeInstanceOf(StateVersionConflictError);
     const row = await clientA.conversationAgentState.findUnique({
       where: { conversationId },
@@ -181,7 +248,13 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
   });
 
   it('TWO INSTANCES racing the same version: exactly one wins, version advances once', async () => {
-    await svcA.upsertPendingAction(tenantId, conversationId, pending, null, opts(0));
+    await svcA.upsertPendingAction(
+      tenantId,
+      conversationId,
+      pending,
+      null,
+      opts(0),
+    );
 
     // Both read version 1 and both try to write it — launched together so they
     // genuinely contend inside Postgres.
@@ -206,9 +279,7 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
     const rejected = [resA, resB].filter((r) => r.status === 'rejected');
     expect(fulfilled).toHaveLength(1);
     expect(rejected).toHaveLength(1);
-    expect((rejected[0] as PromiseRejectedResult).reason).toBeInstanceOf(
-      StateVersionConflictError,
-    );
+    expect(rejected[0].reason).toBeInstanceOf(StateVersionConflictError);
 
     // The database is the arbiter: exactly one increment happened.
     const row = await clientA.conversationAgentState.findUnique({
@@ -218,7 +289,9 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
 
     // …and the surviving summary belongs to the winner, not a blend.
     const winner = (fulfilled[0] as PromiseFulfilledResult<any>).value;
-    expect((row?.pendingAction as any).summary).toBe(winner.pendingAction.summary);
+    expect((row?.pendingAction as any).summary).toBe(
+      winner.pendingAction.summary,
+    );
 
     // The loser wrote no ledger row (its transaction rolled back).
     const ledger = await clientA.conversationAgentStateMutation.findMany({
@@ -228,7 +301,13 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
   });
 
   it('a stale write never lands, even long after the fact', async () => {
-    await svcA.upsertPendingAction(tenantId, conversationId, pending, null, opts(0));
+    await svcA.upsertPendingAction(
+      tenantId,
+      conversationId,
+      pending,
+      null,
+      opts(0),
+    );
     await svcA.upsertPendingAction(
       tenantId,
       conversationId,
@@ -255,8 +334,18 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
   });
 
   it('clearing keeps a tombstone so the version never restarts (ABA)', async () => {
-    await svcA.upsertPendingAction(tenantId, conversationId, pending, null, opts(0));
-    const cleared = await svcA.clearAgentState(tenantId, conversationId, opts(1));
+    await svcA.upsertPendingAction(
+      tenantId,
+      conversationId,
+      pending,
+      null,
+      opts(0),
+    );
+    const cleared = await svcA.clearAgentState(
+      tenantId,
+      conversationId,
+      opts(1),
+    );
     expect(cleared.version).toBe(2);
 
     const row = await clientA.conversationAgentState.findUnique({
@@ -269,7 +358,13 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
 
     // An old request believing the row is absent cannot resurrect itself.
     await expect(
-      svcB.upsertPendingAction(tenantId, conversationId, pending, null, opts(0)),
+      svcB.upsertPendingAction(
+        tenantId,
+        conversationId,
+        pending,
+        null,
+        opts(0),
+      ),
     ).rejects.toBeInstanceOf(StateVersionConflictError);
 
     const recreated = await svcA.upsertPendingAction(
@@ -283,7 +378,13 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
   });
 
   it('a rejected mutation leaves no partial write and no version bump', async () => {
-    await svcA.upsertPendingAction(tenantId, conversationId, pending, null, opts(0));
+    await svcA.upsertPendingAction(
+      tenantId,
+      conversationId,
+      pending,
+      null,
+      opts(0),
+    );
     await expect(
       svcA.upsertAgentState(
         tenantId,
@@ -400,8 +501,20 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
   it('TWO IDENTICAL CONCURRENT requests execute once and both get the same answer', async () => {
     const key = 'req-99:persist-state';
     const [a, b] = await Promise.all([
-      svcA.upsertPendingAction(tenantId, conversationId, pending, null, opts(0, key)),
-      svcB.upsertPendingAction(tenantId, conversationId, pending, null, opts(0, key)),
+      svcA.upsertPendingAction(
+        tenantId,
+        conversationId,
+        pending,
+        null,
+        opts(0, key),
+      ),
+      svcB.upsertPendingAction(
+        tenantId,
+        conversationId,
+        pending,
+        null,
+        opts(0, key),
+      ),
     ]);
 
     // Same result for both callers…
@@ -447,7 +560,13 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
 
   it('keys are isolated between conversations and between tenants', async () => {
     const key = 'chave-compartilhada';
-    await svcA.upsertPendingAction(tenantId, conversationId, pending, null, opts(0, key));
+    await svcA.upsertPendingAction(
+      tenantId,
+      conversationId,
+      pending,
+      null,
+      opts(0, key),
+    );
 
     // Another conversation, same tenant, same key → really executes.
     const conv2 = await clientA.conversation.create({
@@ -466,7 +585,11 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
     // Another tenant entirely.
     const suffix = randomUUID().slice(0, 8);
     const tenant2 = await clientA.tenant.create({
-      data: { name: `p3b-${suffix}`, slug: `p3b-${suffix}`, vertical: 'HEALTHCARE' },
+      data: {
+        name: `p3b-${suffix}`,
+        slug: `p3b-${suffix}`,
+        vertical: 'HEALTHCARE',
+      },
     });
     try {
       const contact2 = await clientA.contact.create({
@@ -506,7 +629,9 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
     const held = await locks.acquire(tenantId, conversationId);
     expect(held).not.toBeNull();
     try {
-      const competitor = await locks.acquire(tenantId, conversationId, { waitMs: 200 });
+      const competitor = await locks.acquire(tenantId, conversationId, {
+        waitMs: 200,
+      });
       expect(competitor).toBeNull();
 
       const otherConversation = await locks.acquire(tenantId, randomUUID());
@@ -524,14 +649,18 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
       expect(await locks.release(impostor)).toBe(false);
       expect(await locks.renew(impostor)).toBe(false);
       // Still owned by the original holder.
-      expect(await locks.isHeld(tenantId, conversationId, held!.token)).toBe(true);
+      expect(await locks.isHeld(tenantId, conversationId, held!.token)).toBe(
+        true,
+      );
     } finally {
       await locks.release(held!);
     }
   });
 
   it('a real lock expires on its own so a dead holder cannot wedge the conversation', async () => {
-    const shortLived = await locks.acquire(tenantId, conversationId, { ttlMs: 300 });
+    const shortLived = await locks.acquire(tenantId, conversationId, {
+      ttlMs: 300,
+    });
     expect(shortLived).not.toBeNull();
     await new Promise((r) => setTimeout(r, 450));
     const next = await locks.acquire(tenantId, conversationId, { waitMs: 200 });
@@ -561,7 +690,9 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
     });
     expect(row).toBeNull();
 
-    const fresh = await locks.acquire(tenantId, conversationId, { waitMs: 500 });
+    const fresh = await locks.acquire(tenantId, conversationId, {
+      waitMs: 500,
+    });
     expect(fresh).not.toBeNull();
     try {
       // The current owner still writes normally.
@@ -581,7 +712,13 @@ describe('Point 3 — real PostgreSQL + Redis concurrency', () => {
   it('even without any lock, Postgres still prevents a lost update', async () => {
     // Deliberately no lock tokens: this is the guarantee that survives a total
     // Redis outage.
-    await svcA.upsertPendingAction(tenantId, conversationId, pending, null, opts(0));
+    await svcA.upsertPendingAction(
+      tenantId,
+      conversationId,
+      pending,
+      null,
+      opts(0),
+    );
 
     const results = await Promise.allSettled(
       Array.from({ length: 5 }, (_, i) =>

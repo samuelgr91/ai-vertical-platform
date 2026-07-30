@@ -42,7 +42,19 @@ CONTACT = "contact-1"
 DOC_CAMILA = {"id": "doc-camila", "name": "Dra. Camila Ramos", "specialty": "Dermatologia"}
 DOC_JOAO = {"id": "doc-joao", "name": "Dr. João Prado", "specialty": "Cardiologia"}
 
-DATE = "2026-07-30"  # quinta-feira (future relative to repo clock)
+def _future_weekday_iso(weekday: int) -> str:
+    """Return the next occurrence of a weekday, never today.
+
+    Flow fixtures must remain future-dated regardless of when the suite runs.
+    The previous fixed date became "today" on 2026-07-30 and made the 09:00
+    appointment legitimately expire while the test was running.
+    """
+    today_brt = datetime.now(timezone(timedelta(hours=-3))).date()
+    days_ahead = (weekday - today_brt.weekday()) % 7 or 7
+    return (today_brt + timedelta(days=days_ahead)).isoformat()
+
+
+DATE = _future_weekday_iso(3)  # next Thursday
 # BRT = UTC-3 → 09:00, 14:00, 15:00 BRT
 SLOTS = [
     f"{DATE}T12:00:00.000Z",
@@ -1192,7 +1204,7 @@ def test_e2e_p2_04_reschedule_to_a_closed_day_is_never_promised():
         world = World()
         ida, idb = _seed_two_appointments(world)
         # The clinic has NO slots on this date (closed day).
-        closed_day = "2026-08-02"
+        closed_day = _future_weekday_iso(6)  # next Sunday
         world.slots[(DOC_JOAO["id"], closed_day)] = []
         h = Harness(world)
 

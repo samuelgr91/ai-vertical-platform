@@ -43,7 +43,13 @@ describe('environment security validation', () => {
     });
 
     const worker = withoutMetaSecret();
-    expect(validateWorkerEnv(worker)).toEqual(worker);
+    expect(validateWorkerEnv(worker)).toEqual({
+      ...worker,
+      READINESS_TIMEOUT_MS: '2000',
+      WORKER_OBSERVABILITY_PORT: '9464',
+      OBSERVABILITY_EVENT_RETENTION_DAYS: '30',
+      OBSERVABILITY_RETENTION_INTERVAL_MS: '3600000',
+    });
   });
 
   it('rejects development placeholders in production', () => {

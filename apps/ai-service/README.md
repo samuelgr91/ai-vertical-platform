@@ -14,14 +14,17 @@ Python service that hosts every AI agent in the platform. The main entrypoint is
 
 ## HTTP endpoints
 
-| Route | Purpose |
-| --- | --- |
-| `POST /recepcionista/run` | Healthcare receptionist — one turn |
-| `POST /tutor/run` | English tutor — one turn |
-| `POST /rag/index` | Chunk + embed a document and store vectors |
-| `POST /audio/transcribe` | Whisper transcription |
-| `POST /agents/run` | Vertical-agnostic router (used by the NestJS `agents` module) |
-| `GET /health` | Liveness probe |
+| Route                     | Purpose                                                       |
+| ------------------------- | ------------------------------------------------------------- |
+| `POST /recepcionista/run` | Healthcare receptionist — one turn                            |
+| `POST /tutor/run`         | English tutor — one turn                                      |
+| `POST /rag/index`         | Chunk + embed a document and store vectors                    |
+| `POST /audio/transcribe`  | Whisper transcription                                         |
+| `POST /agents/run`        | Vertical-agnostic router (used by the NestJS `agents` module) |
+| `GET /health`             | Backward-compatible service summary                           |
+| `GET /health/live`        | Process liveness                                              |
+| `GET /health/ready`       | PostgreSQL and required configuration readiness               |
+| `GET /metrics`            | Prometheus metrics                                            |
 
 ## Receptionist agent — LangGraph design
 
@@ -39,17 +42,17 @@ every reply ──► deterministic output safety guard ──► Core API
 
 Key files:
 
-| File | Responsibility |
-| --- | --- |
-| [`agent/state.py`](app/services/verticals/healthcare/agent/state.py) | `AgentState` TypedDict — every field every node reads/writes |
-| [`agent/intent.py`](app/services/verticals/healthcare/agent/intent.py) | Versioned, concise Pydantic classifier for linguistic interpretation |
+| File                                                                                               | Responsibility                                                                                        |
+| -------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| [`agent/state.py`](app/services/verticals/healthcare/agent/state.py)                               | `AgentState` TypedDict — every field every node reads/writes                                          |
+| [`agent/intent.py`](app/services/verticals/healthcare/agent/intent.py)                             | Versioned, concise Pydantic classifier for linguistic interpretation                                  |
 | [`agent/conversation_context.py`](app/services/verticals/healthcare/agent/conversation_context.py) | Deterministic history window, confirmations, option parsing, state authority and grounded coreference |
-| [`agent/medical_safety.py`](app/services/verticals/healthcare/agent/medical_safety.py) | Versioned pre-LLM policy, classifier reconciliation and post-output guard |
-| [`agent/nodes.py`](app/services/verticals/healthcare/agent/nodes.py) | All graph nodes — one Python function each |
-| [`agent/graph.py`](app/services/verticals/healthcare/agent/graph.py) | LangGraph wiring + routing edges |
-| [`agent/backend.py`](app/services/verticals/healthcare/agent/backend.py) | HTTP client to NestJS `apps/api` |
-| [`agent/renderer.py`](app/services/verticals/healthcare/agent/renderer.py) | Deterministic message templates (no LLM for final text in most cases) |
-| [`agent/rag_generator.py`](app/services/verticals/healthcare/agent/rag_generator.py) | RAG answer generation grounded only on retrieved chunks |
+| [`agent/medical_safety.py`](app/services/verticals/healthcare/agent/medical_safety.py)             | Versioned pre-LLM policy, classifier reconciliation and post-output guard                             |
+| [`agent/nodes.py`](app/services/verticals/healthcare/agent/nodes.py)                               | All graph nodes — one Python function each                                                            |
+| [`agent/graph.py`](app/services/verticals/healthcare/agent/graph.py)                               | LangGraph wiring + routing edges                                                                      |
+| [`agent/backend.py`](app/services/verticals/healthcare/agent/backend.py)                           | HTTP client to NestJS `apps/api`                                                                      |
+| [`agent/renderer.py`](app/services/verticals/healthcare/agent/renderer.py)                         | Deterministic message templates (no LLM for final text in most cases)                                 |
+| [`agent/rag_generator.py`](app/services/verticals/healthcare/agent/rag_generator.py)               | RAG answer generation grounded only on retrieved chunks                                               |
 
 ### Design invariants
 
@@ -77,10 +80,13 @@ cp .env.example .env  # OPENAI_API_KEY, DATABASE_URL, CORE_API_URL, INTERNAL_SER
 uvicorn main:app --reload --port 8000
 ```
 
-All routes except `GET /health` require `X-Internal-Token`. Startup fails when
-`INTERNAL_SERVICE_TOKEN` is missing or shorter than 32 characters; use the same
-environment-specific value in the Core API and worker. See
-[`../../docs/SECURITY_OPERATIONS.md`](../../docs/SECURITY_OPERATIONS.md).
+All routes except health/readiness and metrics require `X-Internal-Token`.
+Startup fails when `INTERNAL_SERVICE_TOKEN` is missing or shorter than 32
+characters; use the same environment-specific value in the Core API and
+worker. Correlation IDs and W3C trace context are propagated automatically,
+without logging prompts or conversation text. See
+[`../../docs/SECURITY_OPERATIONS.md`](../../docs/SECURITY_OPERATIONS.md) and
+[`../../docs/OBSERVABILITY.md`](../../docs/OBSERVABILITY.md).
 
 ## Testing
 

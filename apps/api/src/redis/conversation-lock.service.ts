@@ -1,7 +1,9 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'node:crypto';
 import { RedisService } from './redis.service';
+import { MetricsService } from '../observability/metrics.service';
+import { StructuredLoggerService } from '../observability/structured-logger.service';
 
 /**
  * Point 3 — distributed per-conversation lock.
@@ -53,6 +55,8 @@ export class ConversationLockService {
   constructor(
     private readonly redis: RedisService,
     private readonly config: ConfigService,
+    @Optional() private readonly metrics?: MetricsService,
+    @Optional() private readonly structured?: StructuredLoggerService,
   ) {}
 
   private get ttlMs(): number {
@@ -82,9 +86,20 @@ export class ConversationLockService {
     conversationId: string,
     opts: { waitMs?: number; ttlMs?: number } = {},
   ): Promise<LockHandle | null> {
+    const started = performance.now();
     if (!this.redis.isAvailable()) {
       this.logger.warn(
         `Redis indisponível ao tentar lock de ${conversationId} — sem coordenação`,
+      );
+      this.metrics?.observeLock(
+        'redis_unavailable',
+        performance.now() - started,
+      );
+      this.structured?.warn(
+        'conversation.lock.unavailable',
+        'lock',
+        'unavailable',
+        { errorCode: 'REDIS_UNAVAILABLE' },
       );
       return null;
     }
@@ -98,19 +113,39 @@ export class ConversationLockService {
     for (;;) {
       try {
         const res = await client.set(key, token, 'PX', ttlMs, 'NX');
-        if (res === 'OK') return { key, token, ttlMs };
-      } catch (err) {
-        this.logger.warn(
-          `Falha ao adquirir lock de ${conversationId}: ${(err as Error).message}`,
+        if (res === 'OK') {
+          this.metrics?.observeLock('acquired', performance.now() - started);
+          return { key, token, ttlMs };
+        }
+      } catch {
+        this.logger.warn(`Falha ao adquirir lock de ${conversationId}`);
+        this.metrics?.observeLock('redis_error', performance.now() - started);
+        this.structured?.warn(
+          'conversation.lock.acquire_failed',
+          'lock',
+          'unavailable',
+          { errorCode: 'REDIS_OPERATION_FAILED' },
         );
         return null;
       }
 
-      if (Date.now() >= deadline) return null;
+      if (Date.now() >= deadline) {
+        this.metrics?.observeLock('timeout', performance.now() - started);
+        this.structured?.warn(
+          'conversation.lock.timeout',
+          'lock',
+          'unavailable',
+          { errorCode: 'CONVERSATION_LOCK_TIMEOUT' },
+        );
+        return null;
+      }
 
       // Jitter so competing waiters do not synchronise into lockstep polling.
       const jitter = Math.floor(Math.random() * this.retryMs);
-      const delay = Math.min(this.retryMs + jitter, Math.max(deadline - Date.now(), 1));
+      const delay = Math.min(
+        this.retryMs + jitter,
+        Math.max(deadline - Date.now(), 1),
+      );
       await new Promise((r) => setTimeout(r, delay));
     }
   }
@@ -121,10 +156,17 @@ export class ConversationLockService {
     try {
       const res = (await this.redis
         .getClient()
-        .eval(RENEW_SCRIPT, 1, handle.key, handle.token, String(handle.ttlMs))) as number;
+        .eval(
+          RENEW_SCRIPT,
+          1,
+          handle.key,
+          handle.token,
+          String(handle.ttlMs),
+        )) as number;
       return res === 1;
-    } catch (err) {
-      this.logger.warn(`Falha ao renovar lock: ${(err as Error).message}`);
+    } catch {
+      this.logger.warn('Falha ao renovar lock');
+      this.metrics?.observeLock('renew_failed');
       return false;
     }
   }
@@ -141,10 +183,9 @@ export class ConversationLockService {
         .getClient()
         .eval(RELEASE_SCRIPT, 1, handle.key, handle.token)) as number;
       return res === 1;
-    } catch (err) {
-      this.logger.warn(
-        `Falha ao liberar lock (TTL cuidará disso): ${(err as Error).message}`,
-      );
+    } catch {
+      this.logger.warn('Falha ao liberar lock; o TTL fará a expiração');
+      this.metrics?.observeLock('release_failed');
       return false;
     }
   }
@@ -191,17 +232,20 @@ export class ConversationLockService {
 
     let lost = false;
     let renewalInFlight: Promise<void> = Promise.resolve();
-    const timer = setInterval(() => {
-      renewalInFlight = renewalInFlight.then(async () => {
-        if (lost) return;
-        const ok = await this.renew(handle);
-        if (ok) return;
-        lost = true;
-        this.logger.warn(
-          `Lock de ${conversationId} perdido durante a execução — resultado será descartado`,
-        );
-      });
-    }, Math.max(Math.floor(handle.ttlMs / 2), 1_000));
+    const timer = setInterval(
+      () => {
+        renewalInFlight = renewalInFlight.then(async () => {
+          if (lost) return;
+          const ok = await this.renew(handle);
+          if (ok) return;
+          lost = true;
+          this.logger.warn(
+            `Lock de ${conversationId} perdido durante a execução — resultado será descartado`,
+          );
+        });
+      },
+      Math.max(Math.floor(handle.ttlMs / 2), 1_000),
+    );
 
     try {
       const result = await fn(handle);
@@ -210,7 +254,11 @@ export class ConversationLockService {
 
       // Also verify at the end. This catches a short lease that expired before
       // the first renewal tick or a Redis outage that began during `fn`.
-      if (lost || !(await this.isHeld(tenantId, conversationId, handle.token))) {
+      if (
+        lost ||
+        !(await this.isHeld(tenantId, conversationId, handle.token))
+      ) {
+        this.metrics?.observeLock('lost');
         return { acquired: false, reason: 'lost' };
       }
       return { acquired: true, result };

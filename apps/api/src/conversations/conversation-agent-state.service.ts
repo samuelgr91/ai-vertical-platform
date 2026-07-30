@@ -1,10 +1,20 @@
-import { Injectable, Logger } from '@nestjs/common';
-import { BadRequestException, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  HttpException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  Optional,
+} from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import { EventsService } from '../events/events.service';
 import { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { ConversationLockService } from '../redis/conversation-lock.service';
+import { MetricsService } from '../observability/metrics.service';
+import { ObservabilityContextService } from '../observability/observability-context.service';
+import { ObservabilityEventService } from '../observability/observability-event.service';
+import { StructuredLoggerService } from '../observability/structured-logger.service';
 import {
   ConversationLockLostError,
   ConversationNotFoundError,
@@ -167,6 +177,10 @@ export class ConversationAgentStateService {
     private readonly prisma: PrismaService,
     private readonly eventsService: EventsService,
     private readonly locks: ConversationLockService,
+    @Optional() private readonly observability?: ObservabilityContextService,
+    @Optional() private readonly metrics?: MetricsService,
+    @Optional() private readonly operationalEvents?: ObservabilityEventService,
+    @Optional() private readonly structured?: StructuredLoggerService,
   ) {}
 
   // ── Reads ────────────────────────────────────────────────────────────────
@@ -280,7 +294,10 @@ export class ConversationAgentStateService {
       conversationId,
       operation: 'UPSERT_PENDING_ACTION',
       options,
-      payloadForHash: { pendingAction, expiresAt: expiresAt?.toISOString() ?? null },
+      payloadForHash: {
+        pendingAction,
+        expiresAt: expiresAt?.toISOString() ?? null,
+      },
       buildNextState: (current) => ({
         ...current,
         pendingAction: pendingAction as unknown as Prisma.JsonValue,
@@ -374,7 +391,8 @@ export class ConversationAgentStateService {
         flow: input.flow,
         step: input.step,
         context: input.context,
-        flowExpiresAt: input.flowExpiresAt?.toISOString() ?? input.flowExpiresAt,
+        flowExpiresAt:
+          input.flowExpiresAt?.toISOString() ?? input.flowExpiresAt,
       },
       buildNextState: (current) => ({
         pendingAction:
@@ -429,6 +447,7 @@ export class ConversationAgentStateService {
     responseOverrides?: AgentStateExpiredFlags;
     maskPendingInResponse?: boolean;
   }): Promise<AgentStateResponse> {
+    const started = performance.now();
     const {
       tenantId,
       conversationId,
@@ -440,6 +459,7 @@ export class ConversationAgentStateService {
       responseOverrides,
       maskPendingInResponse,
     } = args;
+    this.observability?.enrich({ tenantId, conversationId });
 
     const contactId = await this._assertConversationBelongsToTenant(
       tenantId,
@@ -458,7 +478,46 @@ export class ConversationAgentStateService {
         },
       },
     });
-    if (prior) return this._replayOrReject(prior, operation, requestHash, options);
+    if (prior) {
+      try {
+        const replay = this._replayOrReject(
+          prior,
+          operation,
+          requestHash,
+          options,
+        );
+        this.metrics?.observeStateMutation(operation, 'replay');
+        await this.operationalEvents?.record({
+          tenantId,
+          conversationId,
+          eventCode: 'agent_state.mutation.replayed',
+          stage: 'state_mutation',
+          outcome: 'replay',
+          durationMs: performance.now() - started,
+          attributes: {
+            operation,
+            expectedVersion: options.expectedVersion,
+            resultVersion: replay.version,
+            replayed: true,
+          },
+        });
+        return replay;
+      } catch (error: unknown) {
+        const code = this._stateErrorCode(error);
+        this.metrics?.observeStateMutation(operation, 'rejected', code);
+        await this.operationalEvents?.record({
+          tenantId,
+          conversationId,
+          eventCode: 'agent_state.mutation.rejected',
+          stage: 'state_mutation',
+          outcome: 'rejected',
+          errorCode: code,
+          durationMs: performance.now() - started,
+          attributes: { operation, expectedVersion: options.expectedVersion },
+        });
+        throw error;
+      }
+    }
 
     // A stale execution must not write. Postgres would also reject it via the
     // version CAS, but failing here gives the caller the precise reason.
@@ -468,11 +527,28 @@ export class ConversationAgentStateService {
         conversationId,
         options.lockToken,
       );
-      if (!held) throw new ConversationLockLostError();
+      if (!held) {
+        this.metrics?.observeStateMutation(
+          operation,
+          'rejected',
+          'CONVERSATION_LOCK_LOST',
+        );
+        await this.operationalEvents?.record({
+          tenantId,
+          conversationId,
+          eventCode: 'agent_state.mutation.rejected',
+          stage: 'state_mutation',
+          outcome: 'rejected',
+          errorCode: 'CONVERSATION_LOCK_LOST',
+          durationMs: performance.now() - started,
+          attributes: { operation, expectedVersion: options.expectedVersion },
+        });
+        throw new ConversationLockLostError();
+      }
     }
 
     try {
-      return await this.prisma.$transaction(async (tx) => {
+      const result = await this.prisma.$transaction(async (tx) => {
         // (a) Reserve the key first. Two identical concurrent requests
         //     serialise on this unique index: the second blocks here until
         //     the first commits, then fails with P2002 and replays below.
@@ -528,7 +604,7 @@ export class ConversationAgentStateService {
           if (options.expectedVersion !== 0) {
             throw new StateVersionConflictError(options.expectedVersion, 0);
           }
-          written = (await tx.conversationAgentState.create({
+          written = await tx.conversationAgentState.create({
             data: {
               conversation: { connect: { id: conversationId } },
               tenant: { connect: { id: tenantId } },
@@ -540,7 +616,7 @@ export class ConversationAgentStateService {
               flowExpiresAt: next.flowExpiresAt,
               version: 1,
             },
-          })) as StateRow;
+          });
         } else {
           const updated = await tx.conversationAgentState.updateMany({
             where: {
@@ -569,9 +645,9 @@ export class ConversationAgentStateService {
               now?.version ?? observedVersion,
             );
           }
-          written = (await tx.conversationAgentState.findUniqueOrThrow({
+          written = await tx.conversationAgentState.findUniqueOrThrow({
             where: { conversationId },
-          })) as StateRow;
+          });
         }
 
         const response = this._toResponse(
@@ -599,7 +675,24 @@ export class ConversationAgentStateService {
 
         return response;
       });
+      this.metrics?.observeStateMutation(operation, 'success');
+      await this.operationalEvents?.record({
+        tenantId,
+        conversationId,
+        eventCode: 'agent_state.mutation.completed',
+        stage: 'state_mutation',
+        outcome: 'success',
+        durationMs: performance.now() - started,
+        attributes: {
+          operation,
+          expectedVersion: options.expectedVersion,
+          resultVersion: result.version,
+          replayed: false,
+        },
+      });
+      return result;
     } catch (err) {
+      let failure: unknown = err;
       if (this._isUniqueViolation(err)) {
         // A twin request won the key while we were mid-flight. Replay its
         // committed result instead of executing twice — and never surface a
@@ -614,11 +707,76 @@ export class ConversationAgentStateService {
               },
             },
           });
-        if (winner)
-          return this._replayOrReject(winner, operation, requestHash, options);
+        if (winner) {
+          try {
+            const replay = this._replayOrReject(
+              winner,
+              operation,
+              requestHash,
+              options,
+            );
+            this.metrics?.observeStateMutation(operation, 'replay');
+            await this.operationalEvents?.record({
+              tenantId,
+              conversationId,
+              eventCode: 'agent_state.mutation.replayed',
+              stage: 'state_mutation',
+              outcome: 'replay',
+              durationMs: performance.now() - started,
+              attributes: {
+                operation,
+                expectedVersion: options.expectedVersion,
+                resultVersion: replay.version,
+                replayed: true,
+              },
+            });
+            return replay;
+          } catch (replayError: unknown) {
+            failure = replayError;
+          }
+        }
       }
-      throw err;
+      const code = this._stateErrorCode(failure);
+      this.metrics?.observeStateMutation(operation, 'failure', code);
+      await this.operationalEvents?.record({
+        tenantId,
+        conversationId,
+        eventCode: 'agent_state.mutation.failed',
+        stage: 'state_mutation',
+        outcome: 'failure',
+        errorCode: code,
+        durationMs: performance.now() - started,
+        attributes: { operation, expectedVersion: options.expectedVersion },
+      });
+      this.structured?.warn(
+        'agent_state.mutation.failed',
+        'state_mutation',
+        'failure',
+        {
+          tenantId,
+          conversationId,
+          errorCode: code,
+          durationMs: performance.now() - started,
+          attributes: { operation, expectedVersion: options.expectedVersion },
+        },
+      );
+      throw failure;
     }
+  }
+
+  private _stateErrorCode(error: unknown): string {
+    if (error instanceof HttpException) {
+      const response = error.getResponse();
+      if (
+        response &&
+        typeof response === 'object' &&
+        typeof (response as { code?: unknown }).code === 'string'
+      ) {
+        return (response as { code: string }).code;
+      }
+      return `HTTP_${error.getStatus()}`;
+    }
+    return 'STATE_MUTATION_FAILED';
   }
 
   private _replayOrReject(
@@ -648,11 +806,13 @@ export class ConversationAgentStateService {
     const flow = state.flow as AgentFlow | null;
     const step = state.step as AgentStep | null;
     const ctx = (state.context as AgentFlowContext | null) ?? {};
-    const pending = state.pendingAction as unknown as PendingActionPayload | null;
+    const pending =
+      state.pendingAction as unknown as PendingActionPayload | null;
 
     if (flow === null) {
       if (step !== null) fail('step exige um flow ativo');
-      if (state.flowExpiresAt !== null) fail('flowExpiresAt exige um flow ativo');
+      if (state.flowExpiresAt !== null)
+        fail('flowExpiresAt exige um flow ativo');
       if (state.context !== null) fail('context exige um flow ativo');
       return;
     }
@@ -666,7 +826,10 @@ export class ConversationAgentStateService {
 
     switch (step) {
       case 'AWAITING_DOCTOR':
-        if (!Array.isArray(ctx.offeredDoctors) || ctx.offeredDoctors.length === 0) {
+        if (
+          !Array.isArray(ctx.offeredDoctors) ||
+          ctx.offeredDoctors.length === 0
+        ) {
           fail('AWAITING_DOCTOR exige offeredDoctors não-vazio');
         }
         break;
@@ -688,7 +851,9 @@ export class ConversationAgentStateService {
           !Array.isArray(ctx.offeredAppointments) ||
           ctx.offeredAppointments.length === 0
         ) {
-          fail('AWAITING_APPOINTMENT_SELECTION exige offeredAppointments não-vazio');
+          fail(
+            'AWAITING_APPOINTMENT_SELECTION exige offeredAppointments não-vazio',
+          );
         }
         break;
       case 'AWAITING_CONFIRMATION': {
@@ -698,7 +863,9 @@ export class ConversationAgentStateService {
             ctx.reservationId ??
             (pending!.payload?.reservation_id as string | undefined);
           if (!reservationRef) {
-            fail('AWAITING_CONFIRMATION de schedule exige a referência da reserva');
+            fail(
+              'AWAITING_CONFIRMATION de schedule exige a referência da reserva',
+            );
           }
         }
         break;
@@ -711,8 +878,13 @@ export class ConversationAgentStateService {
         ...(ctx.offeredSlots ?? []),
         ...(ctx.offeredAppointments ?? []),
       ];
-      if (pools.length > 0 && !pools.some((o) => o.option === ctx.selectedOption)) {
-        fail(`selectedOption ${ctx.selectedOption} não existe nas opções oferecidas`);
+      if (
+        pools.length > 0 &&
+        !pools.some((o) => o.option === ctx.selectedOption)
+      ) {
+        fail(
+          `selectedOption ${ctx.selectedOption} não existe nas opções oferecidas`,
+        );
       }
     }
   }
@@ -843,25 +1015,31 @@ export class ConversationAgentStateService {
    * Object keys are sorted so JSON ordering cannot change the hash. Nothing
    * secret goes in — only the state fields the caller asked us to write.
    */
-  private _hashRequest(operation: AgentStateOperation, payload: unknown): string {
+  private _hashRequest(
+    operation: AgentStateOperation,
+    payload: unknown,
+  ): string {
     const canonical = (value: unknown): unknown => {
       if (value === null || typeof value !== 'object') return value ?? null;
       if (Array.isArray(value)) return value.map(canonical);
       const out: Record<string, unknown> = {};
-      for (const key of Object.keys(value as object).sort()) {
-        const v = (value as Record<string, unknown>)[key];
+      for (const key of Object.keys(value).sort()) {
+        const v: unknown = Reflect.get(value, key);
         if (v !== undefined) out[key] = canonical(v);
       }
       return out;
     };
     return createHash('sha256')
-      .update(JSON.stringify({ operation, payload: canonical(payload ?? null) }))
+      .update(
+        JSON.stringify({ operation, payload: canonical(payload ?? null) }),
+      )
       .digest('hex');
   }
 
   private _isUniqueViolation(err: unknown): boolean {
     return (
-      err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002'
+      err instanceof Prisma.PrismaClientKnownRequestError &&
+      err.code === 'P2002'
     );
   }
 
@@ -892,7 +1070,16 @@ export class ConversationAgentStateService {
       }
       this.logger.error(
         `Falha inesperada ao liberar reserva ${reservationId} de pending expirado; ` +
-          `mantendo a referência para nova tentativa: ${String(err)}`,
+          'mantendo a referência para nova tentativa; detalhes omitidos',
+      );
+      this.structured?.error(
+        'reservation.expiration_release.failed',
+        'state_expiration',
+        'RESERVATION_RELEASE_FAILED',
+        {
+          tenantId,
+          attributes: { operation: 'releaseReservation' },
+        },
       );
       return 'failed';
     }
@@ -919,7 +1106,7 @@ export class ConversationAgentStateService {
     value: unknown,
   ): Prisma.InputJsonValue | typeof Prisma.JsonNull {
     if (value === null || value === undefined) return Prisma.JsonNull;
-    return value as Prisma.InputJsonValue;
+    return value;
   }
 
   private _emptyResponse(

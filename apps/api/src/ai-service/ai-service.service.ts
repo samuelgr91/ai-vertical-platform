@@ -2,11 +2,15 @@ import { HttpService } from '@nestjs/axios';
 import {
   Injectable,
   Logger,
+  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { safeErrorSummary } from '../common/security/safe-error';
 import type { AgentHistoryMessage } from '../conversations/agent-history';
+import { MetricsService } from '../observability/metrics.service';
+import { ObservabilityContextService } from '../observability/observability-context.service';
+import { StructuredLoggerService } from '../observability/structured-logger.service';
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const FormData = require('form-data') as typeof import('form-data');
 import { firstValueFrom } from 'rxjs';
@@ -261,6 +265,9 @@ export class AiServiceService {
   constructor(
     private readonly http: HttpService,
     configService: ConfigService,
+    @Optional() private readonly observability?: ObservabilityContextService,
+    @Optional() private readonly metrics?: MetricsService,
+    @Optional() private readonly structured?: StructuredLoggerService,
   ) {
     this.baseUrl =
       configService.get<string>('AI_SERVICE_URL') ?? 'http://localhost:8000';
@@ -288,6 +295,19 @@ export class AiServiceService {
       return true;
     } catch {
       return false;
+    }
+  }
+
+  async checkReadiness(): Promise<void> {
+    const response = await this.http.axiosRef.get<{ status?: string }>(
+      `${this.baseUrl}/health/ready`,
+      {
+        headers: this.internalAuthHeaders(),
+        timeout: 2_000,
+      },
+    );
+    if (response.status !== 200 || response.data.status !== 'ready') {
+      throw new Error('ai service unavailable');
     }
   }
 
@@ -360,6 +380,14 @@ export class AiServiceService {
     // whose lock has already been taken over.
     concurrency?: { requestId: string; lockToken?: string | null },
   ): Promise<ReceptionistReply | null> {
+    const started = performance.now();
+    this.observability?.enrich({
+      tenantId,
+      conversationId,
+      requestId: concurrency?.requestId,
+      messageId: concurrency?.requestId,
+      vertical: 'HEALTHCARE',
+    });
     try {
       const response = await this.http.axiosRef.post<{
         reply?: string;
@@ -387,7 +415,15 @@ export class AiServiceService {
         },
       );
       const payload = response.data;
-      if (!payload.reply) return null;
+      if (!payload.reply) {
+        this.metrics?.observeAi(
+          'failure',
+          'HEALTHCARE',
+          performance.now() - started,
+          'AI_RESPONSE_EMPTY',
+        );
+        return null;
+      }
       const safetyDecision = parseMedicalSafetyDecision(
         payload.safety_decision,
       );
@@ -395,8 +431,28 @@ export class AiServiceService {
         this.logger.warn(
           'Receptionist response rejected: missing or invalid medical safety decision',
         );
+        this.metrics?.observeAi(
+          'rejected',
+          'HEALTHCARE',
+          performance.now() - started,
+          'AI_SAFETY_DECISION_INVALID',
+        );
         return null;
       }
+      this.metrics?.observeAi(
+        'success',
+        'HEALTHCARE',
+        performance.now() - started,
+      );
+      this.structured?.info(
+        'ai.request.completed',
+        'ai_service',
+        payload.needs_handoff === true ? 'handoff' : 'success',
+        {
+          durationMs: performance.now() - started,
+          vertical: 'HEALTHCARE',
+        },
+      );
       return {
         reply: payload.reply,
         needsHandoff: payload.needs_handoff === true,
@@ -406,6 +462,22 @@ export class AiServiceService {
     } catch (err: unknown) {
       this.logger.warn(
         `Receptionist call failed${this.safeFailureSuffix(err)}`,
+      );
+      this.metrics?.observeAi(
+        'failure',
+        'HEALTHCARE',
+        performance.now() - started,
+        'AI_SERVICE_REQUEST_FAILED',
+      );
+      this.structured?.error(
+        'ai.request.failed',
+        'ai_service',
+        'AI_SERVICE_REQUEST_FAILED',
+        {
+          durationMs: performance.now() - started,
+          vertical: 'HEALTHCARE',
+          attributes: { statusCode: this.safeStatusCode(err) },
+        },
       );
       return null;
     }
@@ -417,7 +489,16 @@ export class AiServiceService {
     tenantId: string,
     conversationId: string,
     history: AgentHistoryMessage[] = [],
+    requestId?: string,
   ): Promise<ReceptionistReply | null> {
+    const started = performance.now();
+    this.observability?.enrich({
+      tenantId,
+      conversationId,
+      requestId,
+      messageId: requestId,
+      vertical: 'EDUCATION',
+    });
     try {
       const response = await this.http.axiosRef.post<{ reply?: string }>(
         `${this.baseUrl}/tutor/run`,
@@ -426,6 +507,7 @@ export class AiServiceService {
           contact_id: contactId,
           tenant_id: tenantId,
           conversation_id: conversationId,
+          request_id: requestId,
           history,
         },
         {
@@ -434,7 +516,20 @@ export class AiServiceService {
         },
       );
       const payload = response.data;
-      if (!payload.reply) return null;
+      if (!payload.reply) {
+        this.metrics?.observeAi(
+          'failure',
+          'EDUCATION',
+          performance.now() - started,
+          'AI_RESPONSE_EMPTY',
+        );
+        return null;
+      }
+      this.metrics?.observeAi(
+        'success',
+        'EDUCATION',
+        performance.now() - started,
+      );
       return {
         reply: payload.reply,
         needsHandoff: false,
@@ -443,6 +538,22 @@ export class AiServiceService {
       };
     } catch (err: unknown) {
       this.logger.warn(`Tutor call failed${this.safeFailureSuffix(err)}`);
+      this.metrics?.observeAi(
+        'failure',
+        'EDUCATION',
+        performance.now() - started,
+        'AI_SERVICE_REQUEST_FAILED',
+      );
+      this.structured?.error(
+        'ai.request.failed',
+        'ai_service',
+        'AI_SERVICE_REQUEST_FAILED',
+        {
+          durationMs: performance.now() - started,
+          vertical: 'EDUCATION',
+          attributes: { statusCode: this.safeStatusCode(err) },
+        },
+      );
       return null;
     }
   }
@@ -492,7 +603,10 @@ export class AiServiceService {
   }
 
   private internalAuthHeaders(): Record<string, string> {
-    return { 'x-internal-token': this.internalServiceToken };
+    return {
+      'x-internal-token': this.internalServiceToken,
+      ...(this.observability?.outboundHeaders() ?? {}),
+    };
   }
 
   /**
@@ -501,5 +615,11 @@ export class AiServiceService {
    */
   private safeFailureSuffix(error: unknown): string {
     return ` (${safeErrorSummary(error)})`;
+  }
+
+  private safeStatusCode(error: unknown): number | null {
+    const status = (error as { response?: { status?: unknown } })?.response
+      ?.status;
+    return typeof status === 'number' ? status : null;
   }
 }

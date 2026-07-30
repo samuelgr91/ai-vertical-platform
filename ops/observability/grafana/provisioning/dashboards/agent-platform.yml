@@ -1,0 +1,11 @@
+apiVersion: 1
+
+providers:
+  - name: Agent Platform
+    orgId: 1
+    folder: Agent Platform
+    type: file
+    disableDeletion: true
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards

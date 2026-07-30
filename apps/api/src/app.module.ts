@@ -34,6 +34,7 @@ import { ProfessionalsModule } from './professionals/professionals.module';
 import { StudentProfilesModule } from './student-profiles/student-profiles.module';
 import { StudioProjectsModule } from './studio-projects/studio-projects.module';
 import { EducationSchedulerModule } from './education/education-scheduler.module';
+import { ObservabilityModule } from './observability/observability.module';
 
 @Module({
   imports: [
@@ -42,6 +43,9 @@ import { EducationSchedulerModule } from './education/education-scheduler.module
       validate: validateEnv,
       envFilePath: '.env',
     }),
+    // Point 9: correlation, sanitized audit events and process metrics. Kept
+    // horizontal so every vertical shares the same operational contract.
+    ObservabilityModule,
     PrismaModule,
     StorageModule,
     // Global: one Redis connection + the per-conversation lock (Point 3).

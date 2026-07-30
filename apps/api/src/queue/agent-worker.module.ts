@@ -9,6 +9,7 @@ import { AgentJobRecoveryService } from './agent-job-recovery.service';
 import { AgentQueueModule } from './agent-queue.module';
 import { InboundMessageProcessor } from './inbound-message.processor';
 import { OutboundDeliveryService } from './outbound-delivery.service';
+import { ObservabilityModule } from '../observability/observability.module';
 
 /**
  * Point 4 — the consumer side, bootstrapped by `src/worker.ts`.
@@ -27,6 +28,7 @@ import { OutboundDeliveryService } from './outbound-delivery.service';
       validate: validateWorkerEnv,
       envFilePath: '.env',
     }),
+    ObservabilityModule,
     PrismaModule,
     RedisModule,
     AgentQueueModule,

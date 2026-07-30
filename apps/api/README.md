@@ -15,21 +15,22 @@ Core REST API for the AI Vertical Platform. Handles auth, multi-tenant data, Goo
 
 ## Module overview
 
-| Module | What it does |
-| --- | --- |
-| `auth` | JWT login/signup, password hashing (bcrypt), guards |
-| `tenants` | Multi-tenant CRUD, per-tenant slug routing |
-| `professionals` | Doctor/professional profiles, calendar OAuth status |
-| `events` | Appointments — create, reschedule, cancel, list. TTL pre-reservation. |
-| `calendar` | Google Calendar OAuth + bi-directional sync. Token refresh + disconnect detection. |
-| `webhooks` | HMAC-authenticated, rate-limited WhatsApp ingress: dedup, persist, enqueue, return |
-| `queue` | BullMQ producer, separate worker processor, FIFO per conversation |
-| `whatsapp` | Worker-side inbound audio and outbound message delivery |
-| `documents` | RAG document upload (PDF/DOCX), forwards to ai-service for indexing |
-| `conversations` | Persisted chat history per contact |
-| `agents` | Bridge to ai-service `/recepcionista/run` and other agent endpoints |
-| `student-profiles`, `education` | English-tutor vertical state |
-| `studio-projects` | Studio vertical (in development) |
+| Module                          | What it does                                                                        |
+| ------------------------------- | ----------------------------------------------------------------------------------- |
+| `auth`                          | JWT login/signup, password hashing (bcrypt), guards                                 |
+| `tenants`                       | Multi-tenant CRUD, per-tenant slug routing                                          |
+| `professionals`                 | Doctor/professional profiles, calendar OAuth status                                 |
+| `events`                        | Appointments — create, reschedule, cancel, list. TTL pre-reservation.               |
+| `calendar`                      | Google Calendar OAuth + bi-directional sync. Token refresh + disconnect detection.  |
+| `webhooks`                      | HMAC-authenticated, rate-limited WhatsApp ingress: dedup, persist, enqueue, return  |
+| `queue`                         | BullMQ producer, separate worker processor, FIFO per conversation                   |
+| `observability`                 | Correlation context, structured logs, Prometheus metrics and sanitized audit events |
+| `whatsapp`                      | Worker-side inbound audio and outbound message delivery                             |
+| `documents`                     | RAG document upload (PDF/DOCX), forwards to ai-service for indexing                 |
+| `conversations`                 | Persisted chat history per contact                                                  |
+| `agents`                        | Bridge to ai-service `/recepcionista/run` and other agent endpoints                 |
+| `student-profiles`, `education` | English-tutor vertical state                                                        |
+| `studio-projects`               | Studio vertical (in development)                                                    |
 
 ## Setup
 
@@ -44,15 +45,28 @@ pnpm prisma:seed
 
 # Run in separate terminals
 pnpm start:dev          # HTTP API on http://localhost:3000
-pnpm start:worker:dev   # BullMQ consumer; no HTTP listener
+pnpm start:worker:dev   # BullMQ consumer; observability only on :9464
 ```
 
 Swagger UI: `http://localhost:3000/api/docs`
+
+Operational endpoints:
+
+| Process | Liveness            | Readiness            | Metrics         |
+| ------- | ------------------- | -------------------- | --------------- |
+| API     | `/api/health/live`  | `/api/health/ready`  | `/api/metrics`  |
+| worker  | `:9464/health/live` | `:9464/health/ready` | `:9464/metrics` |
+
+The worker port exposes no business route. Correlation and trace identifiers
+survive BullMQ waits/retries because they are persisted with the inbound
+`Message`; operational events never copy message text, prompts or secrets.
 
 The HTTP API will not start without `WHATSAPP_APP_SECRET` and a 32+ character
 `INTERNAL_SERVICE_TOKEN`. The queue worker uses the internal token but does not
 need or receive the Meta secret. See
 [`../../docs/SECURITY_OPERATIONS.md`](../../docs/SECURITY_OPERATIONS.md).
+Observability fields, retention and runbooks are documented in
+[`../../docs/OBSERVABILITY.md`](../../docs/OBSERVABILITY.md).
 
 ## Testing
 
@@ -65,6 +79,7 @@ pnpm test:integration                # real PostgreSQL + Redis
 ```
 
 Notable spec files:
+
 - [`src/events/events.service.spec.ts`](src/events/events.service.spec.ts) — TTL reservation, conflict detection, no-double-book invariants
 - [`src/calendar/google-calendar.service.spec.ts`](src/calendar/google-calendar.service.spec.ts) — OAuth refresh, disconnect stamping
 - [`src/calendar/calendar.service.spec.ts`](src/calendar/calendar.service.spec.ts) — bi-directional sync, orphan reconciliation

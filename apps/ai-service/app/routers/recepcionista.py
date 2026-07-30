@@ -1,4 +1,5 @@
 """Receptionist router — wires HTTP to the LangGraph state machine."""
+import time
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException
@@ -8,6 +9,7 @@ from app.config import get_settings
 from app.security import INTERNAL_ERROR_MESSAGE
 from app.services.verticals.healthcare.agent import run_receptionist
 from app.services.verticals.healthcare.agent.intent import DEFAULT_CLASSIFIER_MODEL
+from app.observability import bind_context, observe_agent, structured_log
 
 router = APIRouter(tags=["Recepcionista"])
 
@@ -42,9 +44,30 @@ class RecepcionistaRequest(BaseModel):
 
 @router.post("/run")
 async def recepcionista_run(req: RecepcionistaRequest):
+    started = time.perf_counter()
+    bind_context(
+        request_id=req.request_id,
+        message_id=req.request_id,
+        conversation_id=req.conversation_id,
+        tenant_id=req.tenant_id,
+        vertical="HEALTHCARE",
+    )
     settings = get_settings()
     if not settings.OPENAI_API_KEY:
-        raise HTTPException(status_code=503, detail="OpenAI API key not configured")
+        observe_agent(
+            "failure",
+            (time.perf_counter() - started) * 1000,
+            vertical="HEALTHCARE",
+            error_code="OPENAI_NOT_CONFIGURED",
+        )
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "OPENAI_NOT_CONFIGURED",
+                "stage": "agent_configuration",
+                "message": "AI provider is not configured.",
+            },
+        )
     try:
         result = await run_receptionist(
             message=req.message,
@@ -58,7 +81,44 @@ async def recepcionista_run(req: RecepcionistaRequest):
             lock_token=req.lock_token,
         )
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=INTERNAL_ERROR_MESSAGE) from exc
+        duration_ms = (time.perf_counter() - started) * 1000
+        observe_agent(
+            "failure",
+            duration_ms,
+            vertical="HEALTHCARE",
+            error_code="AI_AGENT_FAILED",
+        )
+        structured_log(
+            "agent.run.failed",
+            "agent_execution",
+            "failure",
+            level="error",
+            error_code="AI_AGENT_FAILED",
+            duration_ms=duration_ms,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "code": "AI_AGENT_FAILED",
+                "stage": "agent_execution",
+                "message": INTERNAL_ERROR_MESSAGE,
+            },
+        ) from exc
+
+    duration_ms = (time.perf_counter() - started) * 1000
+    outcome = "handoff" if result.needs_handoff else "success"
+    observe_agent(
+        outcome,
+        duration_ms,
+        vertical="HEALTHCARE",
+        handoff_reason=result.handoff_reason,
+    )
+    structured_log(
+        "agent.run.completed",
+        "agent_execution",
+        outcome,
+        duration_ms=duration_ms,
+    )
 
     return {
         "reply": result.reply,

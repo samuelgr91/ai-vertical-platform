@@ -226,6 +226,8 @@ export class InboundMessageProcessingService {
           where: { id: params.inboundMessageId },
           select: {
             reply: { select: { id: true, content: true } },
+            correlationId: true,
+            traceId: true,
           },
         });
         if (!inbound) throw new AgentJobError('MESSAGE_NOT_FOUND', false);
@@ -237,6 +239,8 @@ export class InboundMessageProcessingService {
             senderType: MessageSenderType.AGENT,
             content: params.content,
             inReplyToId: params.inboundMessageId,
+            correlationId: inbound.correlationId,
+            traceId: inbound.traceId,
             ...(params.safetyDecision
               ? { metadata: { safetyDecision: params.safetyDecision } }
               : {}),

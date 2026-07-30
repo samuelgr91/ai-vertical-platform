@@ -9,7 +9,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.config import Settings, get_settings
 
-_PUBLIC_PATHS = {"/health"}
+_PUBLIC_PATHS = {"/health", "/health/live", "/health/ready", "/metrics"}
 _DEVELOPMENT_TOKEN_PLACEHOLDERS = {
     "dev-internal-token-change-in-production",
     "replace-with-a-random-32-plus-character-token",
@@ -48,7 +48,7 @@ def internal_token_matches(supplied: str | None, expected: str) -> bool:
 
 
 class InternalServiceAuthMiddleware(BaseHTTPMiddleware):
-    """Authenticate every internal AI route; only liveness stays public."""
+    """Authenticate internal AI routes; operational health/metrics stay public."""
 
     async def dispatch(
         self,
