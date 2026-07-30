@@ -18,6 +18,7 @@ interface ReconciliationCandidate {
   endsAt: Date | null;
   calendarEventId: string | null;
   calendarSyncVersion: number;
+  version: number;
 }
 
 @Injectable()
@@ -196,6 +197,7 @@ export class CalendarReconciliationService {
           endsAt: true,
           professionalId: true,
           calendarSyncVersion: true,
+          version: true,
         },
       });
       if (!current) return;
@@ -253,6 +255,7 @@ export class CalendarReconciliationService {
           calendarSyncStatus: CalendarSyncStatus.SYNCED,
           calendarSyncVersion: current.calendarSyncVersion,
           startsAt: current.startsAt,
+          version: current.version,
         },
         data: {
           startsAt: remoteStartsAt,
@@ -264,6 +267,7 @@ export class CalendarReconciliationService {
           calendarSyncStatus: CalendarSyncStatus.SYNCED,
           calendarLastCheckedAt: now,
           calendarLastSyncedAt: now,
+          version: { increment: 1 },
         },
       });
       if (updated.count !== 1) return;
@@ -306,4 +310,5 @@ const candidateSelect = {
   endsAt: true,
   calendarEventId: true,
   calendarSyncVersion: true,
+  version: true,
 } as const;

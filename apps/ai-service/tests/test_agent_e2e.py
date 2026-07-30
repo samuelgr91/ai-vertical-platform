@@ -161,10 +161,91 @@ _PARA_RE = re.compile(r"para (\d{2})/(\d{2})(?:/(\d{4}))?(?:\s*\([^)]*\))?\s+às
 _SCHED_PROPOSE_RE = re.compile(r"(\d{2})/(\d{2})(?:/(\d{4}))?(?:\s*\([^)]*\))?\s+às\s+(\d{2}):(\d{2})")
 
 
+async def release_open_reschedule_fixture(
+    client: httpx.AsyncClient, conversation_id: str
+) -> None:
+    """Settle a proposal-only reschedule before the next E2E scenario.
+
+    Point 13 intentionally blocks the legacy DELETE route from removing either
+    side of an active replacement hold. Standard scenario 13 ends after the
+    confirmation question, so its fixture must use the same structured release
+    contract as production before the generic event cleanup can run.
+    """
+    state_response = await client.get(
+        f"{API}/conversations/{conversation_id}/agent-state",
+        headers=HEADERS,
+        timeout=15.0,
+    )
+    if state_response.status_code != 200:
+        return
+    state = state_response.json()
+    pending = state.get("pendingAction") or {}
+    if pending.get("kind") != "reschedule":
+        return
+    payload = pending.get("payload") or {}
+    required = (
+        "event_id",
+        "reschedule_id",
+        "event_version",
+        "reservation_version",
+    )
+    if any(payload.get(field) is None for field in required):
+        raise AssertionError("reschedule fixture lost its structured references")
+
+    release_response = await client.post(
+        (
+            f"{API}/events/{payload['event_id']}/reschedule-reservations/"
+            f"{payload['reschedule_id']}/release"
+        ),
+        headers=HEADERS,
+        json={
+            "conversationId": conversation_id,
+            "expectedEventVersion": payload["event_version"],
+            "expectedReservationVersion": payload["reservation_version"],
+            "idempotencyKey": f"e2e-cleanup-release:{conversation_id}",
+        },
+        timeout=15.0,
+    )
+    if release_response.status_code not in range(200, 300):
+        content_type = release_response.headers.get("content-type", "")
+        code = (
+            release_response.json().get("code")
+            if content_type.startswith("application/json")
+            else None
+        )
+        if code != "RESCHEDULE_ALREADY_SETTLED":
+            raise AssertionError(
+                "structured reschedule fixture release failed: "
+                f"{release_response.status_code} {code or 'UNKNOWN'}"
+            )
+
+    latest_response = await client.get(
+        f"{API}/conversations/{conversation_id}/agent-state",
+        headers=HEADERS,
+        timeout=15.0,
+    )
+    latest_response.raise_for_status()
+    clear_response = await client.post(
+        f"{API}/conversations/{conversation_id}/agent-state/clear",
+        headers=HEADERS,
+        json={
+            "expectedVersion": latest_response.json()["version"],
+            "idempotencyKey": f"e2e-cleanup-state:{conversation_id}",
+        },
+        timeout=15.0,
+    )
+    clear_response.raise_for_status()
+
+
 def _brt_to_utc_iso(day: str, month: str, year: str | None, hh: str, mm: str) -> str:
     year_int = int(year) if year else datetime.now().year
     brt = datetime(year_int, int(month), int(day), int(hh), int(mm), tzinfo=timezone(timedelta(hours=-3)))
     return brt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _parse_utc_iso(value: str) -> datetime:
+    """Parse equivalent ISO-8601 UTC renderings to the same instant."""
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
 
 
 def parse_reschedule_target_from_reply(reply: str) -> str | None:
@@ -774,6 +855,7 @@ async def run_dialog(client: httpx.AsyncClient, turns: list[str]) -> list[Turn]:
         results.append(t)
         history.append({"role": "user", "content": msg})
         history.append({"role": "assistant", "content": t.reply})
+    await release_open_reschedule_fixture(client, conversation_id)
     return results
 
 
@@ -820,8 +902,8 @@ async def scenario_A1_reschedule_complete(client: httpx.AsyncClient) -> tuple[st
 
 
 async def scenario_A2_reschedule_conflict(client: httpx.AsyncClient) -> tuple[str, list[str]]:
-    """A.2 — Slot stolen between propose and confirm → reschedule_conflict; original preserved."""
-    name = "A2-reschedule-conflict-between-propose-and-confirm"
+    """A.2 — Point 13 hold prevents another patient stealing the proposed slot."""
+    name = "A2-reschedule-hold-blocks-concurrent-booking"
     errs: list[str] = []
     history: list[dict] = []
     conversation_id = await create_conversation(client)
@@ -850,7 +932,8 @@ async def scenario_A2_reschedule_conflict(client: httpx.AsyncClient) -> tuple[st
     original_starts = original_events[0]["startsAt"]
     original_id = original_events[0]["id"]
 
-    # Propose reschedule — bot does NOT pre-reserve, so the target slot is open.
+    # Propose reschedule — Point 13 pre-reserves the replacement slot while
+    # leaving the original appointment untouched.
     t3 = await turn("pode remarcar para terca as 11h?")
     print(f"  A2.T3 A: {t3.reply[:180]}")
     target_iso = parse_reschedule_target_from_reply(t3.reply)
@@ -859,28 +942,31 @@ async def scenario_A2_reschedule_conflict(client: httpx.AsyncClient) -> tuple[st
     if "confirmar" not in t3.reply.lower():
         errs.append(f"T3 expected reschedule propose, got: {t3.reply[:200]}")
 
-    # Simulate concurrency: a different patient grabs the target slot before
-    # our user finishes confirming. Direct API POST creates a scheduled event
-    # at exactly the same slot; the partial unique index will then block our
-    # reschedule's UPDATE.
+    # Simulate concurrency: a different patient tries to grab the exact target.
+    # The durable replacement hold must make that write lose immediately.
     status, concurrent_id = await post_concurrent_event(client, professional_id=pro_id, starts_iso=target_iso)
-    if status != 201:
-        return name, [f"setup failed: concurrent POST returned {status}, expected 201"]
+    if status != 409:
+        return name, [f"replacement hold failed: concurrent POST returned {status}, expected 409"]
 
     try:
         t4 = await turn("sim")
         print(f"  A2.T4 A: {t4.reply[:180]}")
-        if "ocupado" not in t4.reply.lower() and "escolher outro" not in t4.reply.lower():
-            errs.append(f"T4 expected reschedule_conflict, got: {t4.reply[:200]}")
+        if "reagendada" not in t4.reply.lower():
+            errs.append(f"T4 expected atomic reschedule success, got: {t4.reply[:200]}")
 
-        # Post-assert: original consulta still exists at original slot; concurrent
-        # event also still exists at target slot.
+        # Post-assert: the same original row moved only after confirmation; no
+        # competing event was created.
         events_after = await list_active_events(client)
         ids_after = {e["id"]: e["startsAt"] for e in events_after}
         if original_id not in ids_after:
             errs.append(f"original event {original_id} was lost (events_after={ids_after})")
-        elif ids_after[original_id] != original_starts:
-            errs.append(f"original event was moved despite conflict: was {original_starts}, now {ids_after[original_id]}")
+        elif _parse_utc_iso(ids_after[original_id]) != _parse_utc_iso(target_iso):
+            errs.append(
+                f"original event did not move atomically: was {original_starts}, "
+                f"now {ids_after[original_id]}, target {target_iso}"
+            )
+        if len(events_after) != 1:
+            errs.append(f"expected one active event, got {len(events_after)}")
     finally:
         # The concurrent event has no contactId, so the global CONTACT_ID-scoped
         # cleanup won't reach it. Delete it explicitly so it doesn't leak into

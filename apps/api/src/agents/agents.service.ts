@@ -176,7 +176,7 @@ export class AgentsService {
           agentRunId: agentRun.id,
           toolName: tc.tool_name,
           input: tc.input as Record<string, string>,
-          output: { result: tc.output } as Record<string, string>,
+          output: { result: tc.output },
           status: tc.status,
         },
       });

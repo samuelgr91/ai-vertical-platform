@@ -102,7 +102,9 @@ export class CalendarService {
     const { meta } = await this.getMeta(tenantId);
     const existing = meta.googleCalendar ?? {};
     // Strip any disconnectedAt/Reason stamp — the operator just reconnected.
-    const { disconnectedAt: _da, disconnectedReason: _dr, ...rest } = existing;
+    const rest = { ...existing };
+    delete rest.disconnectedAt;
+    delete rest.disconnectedReason;
     await this.saveMeta(tenantId, {
       ...meta,
       googleCalendar: {
@@ -257,7 +259,9 @@ export class CalendarService {
     }
 
     // Strip any disconnectedAt/Reason stamp — the operator just reconnected.
-    const { disconnectedAt: _da, disconnectedReason: _dr, ...rest } = existing;
+    const rest = { ...existing };
+    delete rest.disconnectedAt;
+    delete rest.disconnectedReason;
     // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
     await this.prisma.professional.update({
       where: { id: professionalId },
@@ -347,7 +351,9 @@ export class CalendarService {
     });
     if (!prof) throw new NotFoundException('Profissional não encontrado');
     const meta = (prof.metadata ?? {}) as ProfessionalMeta;
-    const { googleCalendar: _gc, googleCalendarId: _gci, ...rest } = meta;
+    const rest = { ...meta };
+    delete rest.googleCalendar;
+    delete rest.googleCalendarId;
     // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
     await this.prisma.professional.update({
       where: { id: professionalId },

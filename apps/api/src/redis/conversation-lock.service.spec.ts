@@ -26,6 +26,8 @@ class FakeRedis {
   }
 
   set(key: string, value: string, _px: 'PX', ttl: number, _nx: 'NX') {
+    void _px;
+    void _nx;
     if (this.failing) return Promise.reject(new Error('redis down'));
     if (this.live(key)) return Promise.resolve(null);
     this.store.set(key, { value, expiresAt: Date.now() + ttl });

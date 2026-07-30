@@ -65,7 +65,8 @@ export class SearchService {
         return {
           id: c.id,
           title: c.title,
-          subtitle: (c as typeof c & { contact?: { name: string } | null }).contact?.name ?? (meta.assignee as string) ?? c.status,
+          subtitle:
+            c.contact?.name ?? (meta.assignee as string) ?? c.status,
           href: `/cases`,
         };
       }),

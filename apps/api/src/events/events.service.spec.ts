@@ -25,6 +25,9 @@ function makePrismaMock() {
       findMany: jest.fn().mockResolvedValue([]),
       update: jest.fn().mockResolvedValue({}),
     },
+    eventReschedule: {
+      findFirst: jest.fn().mockResolvedValue(null),
+    },
     professional: {
       // loadProfessionalSchedule looks up working hours; default-shape returns falsy
       // workingHours so DEFAULT_WORKING_HOURS kicks in (08:00–18:00 BRT, 30-min slots).
@@ -706,6 +709,7 @@ describe('EventsService.remove — Google Calendar mirror', () => {
           status: 'scheduled',
           calendarEventId: 'g-1',
           calendarSyncVersion: 2,
+          version: 1,
         }),
         update: jest.fn().mockResolvedValue({
           id: evId,
@@ -715,6 +719,9 @@ describe('EventsService.remove — Google Calendar mirror', () => {
       },
       calendarOutboxCommand: {
         create: jest.fn().mockResolvedValue({ id: 'cmd-delete' }),
+      },
+      eventReschedule: {
+        findFirst: jest.fn().mockResolvedValue(null),
       },
     };
     (prisma as any).$transaction = jest.fn(async (callback: any) =>
@@ -727,9 +734,10 @@ describe('EventsService.remove — Google Calendar mirror', () => {
     const svc = await build(prisma as any, calendar);
     await svc.remove(tenantId, evId);
     expect(prisma.event.update).toHaveBeenCalledWith({
-      where: { id: evId },
+      where: { id: evId, tenantId, version: 1 },
       data: {
         status: 'cancelled',
+        version: { increment: 1 },
         calendarSyncStatus: 'PENDING',
         calendarSyncVersion: { increment: 1 },
       },
@@ -765,7 +773,7 @@ describe('EventsService.remove — Google Calendar mirror', () => {
       shouldMirrorToGoogle: jest.fn(),
       deleteGoogleEvent: jest.fn(),
     };
-    const svc = await build(prisma as never, calendar as never);
+    const svc = await build(prisma, calendar);
 
     await expect(svc.remove(tenantId, evId)).resolves.toEqual({ id: evId });
 
@@ -880,9 +888,9 @@ describe('EventsService — expired reservations never permanently block a slot'
         professionalId: proId,
         startsAt: new Date(SLOT_ISO),
         status: 'reserved',
-        reservedUntil: { lt: expect.any(Date) },
+        reservedUntil: { lt: new Date(FAKE_NOW_ISO) },
       },
-      data: { status: 'cancelled' },
+      data: { status: 'cancelled', version: { increment: 1 } },
     });
     const sweepOrder = prisma.event.updateMany.mock.invocationCallOrder[0];
     const insertOrder = prisma.event.create.mock.invocationCallOrder[0];
@@ -929,9 +937,12 @@ describe('EventsService — expired reservations never permanently block a slot'
       expect.objectContaining({
         where: expect.objectContaining({
           status: 'reserved',
-          reservedUntil: { lt: expect.any(Date) },
+          reservedUntil: { lt: new Date(FAKE_NOW_ISO) },
         }),
-        data: { status: 'cancelled' },
+        data: {
+          status: 'cancelled',
+          version: { increment: 1 },
+        },
       }),
     );
   });
@@ -970,7 +981,11 @@ describe('EventsService — expired reservations never permanently block a slot'
       event: {
         findFirst: jest
           .fn()
-          .mockResolvedValue({ id: 'stale-reservation', status: 'reserved' }),
+          .mockResolvedValue({
+            id: 'stale-reservation',
+            status: 'reserved',
+            version: 3,
+          }),
         update: jest.fn().mockResolvedValue({}),
       },
     };
@@ -979,8 +994,17 @@ describe('EventsService — expired reservations never permanently block a slot'
     const res = await svc.releaseReservation(tenantId, 'stale-reservation');
     expect(res).toEqual({ id: 'stale-reservation', status: 'cancelled' });
     expect(prisma.event.update).toHaveBeenCalledWith({
-      where: { id: 'stale-reservation' },
-      data: { status: 'cancelled', reservedUntil: null },
+      where: {
+        id: 'stale-reservation',
+        tenantId,
+        status: 'reserved',
+        version: 3,
+      },
+      data: {
+        status: 'cancelled',
+        reservedUntil: null,
+        version: { increment: 1 },
+      },
     });
   });
 });

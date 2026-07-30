@@ -143,6 +143,22 @@ enum CalendarConflictStatus {
   RESOLVED
 }
 
+// Point 13: the original appointment remains active while a separate Event
+// row holds the target slot. Only one transaction may settle a pending hold.
+enum EventRescheduleStatus {
+  PENDING
+  CONFIRMED
+  DECLINED
+  EXPIRED
+  CONFLICT
+}
+
+enum EventMutationOperation {
+  RESCHEDULE_RESERVE
+  RESCHEDULE_CONFIRM
+  RESCHEDULE_RELEASE
+}
+
 enum ApprovalStatus {
   PENDING
   APPROVED
@@ -182,6 +198,8 @@ model Tenant {
   agentStateMutations     ConversationAgentStateMutation[]
   calendarOutboxCommands  CalendarOutboxCommand[]
   calendarSyncConflicts   CalendarSyncConflict[]
+  eventReschedules        EventReschedule[]
+  eventMutations          EventMutation[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -381,6 +399,9 @@ model Event {
   status         String    @default("scheduled")
   reservedUntil  DateTime?
   metadata       Json?
+  // Point 13: optimistic version for domain transitions. Calendar mirror
+  // generations are separate because provider retries are not domain edits.
+  version        Int       @default(1)
 
   // Point 12 — monotonic mirror generation. A domain mutation that must reach
   // Google increments calendarSyncVersion and creates the matching outbox row
@@ -400,6 +421,9 @@ model Event {
   professional           Professional?           @relation(fields: [professionalId], references: [id], onDelete: SetNull)
   calendarOutboxCommands CalendarOutboxCommand[]
   calendarSyncConflicts  CalendarSyncConflict[]
+  originalReschedules    EventReschedule[]        @relation("OriginalEventReschedules")
+  reservationReschedule  EventReschedule?         @relation("ReservationEventReschedule")
+  eventMutations         EventMutation[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -415,6 +439,58 @@ model Event {
 // The payload is intentionally not duplicated here: the processor reloads the
 // tenant-scoped Event from PostgreSQL. One aggregateVersion maps to exactly
 // one external mutation and its deterministic idempotency key.
+// Point 13: durable replacement hold. The original Event remains scheduled
+// while this row is PENDING; reservationEvent is the short-lived slot hold.
+model EventReschedule {
+  id                       String                @id @default(uuid()) @db.Uuid
+  tenantId                 String                @db.Uuid
+  originalEventId          String                @db.Uuid
+  reservationEventId       String                @unique @db.Uuid
+  status                   EventRescheduleStatus @default(PENDING)
+  originalEventVersion     Int
+  reservationEventVersion Int                   @default(1)
+  newStartsAt              DateTime
+  newEndsAt                DateTime?
+  expiresAt                DateTime
+  completedAt              DateTime?
+
+  tenant           Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  originalEvent    Event  @relation("OriginalEventReschedules", fields: [originalEventId], references: [id], onDelete: Cascade)
+  reservationEvent Event  @relation("ReservationEventReschedule", fields: [reservationEventId], references: [id], onDelete: Cascade)
+  mutations        EventMutation[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([tenantId, status, expiresAt])
+  @@index([originalEventId, status])
+  @@map("event_reschedules")
+}
+
+// Persistent idempotency ledger for the three Point 13 mutations. It stores
+// only identifiers, hashes and bounded responses, never message text or keys.
+model EventMutation {
+  id               String                 @id @default(uuid()) @db.Uuid
+  tenantId         String                 @db.Uuid
+  eventId          String                 @db.Uuid
+  rescheduleId     String?                @db.Uuid
+  idempotencyKey   String                 @db.VarChar(200)
+  operation        EventMutationOperation
+  requestHash      String                 @db.VarChar(64)
+  responseSnapshot Json
+
+  tenant     Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  event      Event            @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  reschedule EventReschedule? @relation(fields: [rescheduleId], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+
+  @@unique([tenantId, idempotencyKey], map: "event_mutations_tenant_key")
+  @@index([eventId, createdAt])
+  @@index([rescheduleId, createdAt])
+  @@map("event_mutations")
+}
+
 model CalendarOutboxCommand {
   id               String                   @id @default(uuid()) @db.Uuid
   tenantId         String                   @db.Uuid

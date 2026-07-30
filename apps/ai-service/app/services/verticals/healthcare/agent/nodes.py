@@ -166,15 +166,21 @@ async def safety_node(state: AgentState) -> dict:
         # on top of an emergency. The urgent reply itself is unchanged.
         tools: list[dict] = []
         reservation_id = _reservation_id_in_state(state)
+        release_failed = False
         if reservation_id:
             try:
-                r = await _client(state).release_reservation(reservation_id)
+                r = await _release_reservation_in_state(state)
                 tools = _log_tool(
                     state, "release_reservation", {"id": reservation_id, "status": r.status}
                 )
+                release_failed = not r.ok
             except Exception:
-                # Best-effort: the reservation TTL is the safety net.
-                pass
+                release_failed = True
+                tools = _log_tool(
+                    state,
+                    "release_reservation",
+                    {"id": reservation_id, "status": 0},
+                )
         if action == "mental_health_redirect":
             reply = R.mental_health_emergency_redirect()
             handoff_reason = "urgency"
@@ -184,16 +190,28 @@ async def safety_node(state: AgentState) -> dict:
         else:
             reply = R.urgent_redirect()
             handoff_reason = "urgency"
-        return {
+        result = {
             "reply": reply,
             "needs_handoff": True,
             "handoff_reason": handoff_reason,
-            "pending_action": None,
-            "pending_expires_at": None,
-            **_CLEAR_FLOW,
             "trace": _trace(state, f"safety:{category}"),
             **({"tool_calls": tools} if tools else {}),
         }
+        if release_failed:
+            # Keep the exact durable envelope. The emergency response still
+            # wins, but losing a hold reference would make compensation
+            # impossible and could leave the target slot blocked.
+            result["preserve_agent_state"] = True
+            result["trace"] = _trace(state, f"safety:{category}:release_failed")
+        else:
+            result.update(
+                {
+                    "pending_action": None,
+                    "pending_expires_at": None,
+                    **_CLEAR_FLOW,
+                }
+            )
+        return result
     if action == "medical_refusal":
         return {
             "reply": R.medical_advice_refusal(category),
@@ -974,8 +992,14 @@ async def apply_pending_node(state: AgentState) -> dict:
         }
 
     if kind == "reschedule":
-        r = await client.update_event_start(
-            payload["event_id"], starts_iso_utc=payload["starts_iso_utc"]
+        r = await client.confirm_reschedule(
+            payload["event_id"],
+            payload["reschedule_id"],
+            expected_event_version=payload["event_version"],
+            expected_reservation_version=payload["reservation_version"],
+            idempotency_key=client.mutation_key(
+                f"confirm-reschedule:{payload['reschedule_id']}"
+            ),
         )
         if r.ok and isinstance(r.data, dict):
             return {
@@ -984,9 +1008,37 @@ async def apply_pending_node(state: AgentState) -> dict:
                 "confirmed": True,
                 "reply": R.reschedule_success(new_starts_iso=r.data.get("startsAt", payload["starts_iso_utc"])),
                 "trace": _trace(state, "apply:reschedule_ok"),
-                "tool_calls": _log_tool(state, "update_event", {"id": payload["event_id"]}),
+                "tool_calls": _log_tool(
+                    state, "confirm_reschedule", {"id": payload["event_id"]}
+                ),
             }
         if r.status == 409:
+            # The original appointment is still intact. Release only the
+            # replacement hold before forgetting its reference.
+            released = await client.release_reschedule(
+                payload["event_id"],
+                payload["reschedule_id"],
+                expected_event_version=payload["event_version"],
+                expected_reservation_version=payload["reservation_version"],
+                idempotency_key=client.mutation_key(
+                    f"release-conflicted-reschedule:{payload['reschedule_id']}"
+                ),
+            )
+            if not released.ok and released.code != "RESCHEDULE_ALREADY_SETTLED":
+                return {
+                    "reply": R.schedule_generic_error(),
+                    "needs_handoff": True,
+                    "handoff_reason": "reservation_release_failed",
+                    "trace": _trace(
+                        state,
+                        f"apply:reschedule_conflict_release_failed({released.status})",
+                    ),
+                    "tool_calls": _log_tool(
+                        state,
+                        "release_reschedule",
+                        {"status": released.status},
+                    ),
+                }
             return {
                 "pending_action": None,
                 **_CLEAR_FLOW,
@@ -1019,26 +1071,28 @@ async def apply_pending_node(state: AgentState) -> dict:
                     date_iso=payload.get("date_iso", ""), offered=None
                 ),
                 "trace": _trace(state, "apply:reschedule_outside_hours"),
-                "tool_calls": _log_tool(state, "update_event", {"status": r.status}),
+                "tool_calls": _log_tool(
+                    state, "confirm_reschedule", {"status": r.status}
+                ),
             }
         if r.status in (401, 403):
             return {
-                "pending_action": None,
-                **_CLEAR_FLOW,
                 "reply": R.schedule_generic_error(),
                 "needs_handoff": True,
                 "handoff_reason": "backend_auth_error",
                 "trace": _trace(state, f"apply:reschedule_auth_error({r.status})"),
-                "tool_calls": _log_tool(state, "update_event", {"status": r.status}),
+                "tool_calls": _log_tool(
+                    state, "confirm_reschedule", {"status": r.status}
+                ),
             }
         return {
-            "pending_action": None,
-            **_CLEAR_FLOW,
             "reply": R.schedule_generic_error(),
             "needs_handoff": True,
             "handoff_reason": "backend_error",
             "trace": _trace(state, f"apply:reschedule_error({r.status})"),
-            "tool_calls": _log_tool(state, "update_event", {"status": r.status}),
+            "tool_calls": _log_tool(
+                state, "confirm_reschedule", {"status": r.status}
+            ),
         }
 
     return {
@@ -1144,13 +1198,10 @@ async def propose_reschedule_node(state: AgentState) -> dict:
     ev = appts[0]
     starts_iso_utc = brt_to_utc_iso(dt)
 
-    # Point 2 §3.2 — revalidate against the operational source BEFORE promising
-    # anything. The date/time came from the LLM: it may name a day the clinic
-    # is closed, a lunch-break hour, or an off-grid time. The SCHEDULE flow gets
-    # this validation for free (the pre-reservation is server-side checked);
-    # RESCHEDULE has no reservation step, so without this we would ask "Posso
-    # confirmar?" for a slot the API will later reject with 400 — promising an
-    # operation we cannot perform.
+    # Revalidate against the operational source before creating the durable
+    # Point 13 replacement hold. The date/time came from the LLM: it may name a
+    # closed day, lunch break or off-grid time. The Core API validates again
+    # when it atomically reserves the slot.
     client = _client(state)
     prof = ev.get("professional") or {}
     prof_id = ev.get("professionalId") or prof.get("id")
@@ -1184,10 +1235,66 @@ async def propose_reschedule_node(state: AgentState) -> dict:
             "tool_calls": _log_tool(state, "available_slots", {"date": date_iso, "count": 0}),
         }
 
+    hold = await client.reserve_reschedule(
+        ev["id"],
+        starts_iso_utc=starts_iso_utc,
+        expected_event_version=int(ev.get("version") or 1),
+        idempotency_key=client.mutation_key(f"reserve-reschedule:{ev['id']}"),
+    )
+    if not hold.ok or not isinstance(hold.data, dict):
+        if hold.status == 409:
+            refreshed = await client.available_slots(
+                date_iso, professional_id=prof_id
+            )
+            offered = _offered_slots_from_iso(refreshed, prof_id or "")
+            return {
+                "reply": R.slot_not_available(
+                    date_iso=date_iso, offered=offered or None
+                ),
+                "active_flow": "RESCHEDULE",
+                "current_step": (
+                    "AWAITING_SLOT_SELECTION" if offered else "AWAITING_DATE"
+                ),
+                "flow_context": {
+                    "appointmentId": ev["id"],
+                    **({"doctorId": prof_id} if prof_id else {}),
+                    **(
+                        {
+                            "requestedDate": date_iso,
+                            "offeredSlots": offered,
+                        }
+                        if offered
+                        else {}
+                    ),
+                },
+                "trace": _trace(
+                    state, "propose_reschedule:reservation_conflict"
+                ),
+                "tool_calls": _log_tool(
+                    state, "reserve_reschedule", {"status": hold.status}
+                ),
+            }
+        return {
+            "reply": R.schedule_generic_error(),
+            "needs_handoff": True,
+            "handoff_reason": "backend_error",
+            "trace": _trace(
+                state, f"propose_reschedule:reservation_error({hold.status})"
+            ),
+            "tool_calls": _log_tool(
+                state, "reserve_reschedule", {"status": hold.status}
+            ),
+        }
+
     pending = {
         "kind": "reschedule",
         "payload": {
             "event_id": ev["id"],
+            "reschedule_id": hold.data["id"],
+            "reservation_id": hold.data["reservationId"],
+            "event_version": hold.data["eventVersion"],
+            "reservation_version": hold.data["reservationVersion"],
+            "reserved_until": hold.data["reservedUntil"],
             "starts_iso_utc": starts_iso_utc,
             "date_iso": date_iso,
             "time_brt": time_brt,
@@ -1203,6 +1310,11 @@ async def propose_reschedule_node(state: AgentState) -> dict:
         "current_step": "AWAITING_CONFIRMATION",
         "flow_context": {
             "appointmentId": ev["id"],
+            "rescheduleId": hold.data["id"],
+            "appointmentVersion": hold.data["eventVersion"],
+            "reservationId": hold.data["reservationId"],
+            "reservationVersion": hold.data["reservationVersion"],
+            "reservedUntil": hold.data["reservedUntil"],
             "requestedDate": date_iso,
             "requestedTime": time_brt,
         },
@@ -1232,10 +1344,23 @@ async def confirm_or_decline_node(state: AgentState) -> dict:
         kind = pending.get("kind", "schedule")
         reservation_id = (pending.get("payload") or {}).get("reservation_id")
         tools = []
-        if reservation_id and kind == "schedule":
-            client = _client(state)
-            r = await client.release_reservation(reservation_id)
-            tools = _log_tool(state, "release_reservation", {"id": reservation_id, "status": r.status})
+        if reservation_id and kind in ("schedule", "reschedule"):
+            r = await _release_reservation_in_state(state)
+            tools = _log_tool(
+                state,
+                "release_reservation",
+                {"id": reservation_id, "status": r.status},
+            )
+            if not r.ok:
+                return {
+                    "reply": R.schedule_generic_error(),
+                    "needs_handoff": True,
+                    "handoff_reason": "reservation_release_failed",
+                    "trace": _trace(
+                        state, f"confirm:no_release_failed({r.status})"
+                    ),
+                    "tool_calls": tools,
+                }
         return {
             "pending_action": None,
             **_CLEAR_FLOW,
@@ -1259,21 +1384,41 @@ async def confirm_or_decline_node(state: AgentState) -> dict:
 async def abandon_flow_node(state: AgentState) -> dict:
     """Patient wants out of the current schedule/cancel/reschedule process.
 
-    We release any reserved slot from the flow context (best-effort — same
-    contract as confirm_or_decline_node) and wipe the flow layer. The graph
-    then continues into the intent router so the SAME message can be
-    interpreted as a fresh request ("esquece isso, quais horários com dr X?"
-    should not require a second turn).
+    We release any reserved slot before wiping the flow layer. If that
+    compensation cannot be proved, the durable envelope is preserved and the
+    message terminates in a controlled handoff. The graph only continues into
+    a new intent after cleanup succeeds.
     """
     reservation_id = _reservation_id_in_state(state)
     tools: list[dict] = []
     if reservation_id:
         try:
-            r = await _client(state).release_reservation(reservation_id)
+            r = await _release_reservation_in_state(state)
             tools = _log_tool(state, "release_reservation", {"id": reservation_id, "status": r.status})
+            if not r.ok:
+                return {
+                    "reply": R.schedule_generic_error(),
+                    "needs_handoff": True,
+                    "handoff_reason": "reservation_release_failed",
+                    "preserve_agent_state": True,
+                    "trace": _trace(
+                        state, f"abandon_flow:release_failed({r.status})"
+                    ),
+                    "tool_calls": tools,
+                }
         except Exception:
-            # Best-effort: the reservation TTL is the safety net if release fails.
-            pass
+            return {
+                "reply": R.schedule_generic_error(),
+                "needs_handoff": True,
+                "handoff_reason": "reservation_release_failed",
+                "preserve_agent_state": True,
+                "trace": _trace(state, "abandon_flow:release_failed"),
+                "tool_calls": _log_tool(
+                    state,
+                    "release_reservation",
+                    {"id": reservation_id, "status": 0},
+                ),
+            }
 
     updates: dict = {
         "active_flow": None,
@@ -1562,7 +1707,13 @@ async def unknown_node(state: AgentState) -> dict:
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
 def _client(state: AgentState) -> BackendClient:
-    return BackendClient(tenant_id=state["tenant_id"], contact_id=state["contact_id"])
+    return BackendClient(
+        tenant_id=state["tenant_id"],
+        contact_id=state["contact_id"],
+        lock_token=state.get("lock_token"),
+        conversation_id=state.get("conversation_id"),
+        request_id=state.get("request_id"),
+    )
 
 
 def _reservation_id_in_state(state: AgentState) -> str | None:
@@ -1572,6 +1723,23 @@ def _reservation_id_in_state(state: AgentState) -> str | None:
         return fctx["reservationId"]
     pending = state.get("pending_action") or {}
     return (pending.get("payload") or {}).get("reservation_id")
+
+
+async def _release_reservation_in_state(state: AgentState):
+    pending = state.get("pending_action") or {}
+    payload = pending.get("payload") or {}
+    client = _client(state)
+    if pending.get("kind") == "reschedule":
+        return await client.release_reschedule(
+            payload["event_id"],
+            payload["reschedule_id"],
+            expected_event_version=payload["event_version"],
+            expected_reservation_version=payload["reservation_version"],
+            idempotency_key=client.mutation_key(
+                f"release-reschedule:{payload['reschedule_id']}"
+            ),
+        )
+    return await client.release_reservation(payload["reservation_id"])
 
 
 def _extract_option_number(message: str) -> int | None:

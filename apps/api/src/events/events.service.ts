@@ -318,9 +318,11 @@ export class EventsService {
       include: {
         contact: { select: { id: true, name: true, phone: true } },
         professional: { select: { name: true } },
+        reservationReschedule: { select: { id: true } },
       },
     });
     if (!ev) throw new NotFoundException('Reserva não encontrada');
+    this.assertNotRescheduleReservation(ev.reservationReschedule);
     if (ev.status === 'scheduled') return this.toResponse(ev); // idempotent: already confirmed
     if (ev.status !== 'reserved')
       throw new BadRequestException(
@@ -336,38 +338,65 @@ export class EventsService {
       tenantId,
       ev.professionalId ?? undefined,
     );
-    const updated = mirrorRequired
-      ? await this.prisma.$transaction(async (tx) => {
-          const scheduled = await tx.event.update({
-            where: { id },
+    let updated;
+    try {
+      updated = mirrorRequired
+        ? await this.prisma.$transaction(async (tx) => {
+            const scheduled = await tx.event.update({
+              where: {
+                id,
+                tenantId,
+                status: 'reserved',
+                version: ev.version,
+                reservedUntil: { gt: new Date() },
+              },
+              data: {
+                status: 'scheduled',
+                reservedUntil: null,
+                version: { increment: 1 },
+                calendarSyncStatus: CalendarSyncStatus.PENDING,
+                calendarSyncVersion: { increment: 1 },
+              },
+              include: {
+                contact: { select: { id: true, name: true, phone: true } },
+                professional: { select: { name: true } },
+              },
+            });
+            await this.enqueueCalendarCommand(
+              tx,
+              tenantId,
+              id,
+              scheduled.calendarSyncVersion,
+              CalendarCommandOperation.CREATE,
+            );
+            return scheduled;
+          })
+        : await this.prisma.event.update({
+            where: {
+              id,
+              tenantId,
+              status: 'reserved',
+              version: ev.version,
+              reservedUntil: { gt: new Date() },
+            },
             data: {
               status: 'scheduled',
               reservedUntil: null,
-              calendarSyncStatus: CalendarSyncStatus.PENDING,
-              calendarSyncVersion: { increment: 1 },
+              version: { increment: 1 },
             },
             include: {
               contact: { select: { id: true, name: true, phone: true } },
               professional: { select: { name: true } },
             },
           });
-          await this.enqueueCalendarCommand(
-            tx,
-            tenantId,
-            id,
-            scheduled.calendarSyncVersion,
-            CalendarCommandOperation.CREATE,
-          );
-          return scheduled;
-        })
-      : await this.prisma.event.update({
-          where: { id },
-          data: { status: 'scheduled', reservedUntil: null },
-          include: {
-            contact: { select: { id: true, name: true, phone: true } },
-            professional: { select: { name: true } },
-          },
-        });
+    } catch (error: unknown) {
+      if (this.isRecordNotFound(error)) {
+        throw new ConflictException(
+          'A reserva mudou ou expirou antes da confirmação.',
+        );
+      }
+      throw error;
+    }
     return this.toResponse(updated);
   }
 
@@ -377,19 +406,41 @@ export class EventsService {
   async releaseReservation(tenantId: string, id: string) {
     const ev = await this.prisma.event.findFirst({
       where: { id, tenantId },
-      select: { id: true, status: true },
+      select: {
+        id: true,
+        status: true,
+        version: true,
+        reservationReschedule: { select: { id: true } },
+      },
     });
     if (!ev) throw new NotFoundException('Reserva não encontrada');
+    this.assertNotRescheduleReservation(ev.reservationReschedule);
     if (ev.status === 'cancelled') return { id, status: 'cancelled' };
     if (ev.status !== 'reserved') {
       throw new BadRequestException(
         `Não é possível liberar evento em estado '${ev.status}'.`,
       );
     }
-    await this.prisma.event.update({
-      where: { id },
-      data: { status: 'cancelled', reservedUntil: null },
-    });
+    try {
+      await this.prisma.event.update({
+        where: {
+          id,
+          tenantId,
+          status: 'reserved',
+          version: ev.version,
+        },
+        data: {
+          status: 'cancelled',
+          reservedUntil: null,
+          version: { increment: 1 },
+        },
+      });
+    } catch (error: unknown) {
+      if (this.isRecordNotFound(error)) {
+        throw new ConflictException('A reserva já foi alterada.');
+      }
+      throw error;
+    }
     return { id, status: 'cancelled' };
   }
 
@@ -406,7 +457,7 @@ export class EventsService {
         status: 'reserved',
         reservedUntil: { lt: new Date() },
       },
-      data: { status: 'cancelled' },
+      data: { status: 'cancelled', version: { increment: 1 } },
     });
   }
 
@@ -446,9 +497,25 @@ export class EventsService {
         status: true,
         calendarEventId: true,
         calendarSyncVersion: true,
+        version: true,
+        reservationReschedule: { select: { id: true } },
       },
     });
     if (!current) throw new NotFoundException('Evento não encontrado');
+    this.assertNotRescheduleReservation(current.reservationReschedule);
+    const pendingReschedule = await this.prisma.eventReschedule.findFirst({
+      where: {
+        tenantId,
+        originalEventId: id,
+        status: 'PENDING',
+      },
+      select: { id: true },
+    });
+    if (pendingReschedule) {
+      throw new ConflictException(
+        'Existe um reagendamento pendente para esta consulta.',
+      );
+    }
 
     if (patch.startsAt) {
       const newStart = new Date(patch.startsAt);
@@ -517,6 +584,7 @@ export class EventsService {
       ...(patch.title && { title: patch.title }),
       ...(patch.startsAt && { startsAt: new Date(patch.startsAt) }),
       ...(patch.endsAt && { endsAt: new Date(patch.endsAt) }),
+      version: { increment: 1 },
       ...(mirrorRequired
         ? {
             calendarSyncStatus: CalendarSyncStatus.PENDING,
@@ -530,7 +598,7 @@ export class EventsService {
       ev = mirrorRequired
         ? await this.prisma.$transaction(async (tx) => {
             const updated = await tx.event.update({
-              where: { id },
+              where: { id, tenantId, version: current.version },
               data: mutation,
               include: {
                 contact: { select: { id: true, name: true, phone: true } },
@@ -547,7 +615,7 @@ export class EventsService {
             return updated;
           })
         : await this.prisma.event.update({
-            where: { id },
+            where: { id, tenantId, version: current.version },
             data: mutation,
             include: {
               contact: { select: { id: true, name: true, phone: true } },
@@ -574,13 +642,29 @@ export class EventsService {
         status: true,
         calendarEventId: true,
         calendarSyncVersion: true,
+        version: true,
+        reservationReschedule: { select: { id: true } },
       },
     });
     if (!ev) throw new NotFoundException('Evento não encontrado');
+    this.assertNotRescheduleReservation(ev.reservationReschedule);
     // DELETE is a domain transition, not a command to enqueue forever.
     // Replays (including fixture cleanup and client retries) must not advance
     // the mirror generation after the Event is already cancelled.
     if (ev.status === 'cancelled') return { id };
+    const pendingReschedule = await this.prisma.eventReschedule.findFirst({
+      where: {
+        tenantId,
+        originalEventId: id,
+        status: 'PENDING',
+      },
+      select: { id: true },
+    });
+    if (pendingReschedule) {
+      throw new ConflictException(
+        'Libere o novo horário antes de cancelar esta consulta.',
+      );
+    }
 
     const mirrorRequired =
       ev.calendarEventId !== null ||
@@ -592,9 +676,10 @@ export class EventsService {
     if (mirrorRequired) {
       await this.prisma.$transaction(async (tx) => {
         const cancelled = await tx.event.update({
-          where: { id },
+          where: { id, tenantId, version: ev.version },
           data: {
             status: 'cancelled',
+            version: { increment: 1 },
             calendarSyncStatus: CalendarSyncStatus.PENDING,
             calendarSyncVersion: { increment: 1 },
           },
@@ -609,8 +694,8 @@ export class EventsService {
       });
     } else {
       await this.prisma.event.update({
-        where: { id },
-        data: { status: 'cancelled' },
+        where: { id, tenantId, version: ev.version },
+        data: { status: 'cancelled', version: { increment: 1 } },
       });
     }
 
@@ -735,6 +820,22 @@ export class EventsService {
     return e.code === 'P2002';
   }
 
+  private isRecordNotFound(err: unknown): boolean {
+    if (!err || typeof err !== 'object') return false;
+    const error = err as { code?: string };
+    return error.code === 'P2025';
+  }
+
+  private assertNotRescheduleReservation(
+    reservationReschedule: { id: string } | null | undefined,
+  ): void {
+    if (reservationReschedule) {
+      throw new ConflictException(
+        'Esta reserva pertence a um reagendamento e só pode ser finalizada pela transição correspondente.',
+      );
+    }
+  }
+
   async addToWaitlist(
     tenantId: string,
     dto: {
@@ -756,19 +857,21 @@ export class EventsService {
     });
   }
 
-  private toResponse(ev: {
+  public toResponse(ev: {
     id: string;
     title: string;
     type: string | null;
     startsAt: Date;
     endsAt: Date | null;
     status: string;
+    version?: number;
     metadata: unknown;
     calendarSyncStatus?: CalendarSyncStatus;
     calendarSyncVersion?: number;
     calendarSyncedVersion?: number;
     calendarEventId?: string | null;
     calendarEventLink?: string | null;
+    professionalId?: string | null;
     contact: { id: string; name: string; phone: string | null } | null;
     professional: { name: string } | null;
   }) {
@@ -780,9 +883,11 @@ export class EventsService {
       startsAt: ev.startsAt.toISOString(),
       endsAt: ev.endsAt?.toISOString() ?? null,
       status: ev.status,
+      version: ev.version ?? 1,
       contactId: ev.contact?.id ?? null,
       contactName: ev.contact?.name ?? null,
       contactPhone: ev.contact?.phone ?? null,
+      professionalId: ev.professionalId ?? null,
       professionalName: ev.professional?.name ?? null,
       notes: (meta.notes as string) ?? null,
       googleEventId:

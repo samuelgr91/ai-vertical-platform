@@ -11,6 +11,7 @@ import { InboundMessageProcessor } from './inbound-message.processor';
 import { OutboundDeliveryService } from './outbound-delivery.service';
 import { ObservabilityModule } from '../observability/observability.module';
 import { CalendarConsistencyWorkerModule } from '../calendar-consistency/calendar-consistency-worker.module';
+import { EventsWorkerModule } from '../events/events-worker.module';
 
 /**
  * Point 4 — the consumer side, bootstrapped by `src/worker.ts`.
@@ -38,6 +39,9 @@ import { CalendarConsistencyWorkerModule } from '../calendar-consistency/calenda
     // Point 12: only this standalone process polls the transactional Calendar
     // outbox and performs periodic reconciliation.
     CalendarConsistencyWorkerModule,
+    // Point 13: releases expired replacement holds. Kept out of AppModule so
+    // HTTP replicas never multiply background polling loops.
+    EventsWorkerModule,
   ],
   providers: [
     AgentJobRecoveryService,

@@ -44,7 +44,9 @@ export class ProfessionalsService {
     metadata: unknown; workingHours: unknown; slotDurationMins: number;
   }) {
     const meta = (p.metadata ?? {}) as ProfMeta;
-    const wh = isValidWorkingHours(p.workingHours) ? (p.workingHours as WorkingHours) : DEFAULT_WORKING_HOURS;
+    const wh = isValidWorkingHours(p.workingHours)
+      ? p.workingHours
+      : DEFAULT_WORKING_HOURS;
     const gc = meta.googleCalendar ?? {};
     // Public summary only — NEVER leak accessToken/refreshToken to the API response.
     // The bot needs `connected` + `disconnectedAt` to decide whether to offer slots.
@@ -139,7 +141,7 @@ export class ProfessionalsService {
         'workingHours inválido. Use { "0":[], "1":[{"start":"HH:MM","end":"HH:MM"}], ... } (0=domingo, 6=sábado).',
       );
     }
-    return raw as WorkingHours;
+    return raw;
   }
 
   private validateSlotDuration(raw: unknown): number | undefined {

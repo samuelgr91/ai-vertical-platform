@@ -75,7 +75,10 @@ class FlowContext(TypedDict, total=False):
     offeredAppointments: list[dict]   # [{option, appointmentId, starts, doctorId, doctorName?}]
     offeredSlots: list[dict]          # [{option, start, end?, doctorId}]
     selectedOption: int
+    rescheduleId: str
+    appointmentVersion: int
     reservationId: str
+    reservationVersion: int
     reservedUntil: str          # ISO UTC
 
 
@@ -92,6 +95,8 @@ class AgentState(TypedDict, total=False):
     contact_id: str
     tenant_id: str
     conversation_id: str | None
+    request_id: str
+    lock_token: str | None
     api_key: str
     model: str
 
@@ -153,6 +158,10 @@ class AgentState(TypedDict, total=False):
     reply: str
     needs_handoff: bool
     handoff_reason: str | None
+    # A compensation failed after loading durable state. The service must
+    # return the controlled reply/handoff without overwriting that state and
+    # losing the reservation reference needed by the worker's next attempt.
+    preserve_agent_state: bool
 
     # ── Point 6 safety decision (codes only; never raw clinical content)
     safety_category: SafetyCategory
@@ -175,6 +184,8 @@ def initial_state(
     conversation_id: str | None,
     api_key: str,
     model: str,
+    request_id: str = "direct-call",
+    lock_token: str | None = None,
 ) -> AgentState:
     return AgentState(
         message=message,
@@ -182,6 +193,8 @@ def initial_state(
         contact_id=contact_id,
         tenant_id=tenant_id,
         conversation_id=conversation_id,
+        request_id=request_id,
+        lock_token=lock_token,
         api_key=api_key,
         model=model,
         intent="unknown",
@@ -218,6 +231,7 @@ def initial_state(
         reply="",
         needs_handoff=False,
         handoff_reason=None,
+        preserve_agent_state=False,
         safety_category="none",
         safety_action="allow",
         safety_source="pre_llm",

@@ -123,7 +123,7 @@ grounded facts and medical safety). See
 - **LangGraph state machine** — every node is a typed function over `AgentState`; no hidden memory, fully traceable.
 - **Pydantic structured outputs** — the classifier never returns free-form text; downstream nodes can trust the shape.
 - **Governed pgvector search** — explicit administrative/clinical/educational scopes, tenant isolation, source versions, validity windows and calibrated retrieval.
-- **TTL pre-reservation** — partial unique index on `(professional_id, starts_at) WHERE status='reserved'` prevents race conditions between concurrent bookings.
+- **TTL pre-reservation** — partial unique index on `(tenantId, professionalId, startsAt) WHERE status <> 'cancelled'` makes scheduled appointments and active holds compete for the same slot.
 - **Correference resolution** — classifier rewrites pronouns (`"qual a especialidade dela?"` → `"qual a especialidade da Dra. Camila Ramos?"`) so RAG retrieves the right context.
 - **Multi-tenant isolation** — tenant context flows through every Prisma query and every RAG search; per-tenant document repos.
 
@@ -279,6 +279,38 @@ CALENDAR_RECONCILIATION_BATCH_SIZE
 CALENDAR_RECONCILIATION_STALE_MS
 ```
 
+## Atomic rescheduling
+
+Rescheduling never moves or cancels the patient's current appointment while a
+new time is merely being proposed. The API first creates a short-lived
+replacement `Event` in `reserved` state and stores an `EventReschedule`
+reference. That row, the original appointment and the replacement reservation
+all carry versions used by compare-and-set transitions.
+
+Confirmation is one PostgreSQL transaction: it releases the replacement row,
+moves the original appointment, increments both versions, settles the
+reschedule and writes the Calendar outbox command. If any step fails, the
+transaction rolls back and the original appointment remains unchanged.
+Decline and expiry cancel only the replacement hold. Failed compensation keeps
+the durable attempt/reservation reference so the worker can retry safely.
+Mutation keys are persisted in `EventMutation`, so identical retries replay the
+stored result and changed payloads are rejected.
+
+| Route                                                                              | Effect                                      |
+| ---------------------------------------------------------------------------------- | ------------------------------------------- |
+| `POST /events/:id/reschedule-reservations`                                          | reserves the replacement slot              |
+| `POST /events/:id/reschedule-reservations/:rescheduleId/confirm`                    | atomically moves the original appointment   |
+| `POST /events/:id/reschedule-reservations/:rescheduleId/release`                    | releases only the replacement reservation  |
+
+Only the standalone worker expires abandoned holds, using locked batches with
+`FOR UPDATE SKIP LOCKED`. The relevant settings are:
+
+```text
+RESCHEDULE_RESERVATION_TTL_MS
+RESCHEDULE_EXPIRATION_POLL_MS
+RESCHEDULE_EXPIRATION_BATCH_SIZE
+```
+
 ## Operational observability
 
 Core API, worker and AI Service propagate stable correlation/request/message/
@@ -332,11 +364,12 @@ cd apps/ai-service && python -m pytest
 python -m app.evaluation.cli gate              # 72 synthetic cases, no OpenAI
 python -m app.rag_evaluation.cli               # 18 synthetic RAG cases, no OpenAI
 
-# 3. Concurrency, queue and Calendar consistency (REAL Postgres + REAL Redis).
+# 3. Concurrency, queue, Calendar and rescheduling (REAL Postgres + REAL Redis).
 #    Proves CAS/idempotency/lock, retry/backoff, crash recovery, deduplicated
 #    response delivery, FIFO, transactional outbox, idempotent Calendar replay
-#    and safe reconciliation. Google Calendar is replaced by a deterministic
-#    in-process fake, so this command makes no external Calendar calls.
+#    and safe reconciliation, plus replacement-slot races, expiry and rollback.
+#    Google Calendar is replaced by a deterministic in-process fake, so this
+#    command makes no external Calendar calls.
 docker compose up -d postgres redis
 pnpm --filter api prisma:migrate
 pnpm --filter api test:integration

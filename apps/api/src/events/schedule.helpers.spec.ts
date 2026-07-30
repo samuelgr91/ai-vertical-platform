@@ -55,13 +55,21 @@ describe('isValidWorkingHours — input validation (cat 06: ValidaÇão campos)'
   });
 
   it('rejects intervals with start >= end', () => {
-    expect(isValidWorkingHours({ '1': [{ start: '12:00', end: '08:00' }] })).toBe(false);
-    expect(isValidWorkingHours({ '1': [{ start: '08:00', end: '08:00' }] })).toBe(false);
+    expect(
+      isValidWorkingHours({ '1': [{ start: '12:00', end: '08:00' }] }),
+    ).toBe(false);
+    expect(
+      isValidWorkingHours({ '1': [{ start: '08:00', end: '08:00' }] }),
+    ).toBe(false);
   });
 
   it('rejects malformed HH:MM strings', () => {
-    expect(isValidWorkingHours({ '1': [{ start: '8:00', end: '12:00' }] })).toBe(false);
-    expect(isValidWorkingHours({ '1': [{ start: '08-00', end: '12:00' }] })).toBe(false);
+    expect(
+      isValidWorkingHours({ '1': [{ start: '8:00', end: '12:00' }] }),
+    ).toBe(false);
+    expect(
+      isValidWorkingHours({ '1': [{ start: '08-00', end: '12:00' }] }),
+    ).toBe(false);
   });
 });
 
@@ -69,86 +77,154 @@ describe('isWithinWorkingHours — cat 03 funcionamento (043, 044, 047, 048, 049
   // sc043 — domingo fechado.
   it('rejects any slot on Sunday', () => {
     // 2026-06-21 is a Sunday in BRT.
-    expect(isWithinWorkingHours(STANDARD_HOURS, brt('2026-06-21', '10:00'), 30)).toBe(false);
-    expect(isWithinWorkingHours(STANDARD_HOURS, brt('2026-06-21', '14:00'), 30)).toBe(false);
+    expect(
+      isWithinWorkingHours(STANDARD_HOURS, brt('2026-06-21', '10:00'), 30),
+    ).toBe(false);
+    expect(
+      isWithinWorkingHours(STANDARD_HOURS, brt('2026-06-21', '14:00'), 30),
+    ).toBe(false);
   });
 
   // sc044 — sábado parcial (só manhã 08-12).
   it('allows Saturday morning, rejects Saturday afternoon', () => {
-    expect(isWithinWorkingHours(STANDARD_HOURS, brt('2026-06-20', '09:00'), 30)).toBe(true);  // Sat
-    expect(isWithinWorkingHours(STANDARD_HOURS, brt('2026-06-20', '14:00'), 30)).toBe(false); // Sat
+    expect(
+      isWithinWorkingHours(STANDARD_HOURS, brt('2026-06-20', '09:00'), 30),
+    ).toBe(true); // Sat
+    expect(
+      isWithinWorkingHours(STANDARD_HOURS, brt('2026-06-20', '14:00'), 30),
+    ).toBe(false); // Sat
   });
 
   // sc047 — almoço bloqueado.
   it('rejects slots that fall inside the lunch break (12:00–13:00)', () => {
-    expect(isWithinWorkingHours(STANDARD_HOURS, brt('2026-06-22', '12:00'), 30)).toBe(false); // Mon
-    expect(isWithinWorkingHours(STANDARD_HOURS, brt('2026-06-22', '12:30'), 30)).toBe(false);
+    expect(
+      isWithinWorkingHours(STANDARD_HOURS, brt('2026-06-22', '12:00'), 30),
+    ).toBe(false); // Mon
+    expect(
+      isWithinWorkingHours(STANDARD_HOURS, brt('2026-06-22', '12:30'), 30),
+    ).toBe(false);
   });
 
   it('accepts the slot ending exactly at lunch start (11:30 + 30min = 12:00)', () => {
-    expect(isWithinWorkingHours(STANDARD_HOURS, brt('2026-06-22', '11:30'), 30)).toBe(true);
+    expect(
+      isWithinWorkingHours(STANDARD_HOURS, brt('2026-06-22', '11:30'), 30),
+    ).toBe(true);
   });
 
   it('accepts the slot starting exactly at lunch end (13:00)', () => {
-    expect(isWithinWorkingHours(STANDARD_HOURS, brt('2026-06-22', '13:00'), 30)).toBe(true);
+    expect(
+      isWithinWorkingHours(STANDARD_HOURS, brt('2026-06-22', '13:00'), 30),
+    ).toBe(true);
   });
 
   // sc048 — agenda do médico menor que a clínica.
   it('uses the professional schedule, not the clinic schedule, for the per-doctor check', () => {
     // 15:00 BRT segunda — clínica aberta, Ana não.
-    expect(isWithinWorkingHours(STANDARD_HOURS, brt('2026-06-22', '15:00'), 30)).toBe(true);
-    expect(isWithinWorkingHours(ANA_MORNING_ONLY, brt('2026-06-22', '15:00'), 30)).toBe(false);
+    expect(
+      isWithinWorkingHours(STANDARD_HOURS, brt('2026-06-22', '15:00'), 30),
+    ).toBe(true);
+    expect(
+      isWithinWorkingHours(ANA_MORNING_ONLY, brt('2026-06-22', '15:00'), 30),
+    ).toBe(false);
     // 09:00 BRT segunda — ambas aceitam.
-    expect(isWithinWorkingHours(ANA_MORNING_ONLY, brt('2026-06-22', '09:00'), 30)).toBe(true);
+    expect(
+      isWithinWorkingHours(ANA_MORNING_ONLY, brt('2026-06-22', '09:00'), 30),
+    ).toBe(true);
   });
 
   // sc049 — clínica fechada mas Google livre. Função pura deve negar; integração GCal valida em outro spec.
   it('rejects after-hours even if the Google calendar shows the slot free', () => {
-    expect(isWithinWorkingHours(STANDARD_HOURS, brt('2026-06-22', '19:00'), 30)).toBe(false);
-    expect(isWithinWorkingHours(STANDARD_HOURS, brt('2026-06-22', '07:30'), 30)).toBe(false);
+    expect(
+      isWithinWorkingHours(STANDARD_HOURS, brt('2026-06-22', '19:00'), 30),
+    ).toBe(false);
+    expect(
+      isWithinWorkingHours(STANDARD_HOURS, brt('2026-06-22', '07:30'), 30),
+    ).toBe(false);
   });
 
   // sc055 — limite final: 17:45 com duração 30 (termina 18:15) deve ser negado.
   it('rejects a slot whose END crosses the closing time, even if start is valid', () => {
-    expect(isWithinWorkingHours(STANDARD_HOURS, brt('2026-06-22', '17:30'), 30)).toBe(true);
-    expect(isWithinWorkingHours(STANDARD_HOURS, brt('2026-06-22', '17:45'), 30)).toBe(false);
+    expect(
+      isWithinWorkingHours(STANDARD_HOURS, brt('2026-06-22', '17:30'), 30),
+    ).toBe(true);
+    expect(
+      isWithinWorkingHours(STANDARD_HOURS, brt('2026-06-22', '17:45'), 30),
+    ).toBe(false);
     // Duração 60min a partir de 17:30 atravessa (termina 18:30); a partir de 17:00 não (termina 18:00 exato).
-    expect(isWithinWorkingHours(STANDARD_HOURS, brt('2026-06-22', '17:30'), 60)).toBe(false);
-    expect(isWithinWorkingHours(STANDARD_HOURS, brt('2026-06-22', '17:00'), 60)).toBe(true);
+    expect(
+      isWithinWorkingHours(STANDARD_HOURS, brt('2026-06-22', '17:30'), 60),
+    ).toBe(false);
+    expect(
+      isWithinWorkingHours(STANDARD_HOURS, brt('2026-06-22', '17:00'), 60),
+    ).toBe(true);
   });
 
   it('rejects slots crossing midnight (no day-wrapping)', () => {
     // 23:30 BRT + 60min = 00:30 next day. Schedule wouldn't cover but check the cross-day guard explicitly.
-    const hoursWithLateInterval: WorkingHours = { '1': [{ start: '20:00', end: '23:59' }] };
-    expect(isWithinWorkingHours(hoursWithLateInterval, brt('2026-06-22', '23:30'), 60)).toBe(false);
+    const hoursWithLateInterval: WorkingHours = {
+      '1': [{ start: '20:00', end: '23:59' }],
+    };
+    expect(
+      isWithinWorkingHours(
+        hoursWithLateInterval,
+        brt('2026-06-22', '23:30'),
+        60,
+      ),
+    ).toBe(false);
   });
 });
 
 describe('alignsWithSlotGrid — cat 06 grade de slots (145 duração dinâmica)', () => {
   it('accepts slots that land on the 30-min grid anchored at interval start', () => {
-    expect(alignsWithSlotGrid(STANDARD_HOURS, brt('2026-06-22', '08:00'), 30)).toBe(true);
-    expect(alignsWithSlotGrid(STANDARD_HOURS, brt('2026-06-22', '08:30'), 30)).toBe(true);
-    expect(alignsWithSlotGrid(STANDARD_HOURS, brt('2026-06-22', '11:30'), 30)).toBe(true);
+    expect(
+      alignsWithSlotGrid(STANDARD_HOURS, brt('2026-06-22', '08:00'), 30),
+    ).toBe(true);
+    expect(
+      alignsWithSlotGrid(STANDARD_HOURS, brt('2026-06-22', '08:30'), 30),
+    ).toBe(true);
+    expect(
+      alignsWithSlotGrid(STANDARD_HOURS, brt('2026-06-22', '11:30'), 30),
+    ).toBe(true);
     // After-lunch grid restarts at 13:00.
-    expect(alignsWithSlotGrid(STANDARD_HOURS, brt('2026-06-22', '13:00'), 30)).toBe(true);
-    expect(alignsWithSlotGrid(STANDARD_HOURS, brt('2026-06-22', '13:30'), 30)).toBe(true);
+    expect(
+      alignsWithSlotGrid(STANDARD_HOURS, brt('2026-06-22', '13:00'), 30),
+    ).toBe(true);
+    expect(
+      alignsWithSlotGrid(STANDARD_HOURS, brt('2026-06-22', '13:30'), 30),
+    ).toBe(true);
   });
 
   it('rejects off-grid slots (08:15 with 30-min duration)', () => {
-    expect(alignsWithSlotGrid(STANDARD_HOURS, brt('2026-06-22', '08:15'), 30)).toBe(false);
-    expect(alignsWithSlotGrid(STANDARD_HOURS, brt('2026-06-22', '13:15'), 30)).toBe(false);
+    expect(
+      alignsWithSlotGrid(STANDARD_HOURS, brt('2026-06-22', '08:15'), 30),
+    ).toBe(false);
+    expect(
+      alignsWithSlotGrid(STANDARD_HOURS, brt('2026-06-22', '13:15'), 30),
+    ).toBe(false);
   });
 
   it('accepts 60-min slots only on hourly anchors within each interval', () => {
-    expect(alignsWithSlotGrid(STANDARD_HOURS, brt('2026-06-22', '08:00'), 60)).toBe(true);
-    expect(alignsWithSlotGrid(STANDARD_HOURS, brt('2026-06-22', '09:00'), 60)).toBe(true);
-    expect(alignsWithSlotGrid(STANDARD_HOURS, brt('2026-06-22', '08:30'), 60)).toBe(false);
+    expect(
+      alignsWithSlotGrid(STANDARD_HOURS, brt('2026-06-22', '08:00'), 60),
+    ).toBe(true);
+    expect(
+      alignsWithSlotGrid(STANDARD_HOURS, brt('2026-06-22', '09:00'), 60),
+    ).toBe(true);
+    expect(
+      alignsWithSlotGrid(STANDARD_HOURS, brt('2026-06-22', '08:30'), 60),
+    ).toBe(false);
   });
 
   it('rejects slots outside any interval (off-hours, even if grid-aligned)', () => {
-    expect(alignsWithSlotGrid(STANDARD_HOURS, brt('2026-06-22', '07:00'), 30)).toBe(false);
-    expect(alignsWithSlotGrid(STANDARD_HOURS, brt('2026-06-22', '12:30'), 30)).toBe(false); // lunch
-    expect(alignsWithSlotGrid(STANDARD_HOURS, brt('2026-06-22', '19:00'), 30)).toBe(false);
+    expect(
+      alignsWithSlotGrid(STANDARD_HOURS, brt('2026-06-22', '07:00'), 30),
+    ).toBe(false);
+    expect(
+      alignsWithSlotGrid(STANDARD_HOURS, brt('2026-06-22', '12:30'), 30),
+    ).toBe(false); // lunch
+    expect(
+      alignsWithSlotGrid(STANDARD_HOURS, brt('2026-06-22', '19:00'), 30),
+    ).toBe(false);
   });
 });
 
@@ -156,10 +232,10 @@ describe('enumerateSlotsForDay — cat 03/06 (043, 044, 056, 057, 143 UTC vs loc
   it('returns 18 slots for a standard weekday (08–12 + 13–18 at 30min)', () => {
     const slots = enumerateSlotsForDay(STANDARD_HOURS, '2026-06-22', 30);
     expect(slots).toHaveLength(18);
-    expect(slots[0]).toBe('2026-06-22T11:00:00.000Z');   // 08:00 BRT
-    expect(slots[7]).toBe('2026-06-22T14:30:00.000Z');   // 11:30 BRT (last morning)
-    expect(slots[8]).toBe('2026-06-22T16:00:00.000Z');   // 13:00 BRT (first afternoon)
-    expect(slots[17]).toBe('2026-06-22T20:30:00.000Z');  // 17:30 BRT (last)
+    expect(slots[0]).toBe('2026-06-22T11:00:00.000Z'); // 08:00 BRT
+    expect(slots[7]).toBe('2026-06-22T14:30:00.000Z'); // 11:30 BRT (last morning)
+    expect(slots[8]).toBe('2026-06-22T16:00:00.000Z'); // 13:00 BRT (first afternoon)
+    expect(slots[17]).toBe('2026-06-22T20:30:00.000Z'); // 17:30 BRT (last)
   });
 
   it('skips the lunch hour entirely (no 12:00 or 12:30 BRT slot)', () => {
@@ -177,8 +253,8 @@ describe('enumerateSlotsForDay — cat 03/06 (043, 044, 056, 057, 143 UTC vs loc
   it('returns 8 slots for Saturday morning only', () => {
     const slots = enumerateSlotsForDay(STANDARD_HOURS, '2026-06-20', 30);
     expect(slots).toHaveLength(8);
-    expect(slots[0]).toBe('2026-06-20T11:00:00.000Z');  // 08:00 BRT
-    expect(slots[7]).toBe('2026-06-20T14:30:00.000Z');  // 11:30 BRT
+    expect(slots[0]).toBe('2026-06-20T11:00:00.000Z'); // 08:00 BRT
+    expect(slots[7]).toBe('2026-06-20T14:30:00.000Z'); // 11:30 BRT
   });
 
   // sc056 — data inválida (mês sem dia 31).
@@ -208,25 +284,27 @@ describe('enumerateSlotsForDay — cat 03/06 (043, 044, 056, 057, 143 UTC vs loc
   it('produces 60-min slots correctly (9 per day: 4 morning + 5 afternoon)', () => {
     const slots = enumerateSlotsForDay(STANDARD_HOURS, '2026-06-22', 60);
     expect(slots).toHaveLength(9);
-    expect(slots[0]).toBe('2026-06-22T11:00:00.000Z');  // 08:00 BRT
-    expect(slots[3]).toBe('2026-06-22T14:00:00.000Z');  // 11:00 BRT (last morning hour)
-    expect(slots[4]).toBe('2026-06-22T16:00:00.000Z');  // 13:00 BRT (first afternoon)
-    expect(slots[8]).toBe('2026-06-22T20:00:00.000Z');  // 17:00 BRT (last)
+    expect(slots[0]).toBe('2026-06-22T11:00:00.000Z'); // 08:00 BRT
+    expect(slots[3]).toBe('2026-06-22T14:00:00.000Z'); // 11:00 BRT (last morning hour)
+    expect(slots[4]).toBe('2026-06-22T16:00:00.000Z'); // 13:00 BRT (first afternoon)
+    expect(slots[8]).toBe('2026-06-22T20:00:00.000Z'); // 17:00 BRT (last)
   });
 
   // sc144 — buffer: duração de 45min em interval de 4h só cabe 5 vezes (08:00, 08:45, 09:30, 10:15, 11:00).
   it('respects interval boundaries: 45-min slots in a 4-hour morning interval = 5 slots', () => {
     const slots = enumerateSlotsForDay(STANDARD_HOURS, '2026-06-20', 45); // Sat (morning only, 4h)
     expect(slots).toHaveLength(5);
-    expect(slots[0]).toBe('2026-06-20T11:00:00.000Z');  // 08:00 BRT
-    expect(slots[4]).toBe('2026-06-20T14:00:00.000Z');  // 11:00 BRT (11:00 + 45 = 11:45, fits)
+    expect(slots[0]).toBe('2026-06-20T11:00:00.000Z'); // 08:00 BRT
+    expect(slots[4]).toBe('2026-06-20T14:00:00.000Z'); // 11:00 BRT (11:00 + 45 = 11:45, fits)
   });
 });
 
 describe('per-professional schedules — cat 02 (026, 028) / cat 06 (140, 153)', () => {
   it('Ana morning-only: returns 0 slots on Tuesday (her off day)', () => {
     // 2026-06-23 is a Tuesday.
-    expect(enumerateSlotsForDay(ANA_MORNING_ONLY, '2026-06-23', 30)).toEqual([]);
+    expect(enumerateSlotsForDay(ANA_MORNING_ONLY, '2026-06-23', 30)).toEqual(
+      [],
+    );
   });
 
   it('Ana morning-only: returns 8 slots Monday morning, none after lunch', () => {
@@ -237,6 +315,8 @@ describe('per-professional schedules — cat 02 (026, 028) / cat 06 (140, 153)',
   });
 
   it('isWithinWorkingHours for Ana rejects 14:00 BRT Monday (clinic open, Ana off)', () => {
-    expect(isWithinWorkingHours(ANA_MORNING_ONLY, brt('2026-06-22', '14:00'), 30)).toBe(false);
+    expect(
+      isWithinWorkingHours(ANA_MORNING_ONLY, brt('2026-06-22', '14:00'), 30),
+    ).toBe(false);
   });
 });

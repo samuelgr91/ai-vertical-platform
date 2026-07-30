@@ -80,6 +80,8 @@ class World:
             (DOC_JOAO["id"], DATE): list(SLOTS),
         }
         self.events: dict[str, dict] = {}
+        self.reschedules: dict[str, dict] = {}
+        self.event_mutations: dict[str, dict] = {}
         self.agent_states: dict[str, dict] = {}
         # conversation -> {idempotencyKey: storedEnvelope}. Mirrors the
         # ConversationAgentStateMutation table.
@@ -153,16 +155,39 @@ def _validate_envelope(env: dict) -> str | None:
         if pending.get("kind") == "schedule":
             if not (ctx.get("reservationId") or (pending.get("payload") or {}).get("reservation_id")):
                 return "AWAITING_CONFIRMATION de schedule sem reserva"
+        if pending.get("kind") == "reschedule":
+            payload = pending.get("payload") or {}
+            required = (
+                ctx.get("appointmentId") or payload.get("event_id"),
+                ctx.get("rescheduleId") or payload.get("reschedule_id"),
+                ctx.get("reservationId") or payload.get("reservation_id"),
+                ctx.get("appointmentVersion") or payload.get("event_version"),
+                ctx.get("reservationVersion") or payload.get("reservation_version"),
+            )
+            if not all(required):
+                return "AWAITING_CONFIRMATION de reschedule sem hold estruturado"
     return None
 
 
 class FakeBackend:
     """Duck-typed BackendClient over a shared World."""
 
-    def __init__(self, *, tenant_id: str, contact_id: str, timeout: float = 15.0, world: World = None):  # type: ignore[assignment]
+    def __init__(
+        self,
+        *,
+        tenant_id: str,
+        contact_id: str,
+        timeout: float = 15.0,
+        lock_token: str | None = None,
+        conversation_id: str | None = None,
+        request_id: str | None = None,
+        world: World = None,
+    ):  # type: ignore[assignment]
         self.world = world
         self.tenant_id = tenant_id
         self.contact_id = contact_id
+        self.conversation_id = conversation_id
+        self.request_id = request_id or "test-request"
 
     # ── helpers ──────────────────────────────────────────────────────────
     def _forced(self, method: str) -> ApiResponse | None:
@@ -201,7 +226,14 @@ class FakeBackend:
 
     async def my_appointments(self) -> list[dict]:
         return [
-            {**ev, "professional": {"id": ev["professionalId"], "name": ev.get("professionalName")}}
+            {
+                **ev,
+                "version": ev.get("version", 1),
+                "professional": {
+                    "id": ev["professionalId"],
+                    "name": ev.get("professionalName"),
+                },
+            }
             for ev in self.world.events.values()
             if ev.get("contactId") == self.contact_id and ev["status"] == "scheduled"
         ]
@@ -280,6 +312,176 @@ class FakeBackend:
             return ApiResponse(status=409, data=None, text="ocupado")
         ev["startsAt"] = starts_iso_utc
         return ApiResponse(status=200, data={"id": event_id, "startsAt": starts_iso_utc})
+
+    def mutation_key(self, suffix: str) -> str:
+        return f"{self.request_id}:{suffix}"
+
+    async def reserve_reschedule(
+        self,
+        event_id: str,
+        *,
+        starts_iso_utc: str,
+        expected_event_version: int,
+        idempotency_key: str,
+    ) -> ApiResponse:
+        forced = self._forced("reserve_reschedule")
+        if forced:
+            return forced
+        prior = self.world.event_mutations.get(idempotency_key)
+        if prior:
+            return ApiResponse(status=200, data=prior)
+        original = self.world.events.get(event_id)
+        if (
+            not original
+            or original["tenantId"] != self.tenant_id
+            or original.get("contactId") != self.contact_id
+        ):
+            return ApiResponse(status=404, data=None, text="não encontrado")
+        current_version = original.get("version", 1)
+        if current_version != expected_event_version:
+            return ApiResponse(
+                status=409,
+                data={
+                    "code": "EVENT_VERSION_CONFLICT",
+                    "currentVersion": current_version,
+                },
+            )
+        if self.world.active_events_at(
+            original["professionalId"], starts_iso_utc
+        ):
+            return ApiResponse(
+                status=409,
+                data={"code": "RESCHEDULE_SLOT_UNAVAILABLE"},
+                text="ocupado",
+            )
+        original["version"] = current_version + 1
+        reservation_id = self.world.new_id()
+        reschedule_id = f"rs-{reservation_id}"
+        reserved_until = _future_iso(5)
+        self.world.events[reservation_id] = {
+            "id": reservation_id,
+            "tenantId": self.tenant_id,
+            "contactId": self.contact_id,
+            "professionalId": original["professionalId"],
+            "startsAt": starts_iso_utc,
+            "status": "reserved",
+            "reservedUntil": reserved_until,
+            "version": 1,
+        }
+        self.world.reschedules[reschedule_id] = {
+            "id": reschedule_id,
+            "eventId": event_id,
+            "reservationId": reservation_id,
+            "status": "PENDING",
+            "eventVersion": original["version"],
+            "reservationVersion": 1,
+            "startsAt": starts_iso_utc,
+            "reservedUntil": reserved_until,
+        }
+        response = dict(self.world.reschedules[reschedule_id])
+        self.world.event_mutations[idempotency_key] = response
+        return ApiResponse(status=201, data=response)
+
+    async def confirm_reschedule(
+        self,
+        event_id: str,
+        reschedule_id: str,
+        *,
+        expected_event_version: int,
+        expected_reservation_version: int,
+        idempotency_key: str,
+    ) -> ApiResponse:
+        forced = self._forced("confirm_reschedule") or self._forced(
+            "update_event_start"
+        )
+        if forced:
+            return forced
+        prior = self.world.event_mutations.get(idempotency_key)
+        if prior:
+            return ApiResponse(status=200, data=prior)
+        attempt = self.world.reschedules.get(reschedule_id)
+        original = self.world.events.get(event_id)
+        reservation = (
+            self.world.events.get(attempt["reservationId"]) if attempt else None
+        )
+        if not attempt or not original or not reservation:
+            return ApiResponse(status=404, data=None, text="não encontrado")
+        if attempt["status"] != "PENDING":
+            return ApiResponse(
+                status=409, data={"code": "RESCHEDULE_ALREADY_SETTLED"}
+            )
+        if original.get("version", 1) != expected_event_version:
+            return ApiResponse(
+                status=409, data={"code": "EVENT_VERSION_CONFLICT"}
+            )
+        if (
+            reservation.get("version", 1) != expected_reservation_version
+            or reservation["status"] != "reserved"
+        ):
+            return ApiResponse(
+                status=409, data={"code": "RESCHEDULE_RESERVATION_LOST"}
+            )
+        reservation["status"] = "cancelled"
+        reservation["reservedUntil"] = None
+        reservation["version"] = expected_reservation_version + 1
+        original["startsAt"] = attempt["startsAt"]
+        original["version"] = expected_event_version + 1
+        attempt["status"] = "CONFIRMED"
+        response = {
+            **attempt,
+            "eventVersion": original["version"],
+            "reservationVersion": reservation["version"],
+            "reservedUntil": None,
+        }
+        self.world.event_mutations[idempotency_key] = response
+        return ApiResponse(status=200, data=response)
+
+    async def release_reschedule(
+        self,
+        event_id: str,
+        reschedule_id: str,
+        *,
+        expected_event_version: int,
+        expected_reservation_version: int,
+        idempotency_key: str,
+    ) -> ApiResponse:
+        forced = self._forced("release_reschedule")
+        if forced:
+            return forced
+        prior = self.world.event_mutations.get(idempotency_key)
+        if prior:
+            return ApiResponse(status=200, data=prior)
+        attempt = self.world.reschedules.get(reschedule_id)
+        reservation = (
+            self.world.events.get(attempt["reservationId"]) if attempt else None
+        )
+        original = self.world.events.get(event_id)
+        if not attempt or not reservation or not original:
+            return ApiResponse(status=404, data=None, text="não encontrado")
+        if attempt["status"] != "PENDING":
+            return ApiResponse(
+                status=409, data={"code": "RESCHEDULE_ALREADY_SETTLED"}
+            )
+        if (
+            reservation.get("version", 1) != expected_reservation_version
+            or reservation["status"] != "reserved"
+        ):
+            return ApiResponse(
+                status=409, data={"code": "RESCHEDULE_RESERVATION_LOST"}
+            )
+        reservation["status"] = "cancelled"
+        reservation["reservedUntil"] = None
+        reservation["version"] = expected_reservation_version + 1
+        attempt["status"] = "DECLINED"
+        response = {
+            **attempt,
+            "eventVersion": original.get("version", 1),
+            "reservationVersion": reservation["version"],
+            "reservedUntil": None,
+        }
+        self.world.event_mutations[idempotency_key] = response
+        self.world.released.append(reservation["id"])
+        return ApiResponse(status=200, data=response)
 
     async def delete_event(self, event_id: str) -> ApiResponse:
         forced = self._forced("delete_event")
@@ -459,9 +661,23 @@ class Harness:
 
         world = self.world
 
-        def make_backend(*, tenant_id: str, contact_id: str, timeout: float = 15.0,
-                         lock_token: str | None = None):
-            return FakeBackend(tenant_id=tenant_id, contact_id=contact_id, world=world)
+        def make_backend(
+            *,
+            tenant_id: str,
+            contact_id: str,
+            timeout: float = 15.0,
+            lock_token: str | None = None,
+            conversation_id: str | None = None,
+            request_id: str | None = None,
+        ):
+            return FakeBackend(
+                tenant_id=tenant_id,
+                contact_id=contact_id,
+                lock_token=lock_token,
+                conversation_id=conversation_id,
+                request_id=request_id,
+                world=world,
+            )
 
         with patch.object(nodes, "classify_intent", fake_classify), \
              patch.object(nodes, "BackendClient", make_backend), \
@@ -1312,6 +1528,248 @@ def test_date_context_lists_accent_free_weekday_spellings():
 
     # And the rule that removes the today-vs-next-week ambiguity is stated.
     assert "PRÓXIMA ocorrência futura" in table
+
+
+# ── Point 13 — reschedule hold + atomic settlement ──────────────────────────
+
+
+def test_point13_original_survives_until_atomic_confirmation():
+    async def scenario():
+        world = World()
+        original_id, _ = _seed_two_appointments(world)
+        old_start = world.events[original_id]["startsAt"]
+        h = Harness(world)
+
+        await h.turn("quero remarcar", IR(intent="reschedule"))
+        proposed = await h.turn(
+            "opção 1 para quinta às 15h",
+            IR(
+                intent="reschedule",
+                dialogue_act="select_option",
+                selected_option=1,
+                date_iso=DATE,
+                time_brt="15:00",
+            ),
+        )
+        assert "posso confirmar" in proposed.reply.lower()
+        stored = state_of(world)
+        payload = stored["pendingAction"]["payload"]
+        assert payload["reschedule_id"] in world.reschedules
+        assert world.events[original_id]["status"] == "scheduled"
+        assert world.events[original_id]["startsAt"] == old_start
+        replacement = world.events[payload["reservation_id"]]
+        assert replacement["status"] == "reserved"
+        assert replacement["startsAt"] == f"{DATE}T18:00:00.000Z"
+
+        confirmed = await _confirm(h)
+        assert "reagendada" in confirmed.reply.lower()
+        assert world.events[original_id]["startsAt"] == replacement["startsAt"]
+        assert replacement["status"] == "cancelled"
+        assert world.reschedules[payload["reschedule_id"]]["status"] == "CONFIRMED"
+
+    run(scenario())
+
+
+def test_point13_decline_releases_only_replacement_hold():
+    async def scenario():
+        world = World()
+        original_id, _ = _seed_two_appointments(world)
+        old_start = world.events[original_id]["startsAt"]
+        h = Harness(world)
+        await h.turn("quero remarcar", IR(intent="reschedule"))
+        await h.turn(
+            "opção 1 para quinta às 15h",
+            IR(
+                intent="reschedule",
+                dialogue_act="select_option",
+                selected_option=1,
+                date_iso=DATE,
+                time_brt="15:00",
+            ),
+        )
+        payload = state_of(world)["pendingAction"]["payload"]
+        declined = await h.turn("não", IR(intent="decline", affirmative=False))
+        assert "mantive" in declined.reply.lower()
+        assert world.events[original_id]["status"] == "scheduled"
+        assert world.events[original_id]["startsAt"] == old_start
+        assert world.events[payload["reservation_id"]]["status"] == "cancelled"
+        assert world.reschedules[payload["reschedule_id"]]["status"] == "DECLINED"
+        assert is_cleared(world)
+
+    run(scenario())
+
+
+def test_point13_persistence_failure_compensates_new_hold():
+    async def scenario():
+        world = World()
+        original_id, _ = _seed_two_appointments(world)
+        old_start = world.events[original_id]["startsAt"]
+        h = Harness(world)
+        await h.turn("quero remarcar", IR(intent="reschedule"))
+        world.fail["put_agent_state"] = 500
+        result = await h.turn(
+            "opção 1 para quinta às 15h",
+            IR(
+                intent="reschedule",
+                dialogue_act="select_option",
+                selected_option=1,
+                date_iso=DATE,
+                time_brt="15:00",
+            ),
+        )
+        del world.fail["put_agent_state"]
+        assert result.needs_handoff is True
+        assert world.events[original_id]["startsAt"] == old_start
+        attempt = next(iter(world.reschedules.values()))
+        assert attempt["status"] == "DECLINED"
+        assert world.events[attempt["reservationId"]]["status"] == "cancelled"
+
+    run(scenario())
+
+
+def test_point13_failed_persistence_compensation_keeps_durable_hold_reference():
+    async def scenario():
+        world = World()
+        original_id, _ = _seed_two_appointments(world)
+        old_start = world.events[original_id]["startsAt"]
+        h = Harness(world)
+        await h.turn("quero remarcar", IR(intent="reschedule"))
+        world.fail["put_agent_state"] = 500
+        world.fail["release_reschedule"] = 500
+        result = await h.turn(
+            "opção 1 para quinta às 15h",
+            IR(
+                intent="reschedule",
+                dialogue_act="select_option",
+                selected_option=1,
+                date_iso=DATE,
+                time_brt="15:00",
+            ),
+        )
+
+        assert result.needs_handoff is True
+        assert result.handoff_reason == "pending_action_persistence_failed"
+        assert world.events[original_id]["startsAt"] == old_start
+        attempt = next(iter(world.reschedules.values()))
+        assert attempt["status"] == "PENDING"
+        assert world.events[attempt["reservationId"]]["status"] == "reserved"
+
+    run(scenario())
+
+
+def test_point13_confirm_failure_keeps_reference_for_retry():
+    async def scenario():
+        world = World()
+        original_id, _ = _seed_two_appointments(world)
+        old_start = world.events[original_id]["startsAt"]
+        h = Harness(world)
+        await h.turn("quero remarcar", IR(intent="reschedule"))
+        await h.turn(
+            "opção 1 para quinta às 15h",
+            IR(
+                intent="reschedule",
+                dialogue_act="select_option",
+                selected_option=1,
+                date_iso=DATE,
+                time_brt="15:00",
+            ),
+        )
+        pending_before = state_of(world)["pendingAction"]
+        world.fail["confirm_reschedule"] = 500
+        failed = await _confirm(h)
+        del world.fail["confirm_reschedule"]
+        assert failed.needs_handoff is True
+        assert state_of(world)["pendingAction"] == pending_before
+        assert world.events[original_id]["startsAt"] == old_start
+        assert (
+            world.events[pending_before["payload"]["reservation_id"]]["status"]
+            == "reserved"
+        )
+
+        retried = await _confirm(h)
+        assert "reagendada" in retried.reply.lower()
+        assert is_cleared(world)
+
+    run(scenario())
+
+
+def test_point13_abandon_release_failure_keeps_reference_and_original():
+    async def scenario():
+        world = World()
+        original_id, _ = _seed_two_appointments(world)
+        old_start = world.events[original_id]["startsAt"]
+        h = Harness(world)
+        await h.turn("quero remarcar", IR(intent="reschedule"))
+        await h.turn(
+            "opção 1 para quinta às 15h",
+            IR(
+                intent="reschedule",
+                dialogue_act="select_option",
+                selected_option=1,
+                date_iso=DATE,
+                time_brt="15:00",
+            ),
+        )
+        state_before = dict(state_of(world))
+        pending_before = state_before["pendingAction"]
+        world.fail["release_reschedule"] = 500
+        result = await h.turn(
+            "deixa pra lá",
+            IR(intent="decline", dialogue_act="abandon_flow"),
+        )
+        del world.fail["release_reschedule"]
+
+        assert result.needs_handoff is True
+        assert result.handoff_reason == "reservation_release_failed"
+        assert "cancelei o processo" not in result.reply.lower()
+        assert state_of(world)["pendingAction"] == pending_before
+        assert state_of(world)["version"] == state_before["version"]
+        assert world.events[original_id]["startsAt"] == old_start
+        assert (
+            world.events[pending_before["payload"]["reservation_id"]]["status"]
+            == "reserved"
+        )
+
+    run(scenario())
+
+
+def test_point13_urgency_release_failure_keeps_compensation_reference():
+    async def scenario():
+        world = World()
+        original_id, _ = _seed_two_appointments(world)
+        h = Harness(world)
+        await h.turn("quero remarcar", IR(intent="reschedule"))
+        await h.turn(
+            "opção 1 para quinta às 15h",
+            IR(
+                intent="reschedule",
+                dialogue_act="select_option",
+                selected_option=1,
+                date_iso=DATE,
+                time_brt="15:00",
+            ),
+        )
+        state_before = dict(state_of(world))
+        pending_before = state_before["pendingAction"]
+        world.fail["release_reschedule"] = 500
+        result = await h.turn(
+            "estou com dor no peito e falta de ar",
+            IR(intent="urgent", risk="urgent"),
+        )
+        del world.fail["release_reschedule"]
+
+        assert "192" in result.reply or "SAMU" in result.reply
+        assert result.needs_handoff is True
+        assert result.handoff_reason == "urgency"
+        assert state_of(world)["pendingAction"] == pending_before
+        assert state_of(world)["version"] == state_before["version"]
+        assert world.events[original_id]["status"] == "scheduled"
+        assert (
+            world.events[pending_before["payload"]["reservation_id"]]["status"]
+            == "reserved"
+        )
+
+    run(scenario())
 
 
 def test_enforce_weekday_overrides_llm_arithmetic():

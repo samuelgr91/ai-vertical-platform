@@ -12,7 +12,10 @@ export class NotificationsController {
 
   @Get()
   list(@CurrentUser() user: JwtPayload, @Query('unread') unread?: string) {
-    return this.notificationsService.list(user.tenantId);
+    return this.notificationsService.list(
+      user.tenantId,
+      unread === 'true' || unread === '1',
+    );
   }
 
   @Get('count')

@@ -98,7 +98,9 @@ export class StorageService {
                 error instanceof Error
                   ? error
                   : new Error(
-                      error ? String(error) : 'No response from Cloudinary',
+                      error
+                        ? 'Cloudinary rejected the upload'
+                        : 'No response from Cloudinary',
                     ),
               );
             else resolve(res);

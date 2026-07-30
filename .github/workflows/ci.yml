@@ -71,15 +71,18 @@ jobs:
       - name: Build
         run: pnpm --filter api build
 
+      - name: Lint (read-only)
+        run: pnpm --filter api lint
+
       - name: Jest (unit)
         run: pnpm --filter api test
 
-  # Points 3–12 cannot be proven with mocks alone, so this job runs the
+  # Points 3–13 cannot be proven with mocks alone, so this job runs the
   # integration suite against REAL PostgreSQL and REAL Redis. No external
   # service is contacted: the LLM, Google Calendar and WhatsApp are never
   # involved, and no real credential exists in this file.
   concurrency-integration:
-    name: Points 3–12 — state, queue, security, RAG and calendar consistency
+    name: Points 3–13 — state, queue, security, calendar and rescheduling
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -135,6 +138,10 @@ jobs:
       CALENDAR_RECONCILIATION_INTERVAL_MS: "1000"
       CALENDAR_RECONCILIATION_BATCH_SIZE: "25"
       CALENDAR_RECONCILIATION_STALE_MS: "1000"
+      # Point 13 — short replacement holds and deterministic worker expiry.
+      RESCHEDULE_RESERVATION_TTL_MS: "30000"
+      RESCHEDULE_EXPIRATION_POLL_MS: "100"
+      RESCHEDULE_EXPIRATION_BATCH_SIZE: "50"
     steps:
       - uses: actions/checkout@v4
 
@@ -165,10 +172,11 @@ jobs:
       - name: Build (API + worker entrypoints)
         run: pnpm --filter api build
 
-      - name: Integration tests (locking, queue, recovery, security, trace and calendar outbox)
+      - name: Integration tests (locking, queue, calendar and atomic rescheduling)
         # Also covers Point 5 attempt history, retry/backoff, response/output
         # idempotency, orphan recovery, terminal fallback and Point 12 crash /
-        # replay / reconciliation behavior against real PostgreSQL.
+        # replay / reconciliation behavior and Point 13 replacement-slot
+        # atomicity against real PostgreSQL and Redis.
         run: pnpm --filter api test:integration
 
       - name: Install AI dependencies for real pgvector integration

@@ -13,7 +13,7 @@ export class CasesService {
       include: { contact: { select: { name: true } } },
       orderBy: { updatedAt: 'desc' },
     });
-    return cases.map(this.toResponse);
+    return cases.map((item) => this.toResponse(item));
   }
 
   async findOne(tenantId: string, id: string) {

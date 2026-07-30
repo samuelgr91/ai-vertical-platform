@@ -15,7 +15,7 @@ export class ContactsService {
       },
       orderBy: { createdAt: 'desc' },
     });
-    return contacts.map(this.toResponse);
+    return contacts.map((contact) => this.toResponse(contact));
   }
 
   async findOne(tenantId: string, id: string) {

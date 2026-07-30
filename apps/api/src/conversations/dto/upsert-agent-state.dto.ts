@@ -86,7 +86,10 @@ export class AgentFlowContextDto {
   offeredSlots?: OfferedSlotDto[];
 
   @IsOptional() @IsInt() @Min(1) @Max(20) selectedOption?: number;
+  @IsOptional() @IsString() @MaxLength(64) rescheduleId?: string;
+  @IsOptional() @IsInt() @Min(1) appointmentVersion?: number;
   @IsOptional() @IsString() @MaxLength(64) reservationId?: string;
+  @IsOptional() @IsInt() @Min(1) reservationVersion?: number;
   @IsOptional() @IsDateString() reservedUntil?: string;
 }
 

@@ -18,7 +18,7 @@ export class UsersService {
       include: { roles: { include: { role: true } } },
       orderBy: { createdAt: 'asc' },
     });
-    return users.map(this.toResponse);
+    return users.map((user) => this.toResponse(user));
   }
 
   async invite(tenantId: string, dto: InviteUserDto) {

@@ -17,13 +17,13 @@ export class NotificationsService {
     });
   }
 
-  async list(tenantId: string) {
+  async list(tenantId: string, unreadOnly = false) {
     const items = await this.prisma.notification.findMany({
-      where: { tenantId },
+      where: { tenantId, ...(unreadOnly ? { read: false } : {}) },
       orderBy: { createdAt: 'desc' },
       take: 50,
     });
-    return items.map(this.toResponse);
+    return items.map((item) => this.toResponse(item));
   }
 
   async unreadCount(tenantId: string) {

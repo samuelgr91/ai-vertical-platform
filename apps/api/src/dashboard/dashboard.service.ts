@@ -11,7 +11,6 @@ export class DashboardService {
 
   async getMetrics(tenantId: string) {
     const yesterday = new Date(Date.now() - 86_400_000);
-    const thirtyDaysAgo = new Date(Date.now() - 30 * 86_400_000);
     const firstOfMonth = new Date(new Date().getFullYear(), new Date().getMonth(), 1);
 
     const [

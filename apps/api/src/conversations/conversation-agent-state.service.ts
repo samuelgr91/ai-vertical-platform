@@ -8,6 +8,7 @@ import {
 } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import { EventsService } from '../events/events.service';
+import { EventRescheduleService } from '../events/event-reschedule.service';
 import { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { ConversationLockService } from '../redis/conversation-lock.service';
@@ -97,7 +98,10 @@ export interface AgentFlowContext {
     doctorId: string;
   }>;
   selectedOption?: number;
+  rescheduleId?: string;
+  appointmentVersion?: number;
   reservationId?: string;
+  reservationVersion?: number;
   reservedUntil?: string; // ISO UTC
 }
 
@@ -181,6 +185,7 @@ export class ConversationAgentStateService {
     @Optional() private readonly metrics?: MetricsService,
     @Optional() private readonly operationalEvents?: ObservabilityEventService,
     @Optional() private readonly structured?: StructuredLoggerService,
+    @Optional() private readonly reschedules?: EventRescheduleService,
   ) {}
 
   // ── Reads ────────────────────────────────────────────────────────────────
@@ -868,6 +873,34 @@ export class ConversationAgentStateService {
             );
           }
         }
+        if (pending!.kind === 'reschedule') {
+          const payload = pending!.payload ?? {};
+          const appointmentRef =
+            ctx.appointmentId ??
+            (payload.event_id as string | undefined) ??
+            (payload.appointment_id as string | undefined);
+          const reservationRef =
+            ctx.reservationId ?? (payload.reservation_id as string | undefined);
+          const rescheduleRef =
+            ctx.rescheduleId ?? (payload.reschedule_id as string | undefined);
+          if (!appointmentRef || !reservationRef || !rescheduleRef) {
+            fail(
+              'AWAITING_CONFIRMATION de reschedule exige consulta, tentativa e reserva',
+            );
+          }
+          if (
+            !Number.isInteger(
+              ctx.appointmentVersion ?? payload.event_version,
+            ) ||
+            !Number.isInteger(
+              ctx.reservationVersion ?? payload.reservation_version,
+            )
+          ) {
+            fail(
+              'AWAITING_CONFIRMATION de reschedule exige versões estruturadas',
+            );
+          }
+        }
         break;
       }
     }
@@ -913,6 +946,7 @@ export class ConversationAgentStateService {
     const professionalIds = new Set<string>();
     const appointmentIds = new Set<string>();
     const reservationIds = new Set<string>();
+    const rescheduleIds = new Set<string>();
 
     if (context?.doctorId) professionalIds.add(context.doctorId);
     for (const o of context?.offeredDoctors ?? []) {
@@ -927,6 +961,7 @@ export class ConversationAgentStateService {
     }
     if (context?.appointmentId) appointmentIds.add(context.appointmentId);
     if (context?.reservationId) reservationIds.add(context.reservationId);
+    if (context?.rescheduleId) rescheduleIds.add(context.rescheduleId);
 
     // pendingAction is the value apply_pending_node actually executes on the
     // next turn. Validating only the mirrored context still allowed a crafted
@@ -942,6 +977,16 @@ export class ConversationAgentStateService {
     ) {
       const id = pendingPayload.event_id ?? pendingPayload.appointment_id;
       if (typeof id === 'string' && id) appointmentIds.add(id);
+      if (pendingAction?.kind === 'reschedule') {
+        const reservationId = pendingPayload.reservation_id;
+        const rescheduleId = pendingPayload.reschedule_id;
+        if (typeof reservationId === 'string' && reservationId) {
+          reservationIds.add(reservationId);
+        }
+        if (typeof rescheduleId === 'string' && rescheduleId) {
+          rescheduleIds.add(rescheduleId);
+        }
+      }
     }
 
     if (professionalIds.size > 0) {
@@ -955,6 +1000,51 @@ export class ConversationAgentStateService {
         throw new InvalidStateError(
           `profissional(is) fora do tenant: ${foreign.join(', ')}`,
         );
+      }
+    }
+
+    if (rescheduleIds.size > 0) {
+      if (!conversationContactId) {
+        throw new InvalidStateError(
+          'conversa sem contato não pode referenciar reagendamento',
+        );
+      }
+      const attempts = await tx.eventReschedule.findMany({
+        where: {
+          id: { in: [...rescheduleIds] },
+          tenantId,
+          status: 'PENDING',
+          originalEvent: {
+            contactId: conversationContactId,
+            status: 'scheduled',
+          },
+          reservationEvent: {
+            contactId: conversationContactId,
+            status: 'reserved',
+          },
+        },
+        select: {
+          id: true,
+          originalEventId: true,
+          reservationEventId: true,
+        },
+      });
+      const ours = new Set(attempts.map((attempt) => attempt.id));
+      const invalid = [...rescheduleIds].filter((id) => !ours.has(id));
+      if (invalid.length > 0) {
+        throw new InvalidStateError(
+          `reagendamento(s) incompatível(is): ${invalid.join(', ')}`,
+        );
+      }
+      for (const attempt of attempts) {
+        if (
+          !appointmentIds.has(attempt.originalEventId) ||
+          !reservationIds.has(attempt.reservationEventId)
+        ) {
+          throw new InvalidStateError(
+            `reagendamento ${attempt.id} não corresponde às referências persistidas`,
+          );
+        }
       }
     }
 
@@ -1055,7 +1145,31 @@ export class ConversationAgentStateService {
     pendingAction: Prisma.JsonValue | null,
   ): Promise<'released' | 'not-needed' | 'failed'> {
     const pending = pendingAction as unknown as PendingActionPayload | null;
-    if (!pending || pending.kind !== 'schedule') return 'not-needed';
+    if (!pending) return 'not-needed';
+    if (pending.kind === 'reschedule') {
+      const reservationId = pending.payload?.reservation_id as
+        | string
+        | undefined;
+      const rescheduleId = pending.payload?.reschedule_id as string | undefined;
+      if (!reservationId || !rescheduleId || !this.reschedules) {
+        return 'not-needed';
+      }
+      try {
+        const released = await this.reschedules.expirePendingAttempt(
+          tenantId,
+          rescheduleId,
+          reservationId,
+        );
+        return released ? 'released' : 'failed';
+      } catch {
+        this.logger.error(
+          `Falha inesperada ao expirar reagendamento ${rescheduleId}; ` +
+            'mantendo as referências para nova tentativa; detalhes omitidos',
+        );
+        return 'failed';
+      }
+    }
+    if (pending.kind !== 'schedule') return 'not-needed';
     const reservationId = pending.payload?.reservation_id as string | undefined;
     if (!reservationId) return 'not-needed';
     try {

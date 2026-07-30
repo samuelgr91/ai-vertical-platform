@@ -52,14 +52,14 @@ export class PlansController {
     });
     if (!template) throw new NotFoundException('Template não encontrado');
 
-    const allowed = getPlanHierarchy(tenant.plan as Plan);
-    if (!allowed.includes(template.requiredPlan as Plan)) {
+    const allowed = getPlanHierarchy(tenant.plan);
+    if (!allowed.includes(template.requiredPlan)) {
       throw new ForbiddenException(
         `Requer plano ${template.requiredPlan}. Seu plano: ${tenant.plan}`,
       );
     }
 
-    await this.plansService.activatePlanAgents(req.user.tenantId, tenant.plan as Plan);
+    await this.plansService.activatePlanAgents(req.user.tenantId, tenant.plan);
     return { message: 'Agente ativado com sucesso.' };
   }
 }

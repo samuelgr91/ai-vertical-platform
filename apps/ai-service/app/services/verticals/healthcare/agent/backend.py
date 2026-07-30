@@ -86,6 +86,8 @@ class BackendClient:
         contact_id: str,
         timeout: float = 15.0,
         lock_token: str | None = None,
+        conversation_id: str | None = None,
+        request_id: str | None = None,
     ):
         s = get_settings()
         self._base = s.CORE_API_URL
@@ -100,6 +102,8 @@ class BackendClient:
         # Point 3: proof that this run still owns the conversation. Forwarded
         # on every mutation so a superseded execution cannot write.
         self._lock_token = lock_token
+        self._conversation_id = conversation_id
+        self._request_id = request_id
 
     # ── Generic verbs ────────────────────────────────────────────────────
     async def get(self, path: str, **params: Any) -> ApiResponse:
@@ -233,6 +237,59 @@ class BackendClient:
     async def update_event_start(self, event_id: str, *, starts_iso_utc: str) -> ApiResponse:
         return await self.patch(f"/events/{event_id}", {"startsAt": starts_iso_utc})
 
+    async def reserve_reschedule(
+        self,
+        event_id: str,
+        *,
+        starts_iso_utc: str,
+        expected_event_version: int,
+        idempotency_key: str,
+    ) -> ApiResponse:
+        return await self.post(
+            f"/events/{event_id}/reschedule-reservations",
+            {
+                "startsAt": starts_iso_utc,
+                "expectedEventVersion": expected_event_version,
+                **self._event_mutation_context(idempotency_key),
+            },
+        )
+
+    async def confirm_reschedule(
+        self,
+        event_id: str,
+        reschedule_id: str,
+        *,
+        expected_event_version: int,
+        expected_reservation_version: int,
+        idempotency_key: str,
+    ) -> ApiResponse:
+        return await self.post(
+            f"/events/{event_id}/reschedule-reservations/{reschedule_id}/confirm",
+            {
+                "expectedEventVersion": expected_event_version,
+                "expectedReservationVersion": expected_reservation_version,
+                **self._event_mutation_context(idempotency_key),
+            },
+        )
+
+    async def release_reschedule(
+        self,
+        event_id: str,
+        reschedule_id: str,
+        *,
+        expected_event_version: int,
+        expected_reservation_version: int,
+        idempotency_key: str,
+    ) -> ApiResponse:
+        return await self.post(
+            f"/events/{event_id}/reschedule-reservations/{reschedule_id}/release",
+            {
+                "expectedEventVersion": expected_event_version,
+                "expectedReservationVersion": expected_reservation_version,
+                **self._event_mutation_context(idempotency_key),
+            },
+        )
+
     async def delete_event(self, event_id: str) -> ApiResponse:
         return await self.delete(f"/events/{event_id}")
 
@@ -362,6 +419,21 @@ class BackendClient:
         }
         # Only sent when this run actually holds the conversation lock; the
         # server rejects a token that is no longer the current owner.
+        if self._lock_token:
+            body["lockToken"] = self._lock_token
+        return body
+
+    def mutation_key(self, suffix: str) -> str:
+        request_id = self._request_id or "missing-request-id"
+        return f"{request_id}:{suffix}"
+
+    def _event_mutation_context(self, idempotency_key: str) -> dict:
+        if not self._conversation_id:
+            raise ValueError("conversation_id is required for event mutations")
+        body = {
+            "conversationId": self._conversation_id,
+            "idempotencyKey": idempotency_key,
+        }
         if self._lock_token:
             body["lockToken"] = self._lock_token
         return body

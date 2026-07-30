@@ -26,6 +26,7 @@ constraints follow from that:
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -49,6 +50,8 @@ from app.services.verticals.healthcare.agent.state import (
     PendingAction,
     initial_state,
 )
+
+_logger = logging.getLogger("ai_service.healthcare.agent")
 
 
 @dataclass
@@ -133,15 +136,15 @@ def _compute_pending_expires_at_iso(pending: PendingAction) -> str | None:
     schedule: prefer the reservation's reservedUntil (already in payload —
     set by propose_schedule_node). Falls through to `None` if the reservation
     path wasn't taken (legacy compatibility).
-    cancel / reschedule: now + CONFIRMATION_TTL_SECONDS, centralised so we
+    cancel: now + CONFIRMATION_TTL_SECONDS, centralised so we
     can raise the ceiling in one place if patients complain about racing
     the timer.
     """
     kind = pending.get("kind")
     payload = pending.get("payload") or {}
-    if kind == "schedule":
+    if kind in ("schedule", "reschedule"):
         return payload.get("reserved_until")
-    if kind in ("cancel", "reschedule"):
+    if kind == "cancel":
         return (datetime.now(timezone.utc) + timedelta(seconds=CONFIRMATION_TTL_SECONDS)).isoformat()
     return None
 
@@ -157,23 +160,55 @@ def _compute_flow_expires_at_iso() -> str:
     return (datetime.now(timezone.utc) + timedelta(seconds=FLOW_TTL_SECONDS)).isoformat()
 
 
-async def _try_release_fresh_reservation(client: BackendClient, pending: PendingAction) -> None:
-    """Best-effort release of a schedule reservation created in this turn.
+async def _try_release_fresh_reservation(
+    client: BackendClient, pending: PendingAction
+) -> bool:
+    """Release a reservation created in this turn, reporting deferred cleanup.
 
     We only reach here when the graph proposed a schedule but persistence
-    failed. Leaving the slot held would block other patients until the TTL
-    expires; release is idempotent server-side, so we swallow errors.
+    failed. Point 13 reschedule attempts remain durably referenced by
+    EventReschedule when this compensation fails, and every reservation has a
+    TTL. We still emit a bounded warning instead of silently swallowing the
+    failure.
     """
-    if pending.get("kind") != "schedule":
-        return
-    reservation_id = (pending.get("payload") or {}).get("reservation_id")
+    kind = pending.get("kind")
+    payload = pending.get("payload") or {}
+    reservation_id = payload.get("reservation_id")
     if not reservation_id:
-        return
+        return True
     try:
-        await client.release_reservation(reservation_id)
-    except Exception:
-        # Deliberately silent: the reservation TTL is the safety net.
-        pass
+        if kind == "schedule":
+            released = await client.release_reservation(reservation_id)
+        elif kind == "reschedule":
+            released = await client.release_reschedule(
+                payload["event_id"],
+                payload["reschedule_id"],
+                expected_event_version=payload["event_version"],
+                expected_reservation_version=payload["reservation_version"],
+                idempotency_key=client.mutation_key(
+                    f"release-fresh-reschedule:{payload['reschedule_id']}"
+                ),
+            )
+        else:
+            return True
+    except Exception as exc:
+        _logger.warning(
+            "fresh_reservation_compensation_deferred kind=%s reservation_id=%s error=%s",
+            kind,
+            reservation_id,
+            type(exc).__name__,
+        )
+        return False
+    if not released.ok:
+        _logger.warning(
+            "fresh_reservation_compensation_deferred kind=%s reservation_id=%s status=%s code=%s",
+            kind,
+            reservation_id,
+            released.status,
+            released.code or "none",
+        )
+        return False
+    return True
 
 
 def _persistence_failure_result(model: str, tool_calls: list[dict]) -> Result:
@@ -314,7 +349,11 @@ async def run_receptionist(
     effective_request_id = request_id or f"{conversation_id}:no-request-id"
 
     client = BackendClient(
-        tenant_id=tenant_id, contact_id=contact_id, lock_token=lock_token
+        tenant_id=tenant_id,
+        contact_id=contact_id,
+        lock_token=lock_token,
+        conversation_id=conversation_id,
+        request_id=effective_request_id,
     )
 
     # ── Load: full envelope (pending + flow layers, plus expiry flags) ──────
@@ -356,6 +395,8 @@ async def run_receptionist(
         conversation_id=conversation_id,
         api_key=api_key,
         model=model,
+        request_id=effective_request_id,
+        lock_token=lock_token,
     )
     if existing_pending_raw:
         # The Core API stores whatever we PUT verbatim — the shape matches
@@ -401,10 +442,16 @@ async def run_receptionist(
     safety_terminal = final.get("safety_action", "allow") != "allow"
 
     cleanup_failed = False
+    preserve_agent_state = bool(final.get("preserve_agent_state"))
     try:
         # Whether we clear or write, the mutation carries the version we
         # observed plus a key stable across retries of THIS request.
-        if not new_pending and not new_flow:
+        if preserve_agent_state:
+            # The prior envelope is already durable. A failed release must not
+            # be followed by a write that clears or renews it: keeping the
+            # exact row preserves the compensation reference and version.
+            pass
+        elif not new_pending and not new_flow:
             # Clearing leaves a tombstone row server-side so the version keeps
             # climbing. Any non-2xx is a real problem: 404 means wrong
             # tenant/conversation, 401/403 auth breakage, 409 a concurrent
