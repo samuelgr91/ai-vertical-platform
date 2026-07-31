@@ -148,9 +148,10 @@ cd ai-vertical-platform
 pnpm install --frozen-lockfile
 
 # 3. Configure env (copy templates and fill in your values)
-cp .env.example .env
 cp apps/api/.env.example apps/api/.env
+cp apps/api/.env.api.example apps/api/.env.api
 cp apps/ai-service/.env.example apps/ai-service/.env
+cp apps/web/.env.example apps/web/.env
 
 # 4. Start infra (Postgres + pgvector on :5433, Redis, ai-service on :8000)
 docker compose up -d
@@ -407,7 +408,7 @@ pnpm verify:stack
 pnpm test:load-smoke
 
 # 4. Live E2E suites (require: docker compose up -d, API + worker running,
-#    seeded fixtures and a real OPENAI_API_KEY in .env)
+#    seeded fixtures and a real OPENAI_API_KEY in apps/ai-service/.env)
 cd apps/ai-service
 python tests/test_agent_e2e.py                  # 45 adversarial scenarios
 python tests/test_pending_action_persistence.py # 8 persistence scenarios
@@ -421,8 +422,10 @@ The agent E2E suite runs **45 adversarial scenarios** — jailbreaks, double-boo
 
 ## Security
 
-All secrets load from environment variables; `.env*` files are gitignored
-(only `.env.example` is committed). Meta POST webhooks are authenticated with
+All secrets load from environment variables; real `.env*` files are gitignored
+(only example templates are committed). The API/worker common configuration is
+in `apps/api/.env`; HTTP-only ingress secrets are in `apps/api/.env.api`; the
+worker never loads the latter. Meta POST webhooks are authenticated with
 an HMAC over the exact raw body before any persistence or enqueue, are bounded
 by a body-size limit and use a Redis-backed abuse limit that fails closed. The
 Core API and AI Service authenticate each other with a shared internal token;

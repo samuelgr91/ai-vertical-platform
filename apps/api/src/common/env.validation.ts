@@ -1,9 +1,5 @@
 const COMMON_REQUIRED_VARIABLES = [
   'NODE_ENV',
-  'API_PORT',
-  'API_PREFIX',
-  'FRONTEND_URL',
-  'JWT_SECRET',
   'DATABASE_URL',
   'AI_SERVICE_URL',
   'INTERNAL_SERVICE_TOKEN',
@@ -11,6 +7,10 @@ const COMMON_REQUIRED_VARIABLES = [
 
 const API_REQUIRED_VARIABLES = [
   ...COMMON_REQUIRED_VARIABLES,
+  'API_PORT',
+  'API_PREFIX',
+  'FRONTEND_URL',
+  'JWT_SECRET',
   'WHATSAPP_APP_SECRET',
 ] as const;
 
@@ -67,21 +67,24 @@ function validateSharedSecrets(config: Record<string, unknown>): void {
     );
   }
 
-  if (config.NODE_ENV === 'production') {
-    const jwtSecret = String(config.JWT_SECRET);
-    if (
-      jwtSecret.length < 32 ||
-      DEVELOPMENT_SECRET_PLACEHOLDERS.has(jwtSecret)
-    ) {
-      throw new Error(
-        'Invalid environment variable: JWT_SECRET is not production-safe',
-      );
-    }
-    if (DEVELOPMENT_SECRET_PLACEHOLDERS.has(internalToken)) {
-      throw new Error(
-        'Invalid environment variable: INTERNAL_SERVICE_TOKEN is not production-safe',
-      );
-    }
+  if (
+    config.NODE_ENV === 'production' &&
+    DEVELOPMENT_SECRET_PLACEHOLDERS.has(internalToken)
+  ) {
+    throw new Error(
+      'Invalid environment variable: INTERNAL_SERVICE_TOKEN is not production-safe',
+    );
+  }
+}
+
+function validateHttpSecrets(config: Record<string, unknown>): void {
+  if (config.NODE_ENV !== 'production') return;
+
+  const jwtSecret = String(config.JWT_SECRET);
+  if (jwtSecret.length < 32 || DEVELOPMENT_SECRET_PLACEHOLDERS.has(jwtSecret)) {
+    throw new Error(
+      'Invalid environment variable: JWT_SECRET is not production-safe',
+    );
   }
 }
 
@@ -114,6 +117,7 @@ export function validateEnv(config: Record<string, unknown>) {
   const normalized = withApiDefaults(config);
   requireVariables(normalized, API_REQUIRED_VARIABLES);
   validateSharedSecrets(normalized);
+  validateHttpSecrets(normalized);
 
   if (String(normalized.WHATSAPP_APP_SECRET).length < 16) {
     throw new Error(

@@ -12,7 +12,7 @@ import { resolve } from 'node:path';
 import { PrismaClient } from '../src/generated/prisma/client.js';
 import { google } from 'googleapis';
 
-config({ path: resolve(process.cwd(), '../../.env') });
+config({ path: resolve(process.cwd(), '.env') });
 
 const adapter = new PrismaPg({ connectionString: process.env.DATABASE_URL! });
 const prisma = new PrismaClient({ adapter });

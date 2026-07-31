@@ -4,7 +4,7 @@ import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient } from '../src/generated/prisma/client';
 import { TenantVertical, DocumentStatus, KnowledgeScope, MessageSenderType, ApprovalStatus, Plan, AgentSlug } from '../src/generated/prisma/enums';
 
-config({ path: resolve(process.cwd(), '../../.env') });
+config({ path: resolve(process.cwd(), '.env') });
 
 const databaseUrl = process.env.DATABASE_URL;
 if (!databaseUrl) throw new Error('DATABASE_URL não foi carregada. Verifique o caminho do .env.');

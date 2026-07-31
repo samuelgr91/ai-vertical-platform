@@ -7,7 +7,7 @@ WhatsApp ingress and at the Core API ↔ AI Service boundary.
 
 | Variable                 | Present in                            | Purpose                                                             |
 | ------------------------ | ------------------------------------- | ------------------------------------------------------------------- |
-| `WHATSAPP_APP_SECRET`    | Core API HTTP process only            | Validates Meta's `X-Hub-Signature-256` over the exact request bytes |
+| `WHATSAPP_APP_SECRET`    | Core API HTTP process only (`apps/api/.env.api` locally) | Validates Meta's `X-Hub-Signature-256` over the exact request bytes |
 | `INTERNAL_SERVICE_TOKEN` | Core API, queue worker and AI Service | Authenticates both directions of service-to-service HTTP            |
 | `JWT_SECRET`             | Core API only                         | Signs and validates operator sessions                               |
 | `OPENAI_API_KEY`         | AI Service only                       | Calls OpenAI; never belongs in the browser or Core API              |
@@ -16,6 +16,11 @@ Use independent random values for development, staging and production. Keep
 real values in the deployment platform's secret store. `.env` is only for
 local development and must never be committed. The example values committed
 to this repository are intentionally unusable placeholders.
+
+Local ownership is explicit: `apps/api/.env` is shared by the HTTP API and
+queue worker, while `apps/api/.env.api` is loaded only by the HTTP process.
+The AI Service and browser use their own app-local files. See
+[`ENVIRONMENT.md`](ENVIRONMENT.md) for precedence and the complete inventory.
 
 The Meta App Secret is different from:
 

@@ -28,7 +28,9 @@ services:
     ports:
       - "8000:8000"
     env_file:
-      - .env
+      # AI-only credentials. The container no longer receives the root/API
+      # secret inventory by accident.
+      - ./apps/ai-service/.env
     environment:
       AI_SERVICE_HOST: "0.0.0.0"
       AI_SERVICE_PORT: "8000"

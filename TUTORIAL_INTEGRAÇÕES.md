@@ -6,7 +6,7 @@
 
 ## 1. Fix aplicado nesta sessão
 
-O arquivo `.env` tinha `STORAGE_PROVIDER=local` mas o código lê `STORAGE_TYPE`. Já corrigido — agora tem `STORAGE_TYPE=local`. Storage local continua funcionando sem nenhuma outra alteração.
+O arquivo HTTP-only `apps/api/.env.api` usa `STORAGE_TYPE=local`, que é o nome lido pelo código. O worker não recebe credenciais de storage ou SMTP.
 
 ---
 
@@ -33,7 +33,7 @@ O arquivo `.env` tinha `STORAGE_PROVIDER=local` mas o código lê `STORAGE_TYPE`
    - Gera: **Access Key ID** e **Secret Access Key** → copie agora, não aparecem novamente
 7. Ainda na tela de tokens, copie o **Account ID** (aparece no topo da página)
 
-### Preencher no `.env`
+### Preencher no `apps/api/.env.api`
 
 ```env
 STORAGE_TYPE=r2
@@ -116,14 +116,17 @@ Se `SMTP_HOST` estiver vazio (como está agora), o sistema **não trava** — o 
    - **Temporary access token** (válido 24h para testes) — copie
 
 #### 4.3 — Configurar no app
-1. Acesse o app → **Settings → Tenant** → seção **Integração WhatsApp**
-2. Preencha:
+1. Em **Meta Developers → App settings → Basic**, copie o **App Secret**
+   para `WHATSAPP_APP_SECRET` em `apps/api/.env.api`. Não o envie ao
+   frontend, worker ou banco.
+2. Acesse o app → **Settings → Tenant** → seção **Integração WhatsApp**
+3. Preencha:
    - Phone Number ID
    - WABA ID
    - API Token (o token temporário ou permanente)
    - Verify Token: qualquer string secreta sua (ex: `meu-token-2024`) — você escolhe
-3. Anote o **Verify Token** que você escolheu
-4. Copie a **URL do Webhook** exibida na tela (formato: `https://seudominio.com/api/webhooks/whatsapp/<slug>`)
+4. Anote o **Verify Token** que você escolheu
+5. Copie a **URL do Webhook** exibida na tela (formato: `https://seudominio.com/api/webhooks/whatsapp/<slug>`)
 
 #### 4.4 — Expor localhost para testes (ngrok)
 Para que a Meta consiga chamar seu webhook local:
@@ -172,8 +175,8 @@ Nenhuma ação necessária da sua parte — o campo `latencyMs` já está sendo 
 |---|---|---|
 | latencyMs | ✅ Funcionando | Nenhum |
 | Storage local | ✅ Funcionando | Nenhum (padrão) |
-| Storage R2 | ⚙️ Código pronto | Criar conta R2 + preencher `.env` |
-| Email de convite | ⚙️ Código pronto | Configurar SMTP no `.env` |
+| Storage R2 | ⚙️ Código pronto | Criar conta R2 + preencher `apps/api/.env.api` |
+| Email de convite | ⚙️ Código pronto | Configurar SMTP no `apps/api/.env.api` |
 | WhatsApp webhook | ⚙️ Código pronto | Criar app Meta + configurar settings |
 
 **Ordem recomendada:** Storage R2 → Email (Resend, mais rápido) → WhatsApp (requer mais setup)

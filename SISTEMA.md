@@ -300,14 +300,15 @@ uvicorn main:app --port 8000 --reload
 cd apps/web && pnpm dev
 ```
 
-**Variáveis obrigatórias no `.env`:**
-```
-OPENAI_API_KEY=sk-proj-...
-DATABASE_URL=postgresql://...
-CLOUDINARY_CLOUD_NAME=...
-CLOUDINARY_API_KEY=...
-CLOUDINARY_API_SECRET=...
-```
+**Variáveis por processo:**
+
+- `apps/api/.env`: banco, Redis, Core↔AI e configuração comum do worker;
+- `apps/api/.env.api`: JWT, assinatura do webhook, storage e SMTP;
+- `apps/ai-service/.env`: OpenAI, modelos, banco e URL do Core;
+- `apps/web/.env`: somente valores públicos `VITE_*`.
+
+Consulte `docs/ENVIRONMENT.md` para precedência e propriedade de cada
+credencial. Segredos reais nunca devem ser versionados.
 
 ---
 

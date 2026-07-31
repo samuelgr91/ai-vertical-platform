@@ -36,7 +36,8 @@ Core REST API for the AI Vertical Platform. Handles auth, multi-tenant data, Goo
 
 ```bash
 pnpm install --frozen-lockfile
-cp .env.example .env  # fill in DATABASE_URL, JWT_SECRET, Meta/internal secrets, etc.
+cp .env.example .env          # common API + worker settings
+cp .env.api.example .env.api  # HTTP-only JWT and Meta App Secret
 
 # Migrate + seed
 pnpm prisma:generate
@@ -61,9 +62,9 @@ The worker port exposes no business route. Correlation and trace identifiers
 survive BullMQ waits/retries because they are persisted with the inbound
 `Message`; operational events never copy message text, prompts or secrets.
 
-The HTTP API will not start without `WHATSAPP_APP_SECRET` and a 32+ character
-`INTERNAL_SERVICE_TOKEN`. The queue worker uses the internal token but does not
-need or receive the Meta secret. See
+The HTTP API will not start without `WHATSAPP_APP_SECRET` in `.env.api` and a
+32+ character `INTERNAL_SERVICE_TOKEN` in `.env`. The queue worker loads only
+`.env`, so it does not need or receive the Meta secret. See
 [`../../docs/SECURITY_OPERATIONS.md`](../../docs/SECURITY_OPERATIONS.md).
 Observability fields, retention and runbooks are documented in
 [`../../docs/OBSERVABILITY.md`](../../docs/OBSERVABILITY.md).

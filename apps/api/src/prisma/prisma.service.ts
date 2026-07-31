@@ -1,12 +1,6 @@
 import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient } from '../generated/prisma/client';
-import { config } from 'dotenv';
-import { resolve } from 'node:path';
-
-config({
-  path: resolve(process.cwd(), '../../.env'),
-});
 
 // Resolved lazily (inside the constructor) so that merely importing a service
 // that depends on PrismaService — e.g. a unit test that swaps in a mock —

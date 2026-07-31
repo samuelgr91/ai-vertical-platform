@@ -36,13 +36,14 @@ import { StudioProjectsModule } from './studio-projects/studio-projects.module';
 import { EducationSchedulerModule } from './education/education-scheduler.module';
 import { ObservabilityModule } from './observability/observability.module';
 import { OperationsModule } from './operations/operations.module';
+import { API_ENV_FILE_PATHS } from './common/env-files';
 
 @Module({
   imports: [
     ConfigModule.forRoot({
       isGlobal: true,
       validate: validateEnv,
-      envFilePath: '.env',
+      envFilePath: [...API_ENV_FILE_PATHS],
     }),
     // Point 9: correlation, sanitized audit events and process metrics. Kept
     // horizontal so every vertical shares the same operational contract.

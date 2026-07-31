@@ -12,6 +12,13 @@ const BASE = {
   WHATSAPP_APP_SECRET: 'meta-test-secret-with-enough-entropy',
 };
 
+const WORKER_BASE = {
+  NODE_ENV: BASE.NODE_ENV,
+  DATABASE_URL: BASE.DATABASE_URL,
+  AI_SERVICE_URL: BASE.AI_SERVICE_URL,
+  INTERNAL_SERVICE_TOKEN: BASE.INTERNAL_SERVICE_TOKEN,
+};
+
 function withoutMetaSecret(): Record<string, string> {
   const result: Record<string, string> = { ...BASE };
   delete result.WHATSAPP_APP_SECRET;
@@ -42,7 +49,7 @@ describe('environment security validation', () => {
       WEBHOOK_RATE_LIMIT_WINDOW_MS: '60000',
     });
 
-    const worker = withoutMetaSecret();
+    const worker = WORKER_BASE;
     expect(validateWorkerEnv(worker)).toEqual({
       ...worker,
       READINESS_TIMEOUT_MS: '2000',
@@ -60,6 +67,10 @@ describe('environment security validation', () => {
       RESCHEDULE_EXPIRATION_POLL_MS: '2000',
       RESCHEDULE_EXPIRATION_BATCH_SIZE: '50',
     });
+  });
+
+  it('does not require HTTP ports, frontend or JWT secrets in the worker', () => {
+    expect(() => validateWorkerEnv(WORKER_BASE)).not.toThrow();
   });
 
   it('rejects development placeholders in production', () => {

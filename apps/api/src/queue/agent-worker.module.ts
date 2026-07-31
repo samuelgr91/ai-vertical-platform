@@ -12,6 +12,7 @@ import { OutboundDeliveryService } from './outbound-delivery.service';
 import { ObservabilityModule } from '../observability/observability.module';
 import { CalendarConsistencyWorkerModule } from '../calendar-consistency/calendar-consistency-worker.module';
 import { EventsWorkerModule } from '../events/events-worker.module';
+import { WORKER_ENV_FILE_PATHS } from '../common/env-files';
 
 /**
  * Point 4 — the consumer side, bootstrapped by `src/worker.ts`.
@@ -28,7 +29,7 @@ import { EventsWorkerModule } from '../events/events-worker.module';
     ConfigModule.forRoot({
       isGlobal: true,
       validate: validateWorkerEnv,
-      envFilePath: '.env',
+      envFilePath: [...WORKER_ENV_FILE_PATHS],
     }),
     ObservabilityModule,
     PrismaModule,
