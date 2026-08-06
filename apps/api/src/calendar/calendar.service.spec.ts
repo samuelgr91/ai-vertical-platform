@@ -22,17 +22,39 @@ interface MockPrisma {
     findUnique: jest.Mock;
     update: jest.Mock;
   };
+  googleCalendarConnection: {
+    findFirst: jest.Mock;
+    update: jest.Mock;
+    create: jest.Mock;
+  };
+  $transaction: jest.Mock;
 }
 
 function buildPrismaMock(): MockPrisma {
-  return {
+  const prisma = {
     tenant: { findUnique: jest.fn(), update: jest.fn() },
     professional: {
       findFirst: jest.fn(),
       findUnique: jest.fn(),
       update: jest.fn(),
     },
+    googleCalendarConnection: {
+      findFirst: jest.fn().mockResolvedValue(null),
+      update: jest.fn(),
+      create: jest.fn().mockResolvedValue({
+        id: 'connection-1',
+        status: 'REQUIRES_FULL_SYNC',
+        calendarId: 'cal-1',
+        calendarName: 'Primary',
+        connectedEmail: null,
+        lastSyncedAt: null,
+        watchExpiresAt: null,
+      }),
+    },
+    $transaction: jest.fn(),
   };
+  prisma.$transaction.mockImplementation(async (work: any) => work(prisma));
+  return prisma;
 }
 
 interface MockGoogle {
@@ -47,7 +69,10 @@ function buildGoogleMock(): MockGoogle {
   };
 }
 
-async function build(prisma: MockPrisma, google: MockGoogle): Promise<CalendarService> {
+async function build(
+  prisma: MockPrisma,
+  google: MockGoogle,
+): Promise<CalendarService> {
   const mod: TestingModule = await Test.createTestingModule({
     providers: [
       CalendarService,
@@ -109,16 +134,25 @@ describe('CalendarService — disconnectedAt stamp on refresh failure', () => {
         },
       },
     });
-    google.refreshIfNeeded.mockResolvedValue({ status: 'failed', error: 'invalid_grant' });
+    google.refreshIfNeeded.mockResolvedValue({
+      status: 'failed',
+      error: 'invalid_grant',
+    });
 
     const svc = await build(prisma, google);
-    await expect(svc.listGoogleCalendars(TENANT_ID)).rejects.toThrow(/desconectado/);
+    await expect(svc.listGoogleCalendars(TENANT_ID)).rejects.toThrow(
+      /desconectado/,
+    );
 
     expect(prisma.tenant.update).toHaveBeenCalledTimes(1);
     const updateArg = prisma.tenant.update.mock.calls[0][0];
     expect(updateArg.where).toEqual({ id: TENANT_ID });
-    expect(updateArg.data.metadata.googleCalendar.disconnectedAt).toBe(FAKE_NOW_ISO);
-    expect(updateArg.data.metadata.googleCalendar.disconnectedReason).toBe('refresh_failed');
+    expect(updateArg.data.metadata.googleCalendar.disconnectedAt).toBe(
+      FAKE_NOW_ISO,
+    );
+    expect(updateArg.data.metadata.googleCalendar.disconnectedReason).toBe(
+      'refresh_failed',
+    );
     // Tokens kept in place (operator still sees them in the dashboard UI).
     expect(updateArg.data.metadata.googleCalendar.accessToken).toBe('stale');
     expect(updateArg.data.metadata.googleCalendar.refreshToken).toBe('revoked');
@@ -131,16 +165,27 @@ describe('CalendarService — disconnectedAt stamp on refresh failure', () => {
     prisma.tenant.findUnique.mockResolvedValue({
       id: TENANT_ID,
       metadata: {
-        googleCalendar: { accessToken: 'stale', refreshToken: 'rt', tokenExpiry: Date.now() - 1000 },
+        googleCalendar: {
+          accessToken: 'stale',
+          refreshToken: 'rt',
+          tokenExpiry: Date.now() - 1000,
+        },
       },
     });
-    google.refreshIfNeeded.mockResolvedValue({ status: 'refreshed', accessToken: 'new', expiry: Date.now() + 3600_000 });
-    google.listCalendars.mockResolvedValue([{ id: 'cal-1', name: 'Primary', primary: true }]);
+    google.refreshIfNeeded.mockResolvedValue({
+      status: 'refreshed',
+      accessToken: 'new',
+      expiry: Date.now() + 3600_000,
+    });
+    google.listCalendars.mockResolvedValue([
+      { id: 'cal-1', name: 'Primary', primary: true },
+    ]);
 
     const svc = await build(prisma, google);
     await svc.listGoogleCalendars(TENANT_ID);
 
-    const updated = prisma.tenant.update.mock.calls[0][0].data.metadata.googleCalendar;
+    const updated =
+      prisma.tenant.update.mock.calls[0][0].data.metadata.googleCalendar;
     expect(updated.accessToken).toBe('new');
     expect(updated.disconnectedAt).toBeUndefined();
   });
@@ -150,7 +195,13 @@ describe('CalendarService — disconnectedAt stamp on refresh failure', () => {
     const google = buildGoogleMock();
     prisma.tenant.findUnique.mockResolvedValue({
       id: TENANT_ID,
-      metadata: { googleCalendar: { accessToken: 'good', refreshToken: 'rt', tokenExpiry: Date.now() + 3600_000 } },
+      metadata: {
+        googleCalendar: {
+          accessToken: 'good',
+          refreshToken: 'rt',
+          tokenExpiry: Date.now() + 3600_000,
+        },
+      },
     });
     google.refreshIfNeeded.mockResolvedValue({ status: 'fresh' });
     google.listCalendars.mockResolvedValue([]);
@@ -177,16 +228,25 @@ describe('CalendarService — disconnectedAt stamp on refresh failure', () => {
         },
       },
     });
-    google.refreshIfNeeded.mockResolvedValue({ status: 'failed', error: 'invalid_grant' });
+    google.refreshIfNeeded.mockResolvedValue({
+      status: 'failed',
+      error: 'invalid_grant',
+    });
 
     const svc = await build(prisma, google);
-    await expect(svc.getGoogleTokensFor(TENANT_ID, PRO_ID)).rejects.toThrow(/desconectado/);
+    await expect(svc.getGoogleTokensFor(TENANT_ID, PRO_ID)).rejects.toThrow(
+      /desconectado/,
+    );
 
     expect(prisma.professional.update).toHaveBeenCalledTimes(1);
     const updateArg = prisma.professional.update.mock.calls[0][0];
     expect(updateArg.where).toEqual({ id: PRO_ID });
-    expect(updateArg.data.metadata.googleCalendar.disconnectedAt).toBe(FAKE_NOW_ISO);
-    expect(updateArg.data.metadata.googleCalendar.disconnectedReason).toBe('refresh_failed');
+    expect(updateArg.data.metadata.googleCalendar.disconnectedAt).toBe(
+      FAKE_NOW_ISO,
+    );
+    expect(updateArg.data.metadata.googleCalendar.disconnectedReason).toBe(
+      'refresh_failed',
+    );
     // Tenant fallback was NOT attempted — failure is a hard stop.
     expect(prisma.tenant.findUnique).not.toHaveBeenCalled();
   });
@@ -216,7 +276,8 @@ describe('CalendarService — professionalHasGoogleCalendar honors disconnectedA
   it('returns false when disconnectedAt is set, even with full tokens', async () => {
     const prisma = buildPrismaMock();
     const google = buildGoogleMock();
-    prisma.professional.findUnique.mockResolvedValue({
+    prisma.professional.findFirst.mockResolvedValue({
+      tenantId: TENANT_ID,
       id: PRO_ID,
       metadata: {
         googleCalendar: {
@@ -229,20 +290,94 @@ describe('CalendarService — professionalHasGoogleCalendar honors disconnectedA
       },
     });
     const svc = await build(prisma, google);
-    await expect(svc.professionalHasGoogleCalendar(PRO_ID)).resolves.toBe(false);
+    await expect(svc.professionalHasGoogleCalendar(PRO_ID)).resolves.toBe(
+      false,
+    );
   });
 
   it('returns true for healthy connection (no disconnectedAt)', async () => {
     const prisma = buildPrismaMock();
     const google = buildGoogleMock();
     prisma.professional.findUnique.mockResolvedValue({
+      tenantId: TENANT_ID,
       id: PRO_ID,
       metadata: {
-        googleCalendar: { accessToken: 'tok', refreshToken: 'rt', calendarId: 'cal' },
+        googleCalendar: {
+          accessToken: 'tok',
+          refreshToken: 'rt',
+          calendarId: 'cal',
+        },
       },
     });
     const svc = await build(prisma, google);
     await expect(svc.professionalHasGoogleCalendar(PRO_ID)).resolves.toBe(true);
+  });
+});
+
+describe('CalendarService — Google authority is fail-closed', () => {
+  it('rejects a previously connected professional calendar after disconnect', async () => {
+    const prisma = buildPrismaMock();
+    const google = buildGoogleMock();
+    prisma.professional.findFirst.mockResolvedValue({
+      id: PRO_ID,
+      metadata: {
+        googleCalendar: {
+          accessToken: 'tok',
+          refreshToken: 'rt',
+          calendarId: 'cal',
+          disconnectedAt: '2026-07-14T10:00:00.000Z',
+        },
+      },
+    });
+    const svc = await build(prisma, google);
+
+    await expect(
+      svc.shouldMirrorToGoogle(TENANT_ID, PRO_ID),
+    ).rejects.toMatchObject({
+      status: 503,
+      response: expect.objectContaining({
+        code: 'PROFESSIONAL_GOOGLE_CALENDAR_DISCONNECTED',
+      }),
+    });
+    expect(prisma.tenant.findUnique).not.toHaveBeenCalled();
+  });
+
+  it('uses a healthy professional calendar without falling through to tenant configuration', async () => {
+    const prisma = buildPrismaMock();
+    const google = buildGoogleMock();
+    prisma.professional.findFirst.mockResolvedValue({
+      id: PRO_ID,
+      metadata: {
+        googleCalendar: {
+          accessToken: 'tok',
+          refreshToken: 'rt',
+          calendarId: 'cal',
+        },
+      },
+    });
+    const svc = await build(prisma, google);
+
+    await expect(svc.shouldMirrorToGoogle(TENANT_ID, PRO_ID)).resolves.toBe(
+      true,
+    );
+    expect(prisma.tenant.findUnique).not.toHaveBeenCalled();
+  });
+
+  it('rejects tenant Google mode when its credentials are unavailable', async () => {
+    const prisma = buildPrismaMock();
+    const google = buildGoogleMock();
+    prisma.tenant.findUnique.mockResolvedValue({
+      id: TENANT_ID,
+      metadata: { calendarProvider: 'google', googleCalendar: {} },
+    });
+    const svc = await build(prisma, google);
+
+    await expect(svc.shouldMirrorToGoogle(TENANT_ID)).rejects.toMatchObject({
+      status: 503,
+      response: expect.objectContaining({
+        code: 'TENANT_GOOGLE_CALENDAR_UNAVAILABLE',
+      }),
+    });
   });
 });
 
@@ -262,15 +397,22 @@ describe('CalendarService — isProfessionalCalendarDisconnected', () => {
       },
     });
     const svc = await build(prisma, google);
-    await expect(svc.isProfessionalCalendarDisconnected(PRO_ID)).resolves.toBe(true);
+    await expect(svc.isProfessionalCalendarDisconnected(PRO_ID)).resolves.toBe(
+      true,
+    );
   });
 
   it('returns false when never connected (no accessToken)', async () => {
     const prisma = buildPrismaMock();
     const google = buildGoogleMock();
-    prisma.professional.findUnique.mockResolvedValue({ id: PRO_ID, metadata: {} });
+    prisma.professional.findUnique.mockResolvedValue({
+      id: PRO_ID,
+      metadata: {},
+    });
     const svc = await build(prisma, google);
-    await expect(svc.isProfessionalCalendarDisconnected(PRO_ID)).resolves.toBe(false);
+    await expect(svc.isProfessionalCalendarDisconnected(PRO_ID)).resolves.toBe(
+      false,
+    );
   });
 
   it('returns false for a healthy connection (no disconnectedAt)', async () => {
@@ -278,10 +420,18 @@ describe('CalendarService — isProfessionalCalendarDisconnected', () => {
     const google = buildGoogleMock();
     prisma.professional.findUnique.mockResolvedValue({
       id: PRO_ID,
-      metadata: { googleCalendar: { accessToken: 'tok', refreshToken: 'rt', calendarId: 'cal' } },
+      metadata: {
+        googleCalendar: {
+          accessToken: 'tok',
+          refreshToken: 'rt',
+          calendarId: 'cal',
+        },
+      },
     });
     const svc = await build(prisma, google);
-    await expect(svc.isProfessionalCalendarDisconnected(PRO_ID)).resolves.toBe(false);
+    await expect(svc.isProfessionalCalendarDisconnected(PRO_ID)).resolves.toBe(
+      false,
+    );
   });
 });
 
@@ -303,9 +453,14 @@ describe('CalendarService — saveGoogleTokens clears stale disconnectedAt on re
       },
     });
     const svc = await build(prisma, google);
-    await svc.saveGoogleTokens(TENANT_ID, { accessToken: 'new', refreshToken: 'new-rt', expiry: 999 });
+    await svc.saveGoogleTokens(TENANT_ID, {
+      accessToken: 'new',
+      refreshToken: 'new-rt',
+      expiry: 999,
+    });
 
-    const updated = prisma.tenant.update.mock.calls[0][0].data.metadata.googleCalendar;
+    const updated =
+      prisma.tenant.update.mock.calls[0][0].data.metadata.googleCalendar;
     expect(updated.accessToken).toBe('new');
     expect(updated.refreshToken).toBe('new-rt');
     // Stamp cleared so professionalHasGoogleCalendar / bot start trusting again.
@@ -320,7 +475,8 @@ describe('CalendarService — getProfessionalCalendarStatus exposes disconnect i
   it('returns disconnectedAt/Reason and connected=false when stamped', async () => {
     const prisma = buildPrismaMock();
     const google = buildGoogleMock();
-    prisma.professional.findUnique.mockResolvedValue({
+    prisma.professional.findFirst.mockResolvedValue({
+      tenantId: TENANT_ID,
       id: PRO_ID,
       metadata: {
         googleCalendar: {
@@ -333,7 +489,7 @@ describe('CalendarService — getProfessionalCalendarStatus exposes disconnect i
       },
     });
     const svc = await build(prisma, google);
-    const status = await svc.getProfessionalCalendarStatus(PRO_ID);
+    const status = await svc.getProfessionalCalendarStatus(TENANT_ID, PRO_ID);
     expect(status.connected).toBe(false);
     expect(status.disconnectedAt).toBe('2026-07-14T10:00:00.000Z');
     expect(status.disconnectedReason).toBe('refresh_failed');
@@ -342,12 +498,19 @@ describe('CalendarService — getProfessionalCalendarStatus exposes disconnect i
   it('returns connected=true and no stamp when healthy', async () => {
     const prisma = buildPrismaMock();
     const google = buildGoogleMock();
-    prisma.professional.findUnique.mockResolvedValue({
+    prisma.professional.findFirst.mockResolvedValue({
+      tenantId: TENANT_ID,
       id: PRO_ID,
-      metadata: { googleCalendar: { accessToken: 'tok', refreshToken: 'rt', calendarId: 'cal' } },
+      metadata: {
+        googleCalendar: {
+          accessToken: 'tok',
+          refreshToken: 'rt',
+          calendarId: 'cal',
+        },
+      },
     });
     const svc = await build(prisma, google);
-    const status = await svc.getProfessionalCalendarStatus(PRO_ID);
+    const status = await svc.getProfessionalCalendarStatus(TENANT_ID, PRO_ID);
     expect(status.connected).toBe(true);
     expect(status.disconnectedAt).toBeNull();
     expect(status.disconnectedReason).toBeNull();

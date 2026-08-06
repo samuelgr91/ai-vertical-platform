@@ -25,6 +25,12 @@ export interface ProfessionalCalendarStatus {
   calendarName: string | null;
   connectedEmail: string | null;
   connectedAt: string | null;
+  disconnectedAt?: string | null;
+  disconnectedReason?: string | null;
+  syncStatus?: string | null;
+  lastSyncedAt?: string | null;
+  watchExpiresAt?: string | null;
+  syncHealthy?: boolean;
 }
 
 export interface UpdateProfessionalDto {
@@ -39,6 +45,12 @@ export interface UpdateProfessionalDto {
 }
 
 export const professionalsService = {
+  async getCalendarConnectUrl(professionalId: string): Promise<string> {
+    const response = await apiFetch<{ url: string }>(
+      `/calendar/google/connect-url/professional/${professionalId}`,
+    );
+    return response.url;
+  },
   async list(specialty?: string): Promise<Professional[]> {
     const qs = specialty ? `?specialty=${encodeURIComponent(specialty)}` : "";
     return apiFetch<Professional[]>(`/professionals${qs}`);
@@ -53,18 +65,30 @@ export const professionalsService = {
   },
 
   async getCalendarStatus(professionalId: string): Promise<ProfessionalCalendarStatus> {
-    return apiFetch<ProfessionalCalendarStatus>(`/calendar/google/professional/${professionalId}/status`);
+    return apiFetch<ProfessionalCalendarStatus>(
+      `/calendar/google/professional/${professionalId}/status`,
+    );
   },
 
-  async listCalendars(professionalId: string): Promise<{ id: string; name: string; primary: boolean }[]> {
+  async listCalendars(
+    professionalId: string,
+  ): Promise<{ id: string; name: string; primary: boolean }[]> {
     return apiFetch(`/calendar/google/professional/${professionalId}/calendars`);
   },
 
-  async selectCalendar(professionalId: string, calendarId: string, calendarName: string): Promise<void> {
-    await apiFetch(`/calendar/google/professional/${professionalId}/select?calendarId=${encodeURIComponent(calendarId)}&calendarName=${encodeURIComponent(calendarName)}`);
+  async selectCalendar(
+    professionalId: string,
+    calendarId: string,
+    calendarName: string,
+  ): Promise<void> {
+    await apiFetch(
+      `/calendar/google/professional/${professionalId}/select?calendarId=${encodeURIComponent(calendarId)}&calendarName=${encodeURIComponent(calendarName)}`,
+    );
   },
 
   async disconnectCalendar(professionalId: string): Promise<void> {
-    await apiFetch(`/calendar/google/professional/${professionalId}/disconnect`, { method: "DELETE" });
+    await apiFetch(`/calendar/google/professional/${professionalId}/disconnect`, {
+      method: "DELETE",
+    });
   },
 };

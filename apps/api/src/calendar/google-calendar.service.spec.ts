@@ -1,5 +1,5 @@
 /**
- * Layer 1 backend rules — GoogleCalendarService (parseState / FreeBusy slot math / token refresh).
+ * Layer 1 backend rules — GoogleCalendarService (opaque OAuth state / FreeBusy slot math / token refresh).
  *
  * Covers matriz IDs (cat 05 Calendário Google):
  *   101 (slots livres básicos) / 102 (busy opaco) / 103 (dia inteiro bloqueado) /
@@ -20,9 +20,12 @@ const mockUserinfoGet = jest.fn();
 const mockCalendarListList = jest.fn();
 const mockFreebusyQuery = jest.fn();
 const mockEventsInsert = jest.fn();
+const mockEventsList = jest.fn();
 const mockEventsGet = jest.fn();
 const mockEventsUpdate = jest.fn();
 const mockEventsDelete = jest.fn();
+const mockEventsWatch = jest.fn();
+const mockChannelsStop = jest.fn();
 
 jest.mock('googleapis', () => ({
   google: {
@@ -38,10 +41,13 @@ jest.mock('googleapis', () => ({
       freebusy: { query: mockFreebusyQuery },
       events: {
         insert: mockEventsInsert,
+        list: mockEventsList,
         get: mockEventsGet,
         update: mockEventsUpdate,
         delete: mockEventsDelete,
+        watch: mockEventsWatch,
       },
+      channels: { stop: mockChannelsStop },
       calendarList: { list: mockCalendarListList },
     })),
     oauth2: jest.fn(() => ({
@@ -76,26 +82,35 @@ beforeEach(() => {
   jest.clearAllMocks();
 });
 
-describe('parseState — OAuth state encoding (cat 05/oauth)', () => {
-  it('round-trips a base64-encoded JSON OAuthState', async () => {
+describe('getAuthUrl — opaque one-time OAuth state', () => {
+  it('passes the server-generated opaque state to Google verbatim', async () => {
     const svc = await build();
-    const original = { tenantId: 'tenant-123', professionalId: 'pro-456' };
-    const encoded = Buffer.from(JSON.stringify(original)).toString('base64');
-    expect(svc.parseState(encoded)).toEqual(original);
+    mockGenerateAuthUrl.mockReturnValue('https://accounts.example/authorize');
+    expect(svc.getAuthUrl('opaque-random-state')).toBe(
+      'https://accounts.example/authorize',
+    );
+    expect(mockGenerateAuthUrl).toHaveBeenCalledWith(
+      expect.objectContaining({ state: 'opaque-random-state' }),
+    );
   });
 
-  it('falls back to {tenantId: raw} when input is not base64-JSON (legacy clients)', async () => {
+  it('requests offline access so a worker can sync after the browser closes', async () => {
     const svc = await build();
-    // Raw tenantId is valid base64 chars but decodes to garbage → JSON.parse throws → fallback.
-    expect(svc.parseState('legacy-tenant-id')).toEqual({
-      tenantId: 'legacy-tenant-id',
-    });
+    mockGenerateAuthUrl.mockReturnValue('url');
+    svc.getAuthUrl('state');
+    expect(mockGenerateAuthUrl).toHaveBeenCalledWith(
+      expect.objectContaining({ access_type: 'offline' }),
+    );
   });
 
-  it('falls back when base64 decodes to non-JSON', async () => {
+  it('never serializes tenant or professional identifiers itself', async () => {
     const svc = await build();
-    const garbage = Buffer.from('not json at all').toString('base64');
-    expect(svc.parseState(garbage)).toEqual({ tenantId: garbage });
+    mockGenerateAuthUrl.mockReturnValue('url');
+    svc.getAuthUrl('random-handle-only');
+    const state = mockGenerateAuthUrl.mock.calls[0][0].state;
+    expect(state).toBe('random-handle-only');
+    expect(state).not.toContain('tenant');
+    expect(state).not.toContain('professional');
   });
 });
 
@@ -560,7 +575,7 @@ describe('createEvent — duration math + payload shape (regression for sc104/sc
       expect.objectContaining({
         id: 'aivpevent1',
         extendedProperties: {
-          private: { platformEventId: 'aivpevent1' },
+          private: expect.objectContaining({ platformEventId: 'aivpevent1' }),
         },
       }),
     );
@@ -631,5 +646,129 @@ describe('deleteEvent — idempotent external compensation', () => {
     await expect(
       svc.deleteEvent('a', 'r', 'cal', 'aivpevent1'),
     ).rejects.toMatchObject({ code: 503 });
+  });
+});
+
+describe('authoritative event reads and incremental sync', () => {
+  it('returns detailed busy intervals and ignores transparent/deleted events', async () => {
+    mockEventsList.mockResolvedValue({
+      data: {
+        items: [
+          {
+            id: 'patient-event',
+            status: 'confirmed',
+            start: { dateTime: '2026-08-10T10:00:00-03:00' },
+            end: { dateTime: '2026-08-10T10:30:00-03:00' },
+            extendedProperties: {
+              private: { platformEventId: 'event-row-id' },
+            },
+          },
+          {
+            id: 'personal-all-day',
+            status: 'confirmed',
+            visibility: 'private',
+            start: { date: '2026-08-11' },
+            end: { date: '2026-08-12' },
+          },
+          {
+            id: 'transparent',
+            status: 'confirmed',
+            transparency: 'transparent',
+            start: { dateTime: '2026-08-10T11:00:00-03:00' },
+            end: { dateTime: '2026-08-10T11:30:00-03:00' },
+          },
+          { id: 'deleted', status: 'cancelled' },
+        ],
+      },
+    });
+    const svc = await build();
+
+    const busy = await svc.getBusyIntervals(
+      'access',
+      'refresh',
+      'primary',
+      '2026-08-10T00:00:00.000Z',
+      '2026-08-13T00:00:00.000Z',
+    );
+
+    expect(busy).toEqual([
+      expect.objectContaining({
+        googleEventId: 'patient-event',
+        platformEventId: 'event-row-id',
+      }),
+      expect.objectContaining({ googleEventId: 'personal-all-day' }),
+    ]);
+  });
+
+  it('uses a sync token without mixing timeMin and redacts private titles', async () => {
+    mockEventsList.mockResolvedValue({
+      data: {
+        items: [
+          {
+            id: 'private-1',
+            status: 'confirmed',
+            visibility: 'private',
+            summary: 'Assunto pessoal sensivel',
+            start: { dateTime: '2026-08-10T10:00:00-03:00' },
+            end: { dateTime: '2026-08-10T11:00:00-03:00' },
+          },
+          { id: 'deleted-1', status: 'cancelled' },
+        ],
+        nextSyncToken: 'next-sync-token',
+      },
+    });
+    const svc = await build();
+
+    const page = await svc.listEventChanges('a', 'r', 'primary', {
+      syncToken: 'current-sync-token',
+      initialTimeMin: '2026-01-01T00:00:00.000Z',
+    });
+
+    expect(mockEventsList).toHaveBeenCalledWith(
+      expect.objectContaining({
+        syncToken: 'current-sync-token',
+        showDeleted: true,
+      }),
+    );
+    expect(mockEventsList.mock.calls[0][0]).not.toHaveProperty('timeMin');
+    expect(page.nextSyncToken).toBe('next-sync-token');
+    expect(page.items[0]).toMatchObject({
+      googleEventId: 'private-1',
+      privateEvent: true,
+      displayTitle: 'Ocupado no Google',
+    });
+    expect(page.items[1]).toMatchObject({
+      googleEventId: 'deleted-1',
+      status: 'cancelled',
+    });
+  });
+
+  it('registers an authenticated HTTPS watch with a bounded TTL', async () => {
+    mockEventsWatch.mockResolvedValue({
+      data: { resourceId: 'resource-1', expiration: '1780000000000' },
+    });
+    const svc = await build();
+
+    const watch = await svc.watchEvents('a', 'r', 'primary', {
+      channelId: 'channel-1',
+      address: 'https://calendar.example.test/notifications',
+      token: 'opaque-secret-token',
+      ttlSeconds: 604800,
+    });
+
+    expect(mockEventsWatch).toHaveBeenCalledWith({
+      calendarId: 'primary',
+      requestBody: {
+        id: 'channel-1',
+        type: 'web_hook',
+        address: 'https://calendar.example.test/notifications',
+        token: 'opaque-secret-token',
+        params: { ttl: '604800' },
+      },
+    });
+    expect(watch).toEqual({
+      resourceId: 'resource-1',
+      expiresAt: new Date(1780000000000),
+    });
   });
 });

@@ -68,12 +68,17 @@ recusada para impedir duplicidade.
 
 O contrato de reagendamento inclui versões do evento original e da reserva,
 `conversationId`, `lockToken` e `idempotencyKey`. A UI não inventa esses IDs.
+Para agenda conectada, create/update/cancel/confirm só retornam sucesso depois
+de a mutação correspondente ser confirmada no Google e persistida localmente.
+`GET /events?reconcile=true` executa sync incremental antes da resposta; eventos
+pessoais retornam com `source=google_external`, `readOnly=true` e `blocking`.
+Exclusões/movimentos manuais aparecem em `calendarNotices`.
 
 ## Operações e analytics
 
 | Rota                                 | Resultado                                                                       |
 | ------------------------------------ | ------------------------------------------------------------------------------- |
-| `GET /operations/overview?from=&to=` | readiness, BullMQ, processamento, entregas, outbox, reagendamentos e incidentes |
+| `GET /operations/overview?from=&to=` | readiness, BullMQ, processamento, entregas, saúde/sync Google, mutações, avisos, reagendamentos e incidentes |
 | `GET /operations/events?...`         | timeline operacional sanitizada e paginada                                      |
 | `GET /reports/summary?from=&to=`     | indicadores de produto/uso                                                      |
 | `GET /reports/ai-usage?from=&to=`    | uso agregado por agente                                                         |

@@ -130,6 +130,7 @@ class AgentState(TypedDict, total=False):
     available_slots: list[str]         # ISO UTC strings
     next_available_date: str | None
     my_appointments: list[dict]
+    calendar_notices: list[dict]
 
     # ── Confirmation flow (pending-action layer, Point 1)
     pending_action: PendingAction | None
@@ -219,6 +220,7 @@ def initial_state(
         available_slots=[],
         next_available_date=None,
         my_appointments=[],
+        calendar_notices=[],
         pending_action=None,
         pending_expires_at=None,
         confirmed=False,

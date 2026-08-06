@@ -1,11 +1,12 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { google, calendar_v3 } from 'googleapis';
-
-export interface OAuthState {
-  tenantId: string;
-  professionalId?: string;
-}
+import {
+  GoogleBusyInterval,
+  GoogleEventChangesPage,
+  GoogleRemoteEventChange,
+  GoogleWatchRegistration,
+} from './calendar.types';
 
 const TZ = 'America/Sao_Paulo';
 const BUSINESS_START_H = 8;
@@ -26,7 +27,7 @@ export class GoogleCalendarService {
     );
   }
 
-  getAuthUrl(state: OAuthState): string {
+  getAuthUrl(state: string): string {
     const client = this.createOAuth2Client();
     return client.generateAuthUrl({
       access_type: 'offline',
@@ -36,19 +37,8 @@ export class GoogleCalendarService {
         'https://www.googleapis.com/auth/calendar.events',
         'https://www.googleapis.com/auth/userinfo.email',
       ],
-      state: Buffer.from(JSON.stringify(state)).toString('base64'),
+      state,
     });
-  }
-
-  parseState(raw: string): OAuthState {
-    try {
-      return JSON.parse(
-        Buffer.from(raw, 'base64').toString('utf8'),
-      ) as OAuthState;
-    } catch {
-      // legacy: raw was just tenantId
-      return { tenantId: raw };
-    }
   }
 
   async getConnectedEmail(
@@ -177,12 +167,14 @@ export class GoogleCalendarService {
       contactName?: string;
       description?: string;
       externalId?: string;
+      platformEventId?: string;
     },
   ): Promise<{ googleEventId: string; htmlLink: string }> {
     const { cal } = this.buildClient(accessToken, refreshToken);
 
     const start = new Date(event.startsAt);
     const end = new Date(start.getTime() + (event.durationMins ?? 30) * 60_000);
+    const ownershipId = event.platformEventId ?? event.externalId;
 
     try {
       const res = await cal.events.insert({
@@ -195,10 +187,13 @@ export class GoogleCalendarService {
             (event.contactName ? `Paciente: ${event.contactName}` : undefined),
           start: { dateTime: start.toISOString(), timeZone: TZ },
           end: { dateTime: end.toISOString(), timeZone: TZ },
-          ...(event.externalId
+          ...(ownershipId
             ? {
                 extendedProperties: {
-                  private: { platformEventId: event.externalId },
+                  private: {
+                    platformEventId: ownershipId,
+                    platformSource: 'ai-vertical-platform',
+                  },
                 },
               }
             : {}),
@@ -222,7 +217,7 @@ export class GoogleCalendarService {
       });
       if (
         existing.data.extendedProperties?.private?.platformEventId !==
-        event.externalId
+        ownershipId
       ) {
         const collision = new Error('Deterministic Google event id collision');
         Object.assign(collision, { code: 409 });
@@ -293,22 +288,165 @@ export class GoogleCalendarService {
     refreshToken: string,
     calendarId: string,
     googleEventId: string,
-  ): Promise<{ startsAt: string; status: string } | null> {
+  ): Promise<{
+    startsAt: string;
+    endsAt: string;
+    status: string;
+    platformEventId?: string;
+  } | null> {
     const { cal } = this.buildClient(accessToken, refreshToken);
     try {
       const res = await cal.events.get({ calendarId, eventId: googleEventId });
       if (res.data.status === 'cancelled') return null;
       const startDateTime = res.data.start?.dateTime;
-      if (!startDateTime) return null;
+      const endDateTime = res.data.end?.dateTime;
+      if (!startDateTime || !endDateTime) return null;
       return {
         startsAt: new Date(startDateTime).toISOString(),
+        endsAt: new Date(endDateTime).toISOString(),
         status: res.data.status ?? 'confirmed',
+        platformEventId:
+          res.data.extendedProperties?.private?.platformEventId ?? undefined,
       };
     } catch (err: unknown) {
       const e = err as { code?: number; response?: { status?: number } };
       const status = e.code ?? e.response?.status;
       if (status === 404 || status === 410) return null;
       throw err;
+    }
+  }
+
+  /**
+   * Detailed busy query used at the booking linearisation point. Unlike
+   * FreeBusy it returns event ids, allowing a reschedule to ignore only the
+   * appointment currently being moved while every other opaque event vetoes
+   * the slot.
+   */
+  async getBusyIntervals(
+    accessToken: string,
+    refreshToken: string,
+    calendarId: string,
+    timeMin: string,
+    timeMax: string,
+  ): Promise<GoogleBusyInterval[]> {
+    const { cal } = this.buildClient(accessToken, refreshToken);
+    const result: GoogleBusyInterval[] = [];
+    let pageToken: string | undefined;
+    do {
+      const page = await cal.events.list({
+        calendarId,
+        timeMin,
+        timeMax,
+        pageToken,
+        singleEvents: true,
+        showDeleted: false,
+        maxResults: 2500,
+      });
+      for (const item of page.data.items ?? []) {
+        if (
+          !item.id ||
+          item.status === 'cancelled' ||
+          item.transparency === 'transparent'
+        ) {
+          continue;
+        }
+        const interval = normalizeInterval(item);
+        if (!interval) continue;
+        result.push({
+          googleEventId: item.id,
+          startsAt: interval.startsAt,
+          endsAt: interval.endsAt,
+          platformEventId:
+            item.extendedProperties?.private?.platformEventId ?? undefined,
+        });
+      }
+      pageToken = page.data.nextPageToken ?? undefined;
+    } while (pageToken);
+    return result;
+  }
+
+  async listEventChanges(
+    accessToken: string,
+    refreshToken: string,
+    calendarId: string,
+    options: {
+      syncToken?: string;
+      pageToken?: string;
+      initialTimeMin?: string;
+    },
+  ): Promise<GoogleEventChangesPage> {
+    const { cal } = this.buildClient(accessToken, refreshToken);
+    const page = await cal.events.list({
+      calendarId,
+      pageToken: options.pageToken,
+      syncToken: options.syncToken,
+      ...(!options.syncToken && options.initialTimeMin
+        ? { timeMin: options.initialTimeMin }
+        : {}),
+      singleEvents: true,
+      showDeleted: true,
+      maxResults: 2500,
+    });
+    return {
+      items: (page.data.items ?? [])
+        .map(normalizeRemoteChange)
+        .filter((item): item is GoogleRemoteEventChange => item !== null),
+      nextPageToken: page.data.nextPageToken ?? undefined,
+      nextSyncToken: page.data.nextSyncToken ?? undefined,
+    };
+  }
+
+  async watchEvents(
+    accessToken: string,
+    refreshToken: string,
+    calendarId: string,
+    input: {
+      channelId: string;
+      address: string;
+      token: string;
+      ttlSeconds: number;
+    },
+  ): Promise<GoogleWatchRegistration> {
+    const { cal } = this.buildClient(accessToken, refreshToken);
+    const response = await cal.events.watch({
+      calendarId,
+      requestBody: {
+        id: input.channelId,
+        type: 'web_hook',
+        address: input.address,
+        token: input.token,
+        params: { ttl: String(input.ttlSeconds) },
+      },
+    });
+    if (!response.data.resourceId) {
+      throw new Error('Google watch response omitted resourceId');
+    }
+    const expiration = Number(response.data.expiration);
+    return {
+      resourceId: response.data.resourceId,
+      expiresAt: new Date(
+        Number.isFinite(expiration)
+          ? expiration
+          : Date.now() + input.ttlSeconds * 1000,
+      ),
+    };
+  }
+
+  async stopWatch(
+    accessToken: string,
+    refreshToken: string,
+    channelId: string,
+    resourceId: string,
+  ): Promise<void> {
+    const { cal } = this.buildClient(accessToken, refreshToken);
+    try {
+      await cal.channels.stop({
+        requestBody: { id: channelId, resourceId },
+      });
+    } catch (error) {
+      const status = googleStatus(error);
+      if (status === 404 || status === 410) return;
+      throw error;
     }
   }
 
@@ -355,4 +493,60 @@ function googleStatus(error: unknown): number | undefined {
   if (typeof value.code === 'number') return value.code;
   if (typeof value.response?.status === 'number') return value.response.status;
   return undefined;
+}
+
+function normalizeInterval(
+  item: calendar_v3.Schema$Event,
+): { startsAt: string; endsAt: string; allDay: boolean } | null {
+  const startRaw = item.start?.dateTime ?? item.start?.date;
+  const endRaw = item.end?.dateTime ?? item.end?.date;
+  if (!startRaw || !endRaw) return null;
+  const allDay = !item.start?.dateTime;
+  const start = allDay
+    ? new Date(`${startRaw}T00:00:00-03:00`)
+    : new Date(startRaw);
+  const end = allDay ? new Date(`${endRaw}T00:00:00-03:00`) : new Date(endRaw);
+  if (
+    Number.isNaN(start.getTime()) ||
+    Number.isNaN(end.getTime()) ||
+    end.getTime() <= start.getTime()
+  ) {
+    return null;
+  }
+  return {
+    startsAt: start.toISOString(),
+    endsAt: end.toISOString(),
+    allDay,
+  };
+}
+
+function normalizeRemoteChange(
+  item: calendar_v3.Schema$Event,
+): GoogleRemoteEventChange | null {
+  if (!item.id) return null;
+  const interval = normalizeInterval(item);
+  const cancelled = item.status === 'cancelled';
+  if (!cancelled && !interval) return null;
+  const privateEvent =
+    item.visibility === 'private' || item.visibility === 'confidential';
+  return {
+    googleEventId: item.id,
+    status: item.status ?? 'confirmed',
+    ...(interval
+      ? {
+          startsAt: interval.startsAt,
+          endsAt: interval.endsAt,
+          allDay: interval.allDay,
+        }
+      : { allDay: false }),
+    blocking: item.transparency !== 'transparent',
+    privateEvent,
+    displayTitle: privateEvent
+      ? 'Ocupado no Google'
+      : item.summary?.trim().slice(0, 256) || 'Ocupado no Google',
+    platformEventId:
+      item.extendedProperties?.private?.platformEventId ?? undefined,
+    etag: item.etag ?? undefined,
+    updatedAt: item.updated ? new Date(item.updated).toISOString() : undefined,
+  };
 }

@@ -37,6 +37,7 @@ import {
 } from "@/components/ui/dialog";
 import { useAsync } from "@/hooks/useAsync";
 import { eventService, type CalendarEvent } from "@/services/eventService";
+import { professionalsService } from "@/services/professionalsService";
 
 export const Route = createFileRoute("/_app/events")({
   head: () => ({ meta: [{ title: "Agenda — AI Vertical Platform" }] }),
@@ -79,6 +80,7 @@ const typeLabels: Record<string, string> = {
   exame: "Exame",
   cirurgia: "Cirurgia",
   reunião: "Reunião",
+  google_busy: "Bloqueio Google",
 };
 
 function formatTime(iso: string) {
@@ -104,7 +106,10 @@ function groupByDay(events: CalendarEvent[]) {
 }
 
 function EventsPage() {
-  const { data, loading, error, refetch } = useAsync(() => eventService.list());
+  const { data, loading, error, refetch } = useAsync(() =>
+    eventService.list(undefined, undefined, true),
+  );
+  const { data: professionals } = useAsync(() => professionalsService.list());
   const [open, setOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [reconciling, setReconciling] = useState(false);
@@ -116,6 +121,7 @@ function EventsPage() {
     startsAt: "",
     endsAt: "",
     notes: "",
+    professionalId: "",
   });
 
   const handleCreate = async () => {
@@ -128,10 +134,18 @@ function EventsPage() {
         startsAt: new Date(form.startsAt).toISOString(),
         endsAt: form.endsAt ? new Date(form.endsAt).toISOString() : undefined,
         notes: form.notes || undefined,
+        professionalId: form.professionalId || undefined,
       });
       setOpen(false);
       setReconciledData(null);
-      setForm({ title: "", type: "consulta", startsAt: "", endsAt: "", notes: "" });
+      setForm({
+        title: "",
+        type: "consulta",
+        startsAt: "",
+        endsAt: "",
+        notes: "",
+        professionalId: "",
+      });
       refetch();
     } finally {
       setSaving(false);
@@ -162,7 +176,7 @@ function EventsPage() {
     <div className="space-y-6">
       <PageHeader
         title="Agenda"
-        description="Compromissos, consultas e eventos do tenant."
+        description="Google é a fonte de verdade das agendas conectadas; consultas e bloqueios pessoais são atualizados antes da exibição."
         actions={
           <div className="flex flex-wrap gap-2">
             <Button variant="outline" size="sm" onClick={() => setShowCancelled((value) => !value)}>
@@ -170,7 +184,7 @@ function EventsPage() {
             </Button>
             <Button variant="outline" size="sm" onClick={handleReconcile} disabled={reconciling}>
               <RefreshCw className={`mr-2 h-4 w-4 ${reconciling ? "animate-spin" : ""}`} />
-              Reconciliar Calendar
+              Atualizar do Google
             </Button>
             <Dialog open={open} onOpenChange={setOpen}>
               <DialogTrigger asChild>
@@ -208,6 +222,34 @@ function EventsPage() {
                         ))}
                       </SelectContent>
                     </Select>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>Profissional / agenda</Label>
+                    <Select
+                      value={form.professionalId || "unassigned"}
+                      onValueChange={(value) =>
+                        setForm({
+                          ...form,
+                          professionalId: value === "unassigned" ? "" : value,
+                        })
+                      }
+                    >
+                      <SelectTrigger>
+                        <SelectValue placeholder="Selecione o profissional" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="unassigned">Agenda geral do tenant</SelectItem>
+                        {(professionals ?? []).map((professional) => (
+                          <SelectItem key={professional.id} value={professional.id}>
+                            {professional.name}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                    <p className="text-xs text-muted-foreground">
+                      Se o profissional usa Google Calendar, a confirmação só termina após a
+                      gravação nessa agenda.
+                    </p>
                   </div>
                   <div className="grid grid-cols-2 gap-3">
                     <div className="space-y-1.5">
@@ -303,6 +345,12 @@ function EventRow({
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-sm font-medium leading-tight">{ev.title}</span>
           <StatusBadge label={typeLabels[ev.type] ?? ev.type} tone="neutral" />
+          {ev.source === "google_external" && (
+            <StatusBadge
+              label={ev.blocking ? "Bloqueia horários" : "Não bloqueia horários"}
+              tone={ev.blocking ? "warning" : "neutral"}
+            />
+          )}
           <StatusBadge label={statusLabel[ev.status]} tone={statusTone[ev.status]} />
           {ev.calendarSyncStatus && (
             <StatusBadge
@@ -320,6 +368,17 @@ function EventRow({
           )}
           {ev.professionalName && <span>{ev.professionalName}</span>}
           {ev.notes && <span className="italic">"{ev.notes}"</span>}
+          {ev.source === "google_external" && <span>Evento externo somente leitura</span>}
+          {ev.cancellationSource === "google_manual" && (
+            <span className="text-amber-700 dark:text-amber-300">
+              Cancelado manualmente no Google · motivo não informado
+            </span>
+          )}
+          {ev.calendarNotices?.some((notice) => notice.type === "MANUAL_RESCHEDULE") && (
+            <span className="text-sky-700 dark:text-sky-300">
+              Horário movido manualmente no Google e refletido no sistema
+            </span>
+          )}
           {ev.calendarSyncVersion !== undefined && (
             <span>
               versão {ev.version ?? 1} · Calendar {ev.calendarSyncedVersion ?? 0}/
@@ -340,7 +399,7 @@ function EventRow({
         </div>
       </div>
 
-      {ev.status === "scheduled" && (
+      {ev.status === "scheduled" && !ev.readOnly && (
         <div className="flex shrink-0 gap-1">
           <Button
             variant="ghost"

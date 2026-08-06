@@ -6,6 +6,7 @@
  * database and lock boundaries without making external calls.
  */
 import { PrismaPg } from '@prisma/adapter-pg';
+import { ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'node:crypto';
 import {
@@ -13,6 +14,10 @@ import {
   EventRescheduleStatus,
 } from '../src/generated/prisma/client';
 import type { CalendarService } from '../src/calendar/calendar.service';
+import { CalendarAuthorityService } from '../src/calendar/calendar-authority.service';
+import { CalendarMutationService } from '../src/calendar/calendar-mutation.service';
+import { CalendarScheduleLockService } from '../src/calendar/calendar-schedule-lock.service';
+import { deterministicGoogleEventId } from '../src/calendar-consistency/calendar-consistency.helpers';
 import type { CalendarReconciliationService } from '../src/calendar-consistency/calendar-reconciliation.service';
 import {
   ConversationLockLostError,
@@ -51,6 +56,16 @@ describe('Point 13 — atomic reschedule with real PostgreSQL and Redis', () => 
   let redis: RedisService;
   let locks: ConversationLockService;
   let calendarMirror = false;
+  let failNextGoogleUpdateAfterApply = false;
+  let remoteEvents = new Map<
+    string,
+    {
+      startsAt: string;
+      endsAt: string;
+      status: string;
+      platformEventId?: string;
+    }
+  >();
   let offered: string[];
   let serviceA: EventRescheduleService;
   let serviceB: EventRescheduleService;
@@ -68,16 +83,60 @@ describe('Point 13 — atomic reschedule with real PostgreSQL and Redis', () => 
   } as unknown as EventsService;
   const calendar = {
     shouldMirrorToGoogle: jest.fn(() => Promise.resolve(calendarMirror)),
+    getConnectionFor: jest.fn(() =>
+      Promise.resolve({ calendarId: 'point13-integration-calendar' }),
+    ),
+    getBusyIntervalsFor: jest.fn(() => Promise.resolve([])),
+    getGoogleEvent: jest.fn((_tenantId: string, googleEventId: string) =>
+      Promise.resolve(remoteEvents.get(googleEventId) ?? null),
+    ),
+    updateGoogleEvent: jest.fn(
+      async (
+        _tenantId: string,
+        googleEventId: string,
+        patch: { startsAt?: string; durationMins?: number },
+      ) => {
+        const current = remoteEvents.get(googleEventId);
+        const startsAt = patch.startsAt ?? current?.startsAt;
+        if (!startsAt) throw new Error('missing startsAt in calendar fixture');
+        const durationMins = patch.durationMins ?? 30;
+        remoteEvents.set(googleEventId, {
+          startsAt,
+          endsAt: new Date(
+            Date.parse(startsAt) + durationMins * 60_000,
+          ).toISOString(),
+          status: 'confirmed',
+          platformEventId: current?.platformEventId,
+        });
+        if (failNextGoogleUpdateAfterApply) {
+          failNextGoogleUpdateAfterApply = false;
+          throw new Error('simulated ambiguous provider response');
+        }
+      },
+    ),
   } as unknown as CalendarService;
 
-  const service = (client: PrismaClient) =>
-    new EventRescheduleService(
+  const service = (client: PrismaClient) => {
+    const scheduleLocks = new CalendarScheduleLockService(redis, config());
+    const authority = new CalendarAuthorityService(
+      client as unknown as PrismaService,
+      calendar,
+      scheduleLocks,
+    );
+    const mutations = new CalendarMutationService(
+      client as unknown as PrismaService,
+      calendar,
+      authority,
+    );
+    return new EventRescheduleService(
       client as unknown as PrismaService,
       events,
-      calendar,
+      authority,
+      mutations,
       locks,
       config(),
     );
+  };
 
   beforeAll(async () => {
     if (!DATABASE_URL) {
@@ -101,6 +160,8 @@ describe('Point 13 — atomic reschedule with real PostgreSQL and Redis', () => 
 
   beforeEach(async () => {
     calendarMirror = false;
+    failNextGoogleUpdateAfterApply = false;
+    remoteEvents = new Map();
     jest.clearAllMocks();
     const suffix = randomUUID().slice(0, 8);
     const tenant = await clientA.tenant.create({
@@ -562,11 +623,11 @@ describe('Point 13 — atomic reschedule with real PostgreSQL and Redis', () => 
       expiryError = error;
     }
     expect(expiryError).toBeInstanceOf(RescheduleConflictError);
-    expect((expiryError as RescheduleConflictError).getResponse()).toMatchObject(
-      {
-        code: 'RESCHEDULE_RESERVATION_LOST',
-      },
-    );
+    expect(
+      (expiryError as RescheduleConflictError).getResponse(),
+    ).toMatchObject({
+      code: 'RESCHEDULE_RESERVATION_LOST',
+    });
 
     const [attempt, replacement] = await Promise.all([
       clientA.eventReschedule.findUniqueOrThrow({
@@ -583,8 +644,18 @@ describe('Point 13 — atomic reschedule with real PostgreSQL and Redis', () => 
     expect(replacement.status).toBe('scheduled');
   });
 
-  it('writes the Calendar command in the same confirmation transaction', async () => {
+  it('verifies Google before atomically settling a connected reschedule', async () => {
     calendarMirror = true;
+    const originalBefore = await clientA.event.findUniqueOrThrow({
+      where: { id: eventId },
+    });
+    const googleEventId = deterministicGoogleEventId(eventId);
+    remoteEvents.set(googleEventId, {
+      startsAt: originalBefore.startsAt.toISOString(),
+      endsAt: originalBefore.endsAt!.toISOString(),
+      status: 'confirmed',
+      platformEventId: eventId,
+    });
     const held = await serviceA.reserve(
       tenantId,
       eventId,
@@ -596,40 +667,42 @@ describe('Point 13 — atomic reschedule with real PostgreSQL and Redis', () => 
       held.id,
       settleDto(held.eventVersion, held.reservationVersion, 'calendar-confirm'),
     );
-    const [original, command] = await Promise.all([
+    const [original, attempt, obsoleteCommand] = await Promise.all([
       clientA.event.findUniqueOrThrow({ where: { id: eventId } }),
-      clientA.calendarOutboxCommand.findFirstOrThrow({
-        where: { tenantId, eventId },
+      clientA.calendarMutationAttempt.findFirstOrThrow({
+        where: { tenantId, eventId, operation: 'UPDATE' },
       }),
+      clientA.calendarOutboxCommand.findFirst({ where: { tenantId, eventId } }),
     ]);
-    expect(original.calendarSyncStatus).toBe('PENDING');
+    expect(calendar.updateGoogleEvent).toHaveBeenCalledTimes(1);
+    expect(remoteEvents.get(googleEventId)?.startsAt).toBe(targetIso);
+    expect(original.startsAt.toISOString()).toBe(targetIso);
+    expect(original.calendarSyncStatus).toBe('SYNCED');
     expect(original.calendarSyncVersion).toBe(1);
-    expect(command.aggregateVersion).toBe(1);
-    expect(command.operation).toBe('CREATE');
+    expect(original.calendarSyncedVersion).toBe(1);
+    expect(original.calendarEventId).toBe(googleEventId);
+    expect(attempt.status).toBe('COMMITTED');
+    expect(obsoleteCommand).toBeNull();
   });
 
-  it('rolls back confirmation when durable Calendar enqueue fails', async () => {
+  it('restores Google and preserves the local hold after an ambiguous provider failure', async () => {
     calendarMirror = true;
     const originalBefore = await clientA.event.findUniqueOrThrow({
       where: { id: eventId },
+    });
+    const googleEventId = deterministicGoogleEventId(eventId);
+    remoteEvents.set(googleEventId, {
+      startsAt: originalBefore.startsAt.toISOString(),
+      endsAt: originalBefore.endsAt!.toISOString(),
+      status: 'confirmed',
+      platformEventId: eventId,
     });
     const held = await serviceA.reserve(
       tenantId,
       eventId,
       reserveDto('rollback-hold'),
     );
-    // Deliberately occupy the exact outbox generation confirmation must write.
-    // The unique violation occurs after both Event updates inside the same
-    // transaction, proving those updates roll back with the outbox insert.
-    await clientA.calendarOutboxCommand.create({
-      data: {
-        tenantId,
-        eventId,
-        operation: 'CREATE',
-        aggregateVersion: 1,
-        idempotencyKey: `fixture-conflict-${randomUUID()}`,
-      },
-    });
+    failNextGoogleUpdateAfterApply = true;
     await expect(
       serviceA.confirm(
         tenantId,
@@ -641,7 +714,7 @@ describe('Point 13 — atomic reschedule with real PostgreSQL and Redis', () => 
           'rollback-confirm',
         ),
       ),
-    ).rejects.toBeInstanceOf(RescheduleConflictError);
+    ).rejects.toBeInstanceOf(ServiceUnavailableException);
 
     const [original, reservation, attempt, mutation] = await Promise.all([
       clientA.event.findUniqueOrThrow({ where: { id: eventId } }),
@@ -663,6 +736,15 @@ describe('Point 13 — atomic reschedule with real PostgreSQL and Redis', () => 
     expect(reservation.status).toBe('reserved');
     expect(attempt.status).toBe(EventRescheduleStatus.PENDING);
     expect(mutation).toBeNull();
+    expect(remoteEvents.get(googleEventId)?.startsAt).toBe(
+      originalBefore.startsAt.toISOString(),
+    );
+    const providerAttempt =
+      await clientA.calendarMutationAttempt.findFirstOrThrow({
+        where: { tenantId, eventId, operation: 'UPDATE' },
+      });
+    expect(providerAttempt.status).toBe('FAILED');
+    expect(providerAttempt.lastErrorCode).toBe('GOOGLE_UPDATE_COMPENSATED');
   });
 
   it('rejects an idempotency key reused with a different target', async () => {

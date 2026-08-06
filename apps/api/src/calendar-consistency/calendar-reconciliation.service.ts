@@ -1,11 +1,16 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { createHash } from 'node:crypto';
+import { CalendarAuthorityService } from '../calendar/calendar-authority.service';
 import { CalendarService } from '../calendar/calendar.service';
 import { safeErrorSummary } from '../common/security/safe-error';
+import { Prisma } from '../generated/prisma/client';
 import {
   CalendarConflictStatus,
   CalendarConflictType,
+  CalendarPatientNoticeType,
   CalendarSyncStatus,
+  EventRescheduleStatus,
 } from '../generated/prisma/enums';
 import { PrismaService } from '../prisma/prisma.service';
 import { CalendarConflictService } from './calendar-conflict.service';
@@ -14,11 +19,14 @@ interface ReconciliationCandidate {
   id: string;
   tenantId: string;
   professionalId: string | null;
+  contactId: string | null;
   startsAt: Date;
   endsAt: Date | null;
   calendarEventId: string | null;
   calendarSyncVersion: number;
+  calendarSyncedVersion: number;
   version: number;
+  metadata: unknown;
 }
 
 @Injectable()
@@ -29,6 +37,7 @@ export class CalendarReconciliationService {
     private readonly prisma: PrismaService,
     private readonly calendar: CalendarService,
     private readonly conflicts: CalendarConflictService,
+    private readonly authority: CalendarAuthorityService,
     private readonly config: ConfigService,
   ) {}
 
@@ -86,11 +95,7 @@ export class CalendarReconciliationService {
         event.professionalId ?? undefined,
       );
       if (!remote) {
-        await this.recordOpenConflict(
-          event,
-          CalendarConflictType.REMOTE_MISSING,
-          null,
-        );
+        await this.acceptRemoteDeletion(event);
         return;
       }
       if (remote.status !== 'confirmed') {
@@ -115,7 +120,12 @@ export class CalendarReconciliationService {
         await this.markChecked(event);
         return;
       }
-      await this.acceptRemoteMoveOrConflict(event, remoteStartsAt);
+      const remoteEndsAt = new Date(remote.endsAt);
+      await this.acceptRemoteMoveOrConflict(
+        event,
+        remoteStartsAt,
+        Number.isNaN(remoteEndsAt.getTime()) ? undefined : remoteEndsAt,
+      );
     } catch (error) {
       // Transient provider failures remain pending for the next periodic pass.
       // No local slot is released and no stale remote state is asserted.
@@ -181,6 +191,7 @@ export class CalendarReconciliationService {
   private async acceptRemoteMoveOrConflict(
     event: ReconciliationCandidate,
     remoteStartsAt: Date,
+    remoteEndsAt?: Date,
   ): Promise<void> {
     await this.prisma.$transaction(async (tx) => {
       const current = await tx.event.findFirst({
@@ -195,58 +206,37 @@ export class CalendarReconciliationService {
           id: true,
           startsAt: true,
           endsAt: true,
+          contactId: true,
           professionalId: true,
           calendarSyncVersion: true,
+          calendarSyncedVersion: true,
           version: true,
         },
       });
       if (!current) return;
 
-      const competing = await tx.event.findFirst({
-        where: {
-          tenantId: event.tenantId,
-          professionalId: current.professionalId,
-          startsAt: remoteStartsAt,
-          status: { notIn: ['cancelled'] },
-          NOT: { id: current.id },
-        },
-        select: { id: true },
-      });
-      if (competing) {
-        const updated = await tx.event.updateMany({
-          where: {
-            id: current.id,
-            tenantId: event.tenantId,
-            status: 'scheduled',
-            calendarSyncStatus: CalendarSyncStatus.SYNCED,
-            calendarSyncVersion: current.calendarSyncVersion,
-            startsAt: current.startsAt,
-          },
-          data: {
-            calendarSyncStatus: CalendarSyncStatus.CONFLICT,
-            calendarLastCheckedAt: new Date(),
-          },
-        });
-        if (updated.count !== 1) return;
-        await this.conflicts.record(
-          {
-            tenantId: event.tenantId,
-            eventId: event.id,
-            type: CalendarConflictType.SLOT_COLLISION,
-            localStartsAt: current.startsAt,
-            remoteStartsAt,
-            competingEventId: competing.id,
-          },
-          tx,
-        );
-        return;
-      }
-
-      const nextVersion = current.calendarSyncVersion + 1;
-      const now = new Date();
       const durationMs = current.endsAt
         ? Math.max(0, current.endsAt.getTime() - current.startsAt.getTime())
-        : 0;
+        : 30 * 60_000;
+      const authoritativeEnd =
+        remoteEndsAt ?? new Date(remoteStartsAt.getTime() + durationMs);
+      let collision = false;
+      try {
+        await this.authority.lockAndAssertLocalIntervalAvailable(tx, {
+          tenantId: event.tenantId,
+          professionalId: current.professionalId ?? undefined,
+          startsAt: remoteStartsAt,
+          endsAt: authoritativeEnd,
+          ignoreLocalEventIds: [current.id],
+        });
+      } catch {
+        collision = true;
+      }
+
+      const nextVersion =
+        Math.max(current.calendarSyncVersion, current.calendarSyncedVersion) +
+        1;
+      const now = new Date();
       const updated = await tx.event.updateMany({
         where: {
           id: current.id,
@@ -259,40 +249,193 @@ export class CalendarReconciliationService {
         },
         data: {
           startsAt: remoteStartsAt,
-          ...(current.endsAt
-            ? { endsAt: new Date(remoteStartsAt.getTime() + durationMs) }
-            : {}),
+          endsAt: authoritativeEnd,
           calendarSyncVersion: nextVersion,
           calendarSyncedVersion: nextVersion,
-          calendarSyncStatus: CalendarSyncStatus.SYNCED,
+          calendarSyncStatus: collision
+            ? CalendarSyncStatus.CONFLICT
+            : CalendarSyncStatus.SYNCED,
           calendarLastCheckedAt: now,
           calendarLastSyncedAt: now,
           version: { increment: 1 },
         },
       });
       if (updated.count !== 1) return;
+      await this.releasePendingReschedule(tx, event.tenantId, event.id);
+      await tx.calendarPatientNotice.upsert({
+        where: {
+          tenantId_sourceFingerprint: {
+            tenantId: event.tenantId,
+            sourceFingerprint: patientNoticeFingerprint(
+              'fallback-move',
+              event.id,
+              event.calendarEventId ?? '',
+              `${remoteStartsAt.toISOString()}:${authoritativeEnd.toISOString()}`,
+            ),
+          },
+        },
+        create: {
+          tenantId: event.tenantId,
+          eventId: event.id,
+          contactId: current.contactId,
+          professionalId: current.professionalId,
+          type: CalendarPatientNoticeType.MANUAL_RESCHEDULE,
+          sourceFingerprint: patientNoticeFingerprint(
+            'fallback-move',
+            event.id,
+            event.calendarEventId ?? '',
+            `${remoteStartsAt.toISOString()}:${authoritativeEnd.toISOString()}`,
+          ),
+          previousStartsAt: current.startsAt,
+          newStartsAt: remoteStartsAt,
+          reasonCode: 'GOOGLE_MANUAL_MOVE',
+          occurredAt: now,
+        },
+        update: {},
+      });
       await this.conflicts.record(
         {
           tenantId: event.tenantId,
           eventId: event.id,
-          type: CalendarConflictType.REMOTE_TIME_CHANGED,
+          type: collision
+            ? CalendarConflictType.SLOT_COLLISION
+            : CalendarConflictType.REMOTE_TIME_CHANGED,
           localStartsAt: current.startsAt,
           remoteStartsAt,
+          ...(collision
+            ? {}
+            : { resolution: 'accepted_remote_change' as const }),
+        },
+        tx,
+      );
+      if (!collision) {
+        await tx.calendarSyncConflict.updateMany({
+          where: {
+            tenantId: event.tenantId,
+            eventId: event.id,
+            status: CalendarConflictStatus.OPEN,
+          },
+          data: {
+            status: CalendarConflictStatus.RESOLVED,
+            resolvedAt: now,
+          },
+        });
+      }
+    });
+  }
+
+  private async acceptRemoteDeletion(
+    event: ReconciliationCandidate,
+  ): Promise<void> {
+    const now = new Date();
+    await this.prisma.$transaction(async (tx) => {
+      const nextVersion =
+        Math.max(event.calendarSyncVersion, event.calendarSyncedVersion) + 1;
+      const metadata = (event.metadata ?? {}) as Record<string, unknown>;
+      const updated = await tx.event.updateMany({
+        where: {
+          id: event.id,
+          tenantId: event.tenantId,
+          status: 'scheduled',
+          calendarSyncStatus: CalendarSyncStatus.SYNCED,
+          calendarSyncVersion: event.calendarSyncVersion,
+          version: event.version,
+        },
+        data: {
+          status: 'cancelled',
+          reservedUntil: null,
+          version: { increment: 1 },
+          calendarSyncVersion: nextVersion,
+          calendarSyncedVersion: nextVersion,
+          calendarSyncStatus: CalendarSyncStatus.SYNCED,
+          calendarLastCheckedAt: now,
+          calendarLastSyncedAt: now,
+          metadata: {
+            ...metadata,
+            cancellationSource: 'google_manual',
+            cancellationReason: 'not_provided',
+            cancellationRecordedAt: now.toISOString(),
+            previousStartsAt: event.startsAt.toISOString(),
+          },
+        },
+      });
+      if (updated.count !== 1) return;
+      await this.releasePendingReschedule(tx, event.tenantId, event.id);
+      const fingerprint = patientNoticeFingerprint(
+        'fallback-delete',
+        event.id,
+        event.calendarEventId ?? '',
+      );
+      await tx.calendarPatientNotice.upsert({
+        where: {
+          tenantId_sourceFingerprint: {
+            tenantId: event.tenantId,
+            sourceFingerprint: fingerprint,
+          },
+        },
+        create: {
+          tenantId: event.tenantId,
+          eventId: event.id,
+          contactId: event.contactId,
+          professionalId: event.professionalId,
+          type: CalendarPatientNoticeType.MANUAL_CANCELLATION,
+          sourceFingerprint: fingerprint,
+          previousStartsAt: event.startsAt,
+          reasonCode: 'GOOGLE_MANUAL_DELETE_REASON_UNKNOWN',
+          occurredAt: now,
+        },
+        update: {},
+      });
+      await this.conflicts.record(
+        {
+          tenantId: event.tenantId,
+          eventId: event.id,
+          type: CalendarConflictType.REMOTE_MISSING,
+          localStartsAt: event.startsAt,
+          remoteStartsAt: null,
           resolution: 'accepted_remote_change',
         },
         tx,
       );
-      await tx.calendarSyncConflict.updateMany({
-        where: {
-          tenantId: event.tenantId,
-          eventId: event.id,
-          status: CalendarConflictStatus.OPEN,
-        },
-        data: {
-          status: CalendarConflictStatus.RESOLVED,
-          resolvedAt: now,
-        },
-      });
+    });
+  }
+
+  private async releasePendingReschedule(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    eventId: string,
+  ): Promise<void> {
+    const pending = await tx.eventReschedule.findFirst({
+      where: {
+        tenantId,
+        originalEventId: eventId,
+        status: EventRescheduleStatus.PENDING,
+      },
+      select: { id: true, reservationEventId: true },
+    });
+    if (!pending) return;
+    await tx.event.updateMany({
+      where: {
+        id: pending.reservationEventId,
+        tenantId,
+        status: 'reserved',
+      },
+      data: {
+        status: 'cancelled',
+        reservedUntil: null,
+        version: { increment: 1 },
+      },
+    });
+    await tx.eventReschedule.updateMany({
+      where: {
+        id: pending.id,
+        tenantId,
+        status: EventRescheduleStatus.PENDING,
+      },
+      data: {
+        status: EventRescheduleStatus.CONFLICT,
+        completedAt: new Date(),
+      },
     });
   }
 
@@ -306,9 +449,16 @@ const candidateSelect = {
   id: true,
   tenantId: true,
   professionalId: true,
+  contactId: true,
   startsAt: true,
   endsAt: true,
   calendarEventId: true,
   calendarSyncVersion: true,
+  calendarSyncedVersion: true,
   version: true,
+  metadata: true,
 } as const;
+
+function patientNoticeFingerprint(...parts: string[]): string {
+  return createHash('sha256').update(parts.join('|'), 'utf8').digest('hex');
+}

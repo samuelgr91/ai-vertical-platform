@@ -390,6 +390,38 @@ async def list_my_appointments_node(state: AgentState) -> dict:
         if ev.get("startsAt") and ev["startsAt"] >= now_iso
         and (ev.get("status") or "").lower() not in ("cancelled", "cancelado")
     ]
+    manual_notices: list[dict] = []
+    for ev in events:
+        structured = ev.get("calendarNotices") or []
+        for notice in structured:
+            manual_notices.append(
+                {
+                    **notice,
+                    "eventId": ev.get("id"),
+                    "professionalName": ev.get("professionalName"),
+                    "startsAt": notice.get("previousStartsAt") or ev.get("startsAt"),
+                    "newStartsAt": notice.get("newStartsAt"),
+                }
+            )
+        # Backward compatibility for cancellations recorded before the
+        # structured notice table existed.
+        if (
+            not structured
+            and (ev.get("status") or "").lower() in ("cancelled", "cancelado")
+            and ev.get("cancellationSource") == "google_manual"
+        ):
+            manual_notices.append(
+                {
+                    "type": "MANUAL_CANCELLATION",
+                    "eventId": ev.get("id"),
+                    "professionalName": ev.get("professionalName"),
+                    "startsAt": ev.get("startsAt"),
+                    "reasonCode": "GOOGLE_MANUAL_DELETE_REASON_UNKNOWN",
+                }
+            )
+    manual_notices.sort(
+        key=lambda notice: notice.get("occurredAt") or "", reverse=True
+    )
     # Point 2 (Stage 4b): if a prior turn already narrowed the choice via
     # select_option, continue_flow injected target_event_id. Filter down so
     # the propose_* nodes treat this as a single-appt (unambiguous) case.
@@ -400,6 +432,7 @@ async def list_my_appointments_node(state: AgentState) -> dict:
             upcoming = narrowed
     return {
         "my_appointments": upcoming,
+        "calendar_notices": manual_notices[:5],
         "trace": _trace(state, "list_my_appointments"),
         "tool_calls": _log_tool(state, "list_my_appointments", {"count": len(upcoming)}),
     }
@@ -647,7 +680,10 @@ async def render_availability_node(state: AgentState) -> dict:
 
 async def render_my_appointments_node(state: AgentState) -> dict:
     return {
-        "reply": R.my_appointments(state.get("my_appointments", [])),
+        "reply": R.my_appointments(
+            state.get("my_appointments", []),
+            state.get("calendar_notices", []),
+        ),
         "trace": _trace(state, "render:my_appointments"),
     }
 

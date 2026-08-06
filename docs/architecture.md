@@ -1,8 +1,10 @@
 # Arquitetura atual
 
-Esta página descreve o repositório real no fim do Ponto 14. O PostgreSQL é a
-fonte de verdade; Redis coordena locks, ordenação e jobs, mas não substitui a
-consistência transacional.
+Esta página descreve o repositório real no fim do Ponto 14 e a evolução de
+agenda posterior. PostgreSQL é a fonte de verdade do domínio conversacional,
+auditoria e recuperação; numa agenda conectada, Google é a fonte operacional
+de compromissos confirmados e ocupação. Redis coordena locks, ordenação e jobs,
+mas não substitui a consistência transacional.
 
 ```mermaid
 flowchart LR
@@ -16,7 +18,9 @@ flowchart LR
   Worker -->|"HTTP autenticado + request_id"| AI["AI Service · FastAPI / LangGraph"]
   AI -->|"CAS + idempotência"| API
   AI --> OpenAI["OpenAI"]
-  Worker -->|"outbox idempotente"| Google["Google Calendar"]
+  API -->|"mutações síncronas verificadas"| Google["Google Calendar"]
+  Google -->|"watch + syncToken"| Worker
+  Worker -->|"sync, compensação e outbox legado"| Google
   Worker -->|"ledger de entrega"| Meta
   API --> Metrics["Prometheus / Grafana"]
   Worker --> Metrics
@@ -29,7 +33,7 @@ flowchart LR
 | ---------- | ------------------------- | ----------------------------------------------------------------- |
 | Web        | `apps/web`                | UI de operação; não contém regra crítica nem chama IA diretamente |
 | Core API   | `apps/api/src/main.ts`    | HTTP, autenticação, domínio, Prisma, produtor BullMQ              |
-| Worker     | `apps/api/src/worker.ts`  | consumidor BullMQ, recuperação, outbox Calendar e expirações      |
+| Worker     | `apps/api/src/worker.ts`  | consumidor BullMQ, sync Google, compensações e expirações         |
 | AI Service | `apps/ai-service/main.py` | política segura, classificador tipado, LangGraph e RAG            |
 
 O worker usa o mesmo projeto NestJS da API, mas é um processo e um módulo de
@@ -51,10 +55,14 @@ bootstrap diferentes. Réplicas HTTP não registram consumidores por acidente.
 
 ## Consistência de agenda
 
-Eventos e ocupação de horários pertencem ao PostgreSQL. O Google Calendar é um
-espelho convergente alimentado por outbox transacional. O reagendamento mantém
-a consulta original enquanto reserva o novo horário e só troca ambos numa
-transação de confirmação.
+Quando uma agenda está conectada, o Google Calendar é a fonte operacional de
+verdade para compromissos confirmados e bloqueios. PostgreSQL preserva estado
+de domínio, auditoria, pré-reservas e referências de compensação; Redis e um
+advisory lock PostgreSQL coordenam concorrência. Escritas são feitas e
+verificadas no Google antes do sucesso local. `events.watch` + `syncToken`
+trazem movimentos, exclusões e eventos pessoais para o sistema, com polling de
+60 segundos como fallback. O reagendamento mantém a consulta original enquanto
+reserva o novo horário e compensa o Google se a transação local falhar.
 
 ## Isolamento
 

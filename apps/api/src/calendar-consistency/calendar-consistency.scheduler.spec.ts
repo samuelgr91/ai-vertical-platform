@@ -15,6 +15,15 @@ describe('CalendarConsistencyScheduler', () => {
   const config = {
     get: jest.fn((_name: string, fallback: string) => fallback),
   };
+  const buildScheduler = (outbox: unknown, reconciliation: unknown) =>
+    new CalendarConsistencyScheduler(
+      outbox as never,
+      reconciliation as never,
+      { syncBatch: jest.fn().mockResolvedValue(0) } as never,
+      { renewDue: jest.fn().mockResolvedValue(0) } as never,
+      { recoverPendingCompensations: jest.fn().mockResolvedValue(0) } as never,
+      config as never,
+    );
 
   afterEach(() => {
     jest.useRealTimers();
@@ -27,11 +36,7 @@ describe('CalendarConsistencyScheduler', () => {
       drainOnce: jest.fn().mockReturnValue(activePass.promise),
     };
     const reconciliation = { reconcileBatch: jest.fn() };
-    const scheduler = new CalendarConsistencyScheduler(
-      outbox as never,
-      reconciliation as never,
-      config as never,
-    );
+    const scheduler = buildScheduler(outbox, reconciliation);
 
     const first = scheduler.runOutbox();
     await Promise.resolve();
@@ -52,11 +57,9 @@ describe('CalendarConsistencyScheduler', () => {
         .mockRejectedValueOnce(new Error('database unavailable'))
         .mockResolvedValueOnce(0),
     };
-    const scheduler = new CalendarConsistencyScheduler(
-      outbox as never,
-      { reconcileBatch: jest.fn() } as never,
-      config as never,
-    );
+    const scheduler = buildScheduler(outbox, {
+      reconcileBatch: jest.fn(),
+    });
 
     await scheduler.runOutbox();
     await scheduler.runOutbox();
@@ -68,19 +71,15 @@ describe('CalendarConsistencyScheduler', () => {
     jest.useFakeTimers();
     const outbox = { drainOnce: jest.fn().mockResolvedValue(0) };
     const reconciliation = { reconcileBatch: jest.fn().mockResolvedValue(0) };
-    const scheduler = new CalendarConsistencyScheduler(
-      outbox as never,
-      reconciliation as never,
-      config as never,
-    );
+    const scheduler = buildScheduler(outbox, reconciliation);
 
     scheduler.onApplicationBootstrap();
     await Promise.resolve();
 
     expect(outbox.drainOnce).toHaveBeenCalledTimes(1);
-    expect(jest.getTimerCount()).toBe(2);
+    expect(jest.getTimerCount()).toBe(4);
 
-    scheduler.onModuleDestroy();
+    await scheduler.onModuleDestroy();
     expect(jest.getTimerCount()).toBe(0);
   });
 });

@@ -87,7 +87,7 @@ Notable spec files:
 
 ## Key design decisions
 
-- **TTL pre-reservation** — `Event.status = 'reserved'` rows expire after N minutes. A partial unique index on `(professional_id, starts_at) WHERE status='reserved' OR status='scheduled'` enforces no double-booking under concurrency.
+- **TTL pre-reservation** — `Event.status = 'reserved'` rows expire after N minutes. Interval overlap is serialized by a Redis per-calendar/day lock and a PostgreSQL advisory transaction lock; internal-only schedules retain a partial uniqueness safety net.
 - **Tenant scoping** — every Prisma query passes `tenantId`; never trust the JWT alone for cross-tenant operations.
-- **GCal as source of truth for confirmed events** — once an Event is `scheduled` and mirrored to Google Calendar, GCal wins on conflicts. We reconcile orphans (events in GCal but not in our DB) periodically.
+- **GCal as source of truth for connected schedules** — a confirmation succeeds only after a live availability read, synchronous provider write, exact read-back and PostgreSQL commit. Push/incremental sync imports manual moves, manual deletion and personal busy blocks. Private external titles are redacted.
 - **Calendar disconnect** — when a refresh token fails permanently, we stamp `professional.metadata.googleCalendar.disconnectedAt`. The agent checks this before offering availability for that professional.

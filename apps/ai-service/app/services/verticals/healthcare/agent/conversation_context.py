@@ -398,6 +398,17 @@ _UNVERIFIED_BENEFIT_RE = re.compile(
     r"\b(?:desconto|promo[cç][aã]o|cortesia|benef[ií]cio\s+corporativo)\b",
     re.IGNORECASE,
 )
+_EXPLICIT_APPOINTMENT_CANCELLATION_RE = re.compile(
+    r"^(?:por\s+favor\s+)?"
+    r"(?:(?:eu\s+)?(?:quero|preciso)\s+|gostaria\s+de\s+|"
+    r"(?:voce\s+)?(?:pode|poderia)\s+)?"
+    r"(?:cancelar|cancele|cancela|desmarcar|desmarque|desmarca)\b"
+    r".*\b(?:minha\s+)?(?:consulta|agendamento|horario)\b"
+)
+_NEGATED_APPOINTMENT_CANCELLATION_RE = re.compile(
+    r"\bnao\s+(?:quero\s+|preciso\s+|pode\s+|va\s+)?"
+    r"(?:cancelar|cancele|cancela|desmarcar|desmarque|desmarca)\b"
+)
 _FLOW_HOME_INTENT = {
     "SCHEDULE": "schedule",
     "CANCEL": "cancel",
@@ -434,6 +445,23 @@ def reconcile_interpretation(
     # unrelated list that appears to answer "yes".
     if _UNVERIFIED_BENEFIT_RE.search(message):
         result.update(intent="clinic_info", confidence=1.0)
+
+    # An explicit command about the patient's own appointment is an
+    # administrative mutation, never a listing request.  The narrow lexical
+    # floor prevents a model classification such as ``list_my_appointments``
+    # from delaying the confirmation flow by one turn.  Informational phrases
+    # (for example, "minha consulta foi cancelada?") do not match because they
+    # contain no action verb, and negated commands remain non-executable.
+    folded_message = _fold(message)
+    explicit_appointment_cancellation = bool(
+        _EXPLICIT_APPOINTMENT_CANCELLATION_RE.search(folded_message)
+    ) and not _NEGATED_APPOINTMENT_CANCELLATION_RE.search(folded_message)
+    if confirmation is None and explicit_appointment_cancellation:
+        result.update(
+            intent="cancel",
+            confidence=1.0,
+            affirmative=None,
+        )
 
     if confirmation is not None:
         result.update(

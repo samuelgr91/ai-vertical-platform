@@ -16,6 +16,7 @@ import { JwtPayload } from '../auth/strategies/jwt.strategy';
 import { safeErrorSummary } from '../common/security/safe-error';
 import { CalendarService } from './calendar.service';
 import { GoogleCalendarService } from './google-calendar.service';
+import { CalendarOAuthStateService } from './calendar-oauth-state.service';
 
 @ApiTags('Calendar')
 @Controller('calendar')
@@ -25,6 +26,7 @@ export class CalendarController {
   constructor(
     private readonly calendarService: CalendarService,
     private readonly googleCalendarService: GoogleCalendarService,
+    private readonly oauthStates: CalendarOAuthStateService,
     private readonly config: ConfigService,
   ) {}
 
@@ -34,28 +36,25 @@ export class CalendarController {
 
   // ── Tenant-level OAuth ────────────────────────────────────────────────────
 
-  @Public()
-  @Get('google/connect')
-  googleConnect(@Query('tenantId') tenantId: string, @Res() res: Response) {
-    const url = this.googleCalendarService.getAuthUrl({ tenantId });
-    res.redirect(url);
+  @Get('google/connect-url')
+  async googleConnect(@CurrentUser() user: JwtPayload) {
+    const state = await this.oauthStates.create({ tenantId: user.tenantId });
+    return { url: this.googleCalendarService.getAuthUrl(state) };
   }
 
   // ── Professional-level OAuth ──────────────────────────────────────────────
 
   /** Start OAuth for a specific professional (allows different Google accounts per doctor) */
-  @Public()
-  @Get('google/connect/professional/:professionalId')
-  googleConnectProfessional(
-    @Query('tenantId') tenantId: string,
+  @Get('google/connect-url/professional/:professionalId')
+  async googleConnectProfessional(
+    @CurrentUser() user: JwtPayload,
     @Param('professionalId') professionalId: string,
-    @Res() res: Response,
   ) {
-    const url = this.googleCalendarService.getAuthUrl({
-      tenantId,
+    const state = await this.oauthStates.create({
+      tenantId: user.tenantId,
       professionalId,
     });
-    res.redirect(url);
+    return { url: this.googleCalendarService.getAuthUrl(state) };
   }
 
   // ── Shared OAuth callback ─────────────────────────────────────────────────
@@ -68,13 +67,14 @@ export class CalendarController {
     @Res() res: Response,
   ) {
     try {
-      const state = this.googleCalendarService.parseState(stateRaw);
+      const state = await this.oauthStates.validate(stateRaw);
       const tokens = await this.googleCalendarService.exchangeCode(code);
       const email = await this.googleCalendarService.getConnectedEmail(
         tokens.accessToken,
         tokens.refreshToken,
       );
 
+      await this.oauthStates.consume(stateRaw);
       if (state.professionalId) {
         await this.calendarService.saveGoogleTokensForProfessional(
           state.professionalId,
@@ -86,6 +86,7 @@ export class CalendarController {
       } else {
         await this.calendarService.saveGoogleTokens(state.tenantId, {
           ...tokens,
+          email,
         });
         res.redirect(
           `${this.frontendUrl}/settings/tenant?calendarConnected=true`,
@@ -144,14 +145,24 @@ export class CalendarController {
 
   /** Status de conexão Google do profissional */
   @Get('google/professional/:professionalId/status')
-  async professionalStatus(@Param('professionalId') professionalId: string) {
-    return this.calendarService.getProfessionalCalendarStatus(professionalId);
+  async professionalStatus(
+    @CurrentUser() user: JwtPayload,
+    @Param('professionalId') professionalId: string,
+  ) {
+    return this.calendarService.getProfessionalCalendarStatus(
+      user.tenantId,
+      professionalId,
+    );
   }
 
   /** Lista calendários disponíveis na conta Google do profissional */
   @Get('google/professional/:professionalId/calendars')
-  async professionalCalendars(@Param('professionalId') professionalId: string) {
+  async professionalCalendars(
+    @CurrentUser() user: JwtPayload,
+    @Param('professionalId') professionalId: string,
+  ) {
     return this.calendarService.listGoogleCalendarsForProfessional(
+      user.tenantId,
       professionalId,
     );
   }
@@ -159,11 +170,13 @@ export class CalendarController {
   /** Seleciona o calendário ativo do profissional */
   @Get('google/professional/:professionalId/select')
   async selectProfessionalCalendar(
+    @CurrentUser() user: JwtPayload,
     @Param('professionalId') professionalId: string,
     @Query('calendarId') calendarId: string,
     @Query('calendarName') calendarName: string,
   ) {
     await this.calendarService.setGoogleCalendarForProfessional(
+      user.tenantId,
       professionalId,
       calendarId,
       calendarName,
@@ -174,9 +187,13 @@ export class CalendarController {
   /** Desconecta Google Calendar do profissional */
   @Delete('google/professional/:professionalId/disconnect')
   async disconnectProfessional(
+    @CurrentUser() user: JwtPayload,
     @Param('professionalId') professionalId: string,
   ) {
-    await this.calendarService.disconnectProfessionalGoogle(professionalId);
+    await this.calendarService.disconnectProfessionalGoogle(
+      user.tenantId,
+      professionalId,
+    );
     return { ok: true };
   }
 }

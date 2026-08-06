@@ -177,6 +177,16 @@ function IncidentPanel({ overview }: { overview: OperationsOverview }) {
       icon: CalendarSync,
     },
     {
+      label: "Agendas Google desatualizadas",
+      value: overview.incidents.staleGoogleConnections,
+      icon: Clock3,
+    },
+    {
+      label: "Compensações Google pendentes",
+      value: overview.incidents.pendingCalendarCompensations,
+      icon: ListRestart,
+    },
+    {
       label: "Reagendamentos expirados",
       value: overview.incidents.expiredPendingReschedules,
       icon: Clock3,
@@ -401,7 +411,72 @@ function OperationsPage() {
             <IncidentPanel overview={overview.data} />
           </div>
 
-          <div className="grid gap-4 lg:grid-cols-4">
+          <Card className="rounded-xl border-border/60">
+            <CardHeader className="pb-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <CardTitle className="flex items-center gap-2 text-sm">
+                    <CalendarSync className="h-4 w-4" />
+                    Google Calendar — fonte operacional de verdade
+                  </CardTitle>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    Meta de propagação:{" "}
+                    {overview.data.calendar.googleAuthority.targetLatencyMs / 1000}s; consulta de
+                    segurança: {overview.data.calendar.googleAuthority.fallbackPollMs / 1000}s.
+                  </p>
+                </div>
+                <StatusBadge
+                  label={
+                    overview.data.calendar.googleAuthority.connections.stale === 0
+                      ? "Sincronização saudável"
+                      : `${overview.data.calendar.googleAuthority.connections.stale} agenda(s) atrasada(s)`
+                  }
+                  tone={
+                    overview.data.calendar.googleAuthority.connections.stale === 0
+                      ? "success"
+                      : "danger"
+                  }
+                />
+              </div>
+            </CardHeader>
+            <CardContent className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+              <MetricCard
+                label="Agendas conectadas"
+                value={overview.data.calendar.googleAuthority.connections.total}
+                icon={CalendarSync}
+                hint={`${overview.data.calendar.googleAuthority.connections.activeWatchChannels} push channel(is) ativo(s)`}
+              />
+              <MetricCard
+                label="Maior atraso observado"
+                value={formatNumber(
+                  overview.data.calendar.googleAuthority.connections.maxObservedLagMs,
+                  " ms",
+                )}
+                icon={Timer}
+                hint="Desde o último sync confirmado"
+              />
+              <MetricCard
+                label="Bloqueios pessoais"
+                value={overview.data.calendar.googleAuthority.externalBusyBlocks}
+                icon={Clock3}
+                hint="Somente blocos futuros e ocupados"
+              />
+              <MetricCard
+                label="Mutações Google"
+                value={overview.data.calendar.googleAuthority.mutations.total}
+                icon={Workflow}
+                hint="No período selecionado"
+              />
+              <MetricCard
+                label="Alterações manuais"
+                value={overview.data.calendar.googleAuthority.patientNotices.total}
+                icon={AlertTriangle}
+                hint="Avisos preservados para o paciente"
+              />
+            </CardContent>
+          </Card>
+
+          <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
             <Card className="rounded-xl border-border/60">
               <CardHeader>
                 <CardTitle className="text-sm">Mensagens</CardTitle>
@@ -432,6 +507,22 @@ function OperationsPage() {
               </CardHeader>
               <CardContent>
                 <StatusRows values={overview.data.reschedules.byStatus} />
+              </CardContent>
+            </Card>
+            <Card className="rounded-xl border-border/60">
+              <CardHeader>
+                <CardTitle className="text-sm">Mutações Google</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <StatusRows values={overview.data.calendar.googleAuthority.mutations.byStatus} />
+              </CardContent>
+            </Card>
+            <Card className="rounded-xl border-border/60">
+              <CardHeader>
+                <CardTitle className="text-sm">Alterações manuais</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <StatusRows values={overview.data.calendar.googleAuthority.patientNotices.byType} />
               </CardContent>
             </Card>
           </div>

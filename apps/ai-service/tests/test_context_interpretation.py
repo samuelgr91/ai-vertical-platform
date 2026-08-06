@@ -181,6 +181,48 @@ def test_confirmation_without_pending_action_is_never_executable():
     assert result["affirmative"] is None
 
 
+def test_explicit_appointment_cancellation_cannot_be_downgraded_to_listing():
+    for message in (
+        "Cancele minha consulta",
+        "Quero cancelar minha consulta",
+        "Cancelar consulta",
+        "Desmarcar minha consulta",
+    ):
+        result = reconcile_interpretation(
+            _extracted(intent="list_my_appointments", confidence=0.92),
+            message=message,
+            flow=None,
+            step=None,
+            flow_context=None,
+            pending_action=None,
+            history=[],
+        )
+
+        assert result["intent"] == "cancel"
+        assert result["confidence"] == 1.0
+        assert result["dialogue_act"] == "new_intent"
+
+
+def test_informational_or_negated_cancellation_is_not_made_executable():
+    for message in (
+        "Minha consulta foi cancelada?",
+        "Não quero cancelar minha consulta",
+        "Não cancele minha consulta",
+    ):
+        result = reconcile_interpretation(
+            _extracted(intent="list_my_appointments", confidence=0.92),
+            message=message,
+            flow=None,
+            step=None,
+            flow_context=None,
+            pending_action=None,
+            history=[],
+        )
+
+        assert result["intent"] == "list_my_appointments"
+        assert result["dialogue_act"] == "new_intent"
+
+
 def test_option_ordinals_are_code_owned_and_weekdays_are_not_options():
     assert extract_option_number("opção 3") == 3
     assert extract_option_number("o segundo") == 2

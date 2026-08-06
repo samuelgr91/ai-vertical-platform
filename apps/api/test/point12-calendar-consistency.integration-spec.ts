@@ -19,9 +19,16 @@ import { PrismaClient } from '../src/generated/prisma/client';
 import { CalendarConflictService } from '../src/calendar-consistency/calendar-conflict.service';
 import { CalendarOutboxProcessor } from '../src/calendar-consistency/calendar-outbox.processor';
 import { CalendarReconciliationService } from '../src/calendar-consistency/calendar-reconciliation.service';
-import { deterministicGoogleEventId } from '../src/calendar-consistency/calendar-consistency.helpers';
+import {
+  calendarCommandKey,
+  deterministicGoogleEventId,
+} from '../src/calendar-consistency/calendar-consistency.helpers';
+import { CalendarAuthorityService } from '../src/calendar/calendar-authority.service';
+import { CalendarMutationService } from '../src/calendar/calendar-mutation.service';
+import type { CalendarScheduleLockService } from '../src/calendar/calendar-schedule-lock.service';
 import type { CalendarService } from '../src/calendar/calendar.service';
 import { GoogleCalendarSyncError } from '../src/calendar/calendar.service';
+import type { GoogleCalendarSyncService } from '../src/calendar-consistency/google-calendar-sync.service';
 import { EventsService } from '../src/events/events.service';
 import type { PrismaService } from '../src/prisma/prisma.service';
 
@@ -52,6 +59,7 @@ function makeConfig(): ConfigService {
 interface RemoteEvent {
   id: string;
   startsAt: string;
+  endsAt: string;
   status: string;
   title: string;
   htmlLink: string;
@@ -98,6 +106,7 @@ class DeterministicCalendarDouble {
       id: input.externalId,
       title: input.title,
       startsAt: input.startsAt,
+      endsAt: new Date(Date.parse(input.startsAt) + 30 * 60_000).toISOString(),
       status: 'confirmed',
       htmlLink: `https://calendar.test/${input.externalId}`,
     };
@@ -118,7 +127,14 @@ class DeterministicCalendarDouble {
     this.remote.set(eventId, {
       ...existing,
       ...(patch.title ? { title: patch.title } : {}),
-      ...(patch.startsAt ? { startsAt: patch.startsAt } : {}),
+      ...(patch.startsAt
+        ? {
+            startsAt: patch.startsAt,
+            endsAt: new Date(
+              Date.parse(patch.startsAt) + 30 * 60_000,
+            ).toISOString(),
+          }
+        : {}),
     });
   }
 
@@ -130,10 +146,16 @@ class DeterministicCalendarDouble {
   async getGoogleEvent(
     tenantId: string,
     eventId: string,
-  ): Promise<{ startsAt: string; status: string } | null> {
+  ): Promise<{ startsAt: string; endsAt: string; status: string } | null> {
     this.getCalls.push({ tenantId, eventId });
     const event = this.remote.get(eventId);
-    return event ? { startsAt: event.startsAt, status: event.status } : null;
+    return event
+      ? {
+          startsAt: event.startsAt,
+          endsAt: event.endsAt,
+          status: event.status,
+        }
+      : null;
   }
 
   async getAvailableSlotsFor(): Promise<string[]> {
@@ -147,17 +169,37 @@ function buildServices(
 ) {
   const prisma = client as unknown as PrismaService;
   const conflicts = new CalendarConflictService(prisma);
+  const scheduleLocks = {
+    withLock: async <T>(_input: unknown, work: () => Promise<T>): Promise<T> =>
+      work(),
+  } as unknown as CalendarScheduleLockService;
+  const authority = new CalendarAuthorityService(
+    prisma,
+    calendar as unknown as CalendarService,
+    scheduleLocks,
+  );
+  const mutations = new CalendarMutationService(
+    prisma,
+    calendar as unknown as CalendarService,
+    authority,
+  );
   const reconciliation = new CalendarReconciliationService(
     prisma,
     calendar as unknown as CalendarService,
     conflicts,
+    authority,
     makeConfig(),
   );
   return {
     events: new EventsService(
       prisma,
       calendar as unknown as CalendarService,
+      authority,
+      mutations,
       reconciliation,
+      {
+        syncOwnerNow: () => Promise.resolve(),
+      } as unknown as GoogleCalendarSyncService,
     ),
     outbox: new CalendarOutboxProcessor(
       prisma,
@@ -225,18 +267,47 @@ describe('Point 12 — real PostgreSQL Calendar outbox and reconciliation', () =
     await clientA.tenant.deleteMany({ where: { id: tenantId } });
   });
 
-  async function createScheduled(startsAt = SLOT_A) {
-    return servicesA.events.create(tenantId, {
-      title: 'Consulta Point 12',
-      startsAt,
-      endsAt: new Date(Date.parse(startsAt) + 30 * 60_000).toISOString(),
-      contactId,
-      professionalId,
+  async function createLegacyOutboxScheduled(
+    startsAt = SLOT_A,
+    failBeforeOutboxInsert = false,
+  ) {
+    return clientA.$transaction(async (tx) => {
+      const created = await tx.event.create({
+        data: {
+          tenantId,
+          title: 'Consulta Point 12',
+          type: 'consulta',
+          startsAt: new Date(startsAt),
+          endsAt: new Date(Date.parse(startsAt) + 30 * 60_000),
+          contactId,
+          professionalId,
+          status: 'scheduled',
+          calendarSyncStatus: CalendarSyncStatus.PENDING,
+          calendarSyncVersion: 1,
+        },
+      });
+      if (failBeforeOutboxInsert) {
+        throw new Error('simulated outbox insert failure');
+      }
+      await tx.calendarOutboxCommand.create({
+        data: {
+          tenantId,
+          eventId: created.id,
+          operation: CalendarCommandOperation.CREATE,
+          aggregateVersion: 1,
+          idempotencyKey: calendarCommandKey(
+            created.id,
+            1,
+            CalendarCommandOperation.CREATE,
+          ),
+        },
+      });
+      return created;
     });
   }
 
   it('commits domain row + outbox atomically and survives a worker restart', async () => {
-    const created = await createScheduled();
+    const created = await createLegacyOutboxScheduled();
     const before = await clientA.event.findUniqueOrThrow({
       where: { id: created.id },
     });
@@ -275,38 +346,13 @@ describe('Point 12 — real PostgreSQL Calendar outbox and reconciliation', () =
   });
 
   it('rolls back the domain mutation when the outbox insert fails', async () => {
-    const failingPrisma = {
-      professional: clientA.professional,
-      event: clientA.event,
-      $transaction: (callback: (tx: unknown) => unknown) =>
-        clientA.$transaction((tx) =>
-          callback({
-            event: tx.event,
-            calendarOutboxCommand: {
-              create: () =>
-                Promise.reject(new Error('simulated outbox insert failure')),
-            },
-          }),
-        ),
-    };
-    const service = new EventsService(
-      failingPrisma as unknown as PrismaService,
-      calendar as unknown as CalendarService,
-      servicesA.reconciliation,
+    await expect(createLegacyOutboxScheduled(SLOT_C, true)).rejects.toThrow(
+      'simulated outbox insert failure',
     );
-
-    await expect(
-      service.create(tenantId, {
-        title: 'Must roll back',
-        startsAt: SLOT_C,
-        contactId,
-        professionalId,
-      }),
-    ).rejects.toThrow('simulated outbox insert failure');
 
     expect(
       await clientA.event.count({
-        where: { tenantId, title: 'Must roll back' },
+        where: { tenantId, startsAt: new Date(SLOT_C) },
       }),
     ).toBe(0);
     expect(
@@ -315,7 +361,7 @@ describe('Point 12 — real PostgreSQL Calendar outbox and reconciliation', () =
   });
 
   it('recovers a crash before the external call from the expired PostgreSQL lease', async () => {
-    const created = await createScheduled();
+    const created = await createLegacyOutboxScheduled();
     const claimed = await servicesA.outbox.claimNext(
       'dead-worker-before-call',
       tenantId,
@@ -337,7 +383,7 @@ describe('Point 12 — real PostgreSQL Calendar outbox and reconciliation', () =
   });
 
   it('recovers a crash after the external call without creating a duplicate', async () => {
-    const created = await createScheduled();
+    const created = await createLegacyOutboxScheduled();
     const claimed = await servicesA.outbox.claimNext(
       'dead-worker-after-call',
       tenantId,
@@ -347,6 +393,7 @@ describe('Point 12 — real PostgreSQL Calendar outbox and reconciliation', () =
       id: externalId,
       title: 'Consulta Point 12',
       startsAt: SLOT_A,
+      endsAt: new Date(Date.parse(SLOT_A) + 30 * 60_000).toISOString(),
       status: 'confirmed',
       htmlLink: `https://calendar.test/${externalId}`,
     });
@@ -366,7 +413,7 @@ describe('Point 12 — real PostgreSQL Calendar outbox and reconciliation', () =
   });
 
   it('allows exactly one of two worker instances to apply the same command', async () => {
-    const created = await createScheduled();
+    const created = await createLegacyOutboxScheduled();
     const results = await Promise.all([
       servicesA.outbox.drainOnce(tenantId),
       servicesB.outbox.drainOnce(tenantId),
@@ -384,10 +431,31 @@ describe('Point 12 — real PostgreSQL Calendar outbox and reconciliation', () =
   });
 
   it('processes generations in order when UPDATE is committed before CREATE runs', async () => {
-    const created = await createScheduled();
-    await servicesA.events.update(tenantId, created.id, {
-      startsAt: SLOT_B,
-      endsAt: new Date(Date.parse(SLOT_B) + 30 * 60_000).toISOString(),
+    const created = await createLegacyOutboxScheduled();
+    await clientA.$transaction(async (tx) => {
+      await tx.event.update({
+        where: { id: created.id },
+        data: {
+          startsAt: new Date(SLOT_B),
+          endsAt: new Date(Date.parse(SLOT_B) + 30 * 60_000),
+          version: { increment: 1 },
+          calendarSyncStatus: CalendarSyncStatus.PENDING,
+          calendarSyncVersion: 2,
+        },
+      });
+      await tx.calendarOutboxCommand.create({
+        data: {
+          tenantId,
+          eventId: created.id,
+          operation: CalendarCommandOperation.UPDATE,
+          aggregateVersion: 2,
+          idempotencyKey: calendarCommandKey(
+            created.id,
+            2,
+            CalendarCommandOperation.UPDATE,
+          ),
+        },
+      });
     });
     const before = await clientA.calendarOutboxCommand.findMany({
       where: { tenantId, eventId: created.id },
@@ -420,36 +488,39 @@ describe('Point 12 — real PostgreSQL Calendar outbox and reconciliation', () =
     });
   });
 
-  it('uses the same outbox contract for reservation confirmation and cancellation', async () => {
-    const reserved = await servicesA.events.reserve(tenantId, {
-      title: 'Reserva Point 12',
-      startsAt: SLOT_A,
-      contactId,
-      professionalId,
-    });
-    expect(
-      await clientA.calendarOutboxCommand.count({
-        where: { tenantId, eventId: reserved.id },
-      }),
-    ).toBe(0);
-
-    const confirmed = await servicesA.events.confirmReservation(
-      tenantId,
-      reserved.id,
-    );
-    expect(confirmed).toMatchObject({
-      status: 'scheduled',
-      calendarSyncStatus: CalendarSyncStatus.PENDING,
-      calendarSyncVersion: 1,
-    });
+  it('replays the legacy outbox create/delete contract exactly once', async () => {
+    const created = await createLegacyOutboxScheduled();
     await servicesA.outbox.drainOnce(tenantId);
-    expect(calendar.remote.has(deterministicGoogleEventId(reserved.id))).toBe(
+    expect(calendar.remote.has(deterministicGoogleEventId(created.id))).toBe(
       true,
     );
 
-    await servicesA.events.remove(tenantId, reserved.id);
+    await clientA.$transaction(async (tx) => {
+      await tx.event.update({
+        where: { id: created.id },
+        data: {
+          status: 'cancelled',
+          version: { increment: 1 },
+          calendarSyncStatus: CalendarSyncStatus.PENDING,
+          calendarSyncVersion: 2,
+        },
+      });
+      await tx.calendarOutboxCommand.create({
+        data: {
+          tenantId,
+          eventId: created.id,
+          operation: CalendarCommandOperation.DELETE,
+          aggregateVersion: 2,
+          idempotencyKey: calendarCommandKey(
+            created.id,
+            2,
+            CalendarCommandOperation.DELETE,
+          ),
+        },
+      });
+    });
     const pendingDelete = await clientA.event.findUniqueOrThrow({
-      where: { id: reserved.id },
+      where: { id: created.id },
     });
     expect(pendingDelete).toMatchObject({
       status: 'cancelled',
@@ -458,25 +529,21 @@ describe('Point 12 — real PostgreSQL Calendar outbox and reconciliation', () =
       calendarSyncedVersion: 1,
     });
     const commandCountBeforeReplay = await clientA.calendarOutboxCommand.count({
-      where: { tenantId, eventId: reserved.id },
+      where: { tenantId, eventId: created.id },
     });
-    await servicesB.events.remove(tenantId, reserved.id);
-    const afterReplay = await clientA.event.findUniqueOrThrow({
-      where: { id: reserved.id },
-    });
-    expect(afterReplay.calendarSyncVersion).toBe(2);
+    expect(await servicesB.outbox.drainOnce(tenantId)).toBe(1);
+    expect(await servicesB.outbox.drainOnce(tenantId)).toBe(0);
     expect(
       await clientA.calendarOutboxCommand.count({
-        where: { tenantId, eventId: reserved.id },
+        where: { tenantId, eventId: created.id },
       }),
     ).toBe(commandCountBeforeReplay);
 
-    await servicesB.outbox.drainOnce(tenantId);
-    expect(calendar.remote.has(deterministicGoogleEventId(reserved.id))).toBe(
+    expect(calendar.remote.has(deterministicGoogleEventId(created.id))).toBe(
       false,
     );
     const final = await clientA.event.findUniqueOrThrow({
-      where: { id: reserved.id },
+      where: { id: created.id },
     });
     expect(final).toMatchObject({
       status: 'cancelled',
@@ -488,7 +555,7 @@ describe('Point 12 — real PostgreSQL Calendar outbox and reconciliation', () =
   });
 
   it('coalesces legacy equivalent delete generations into one provider call', async () => {
-    const created = await createScheduled();
+    const created = await createLegacyOutboxScheduled();
     await servicesA.outbox.drainOnce(tenantId);
     const externalId = deterministicGoogleEventId(created.id);
     expect(calendar.remote.has(externalId)).toBe(true);
@@ -537,8 +604,8 @@ describe('Point 12 — real PostgreSQL Calendar outbox and reconciliation', () =
     });
   });
 
-  it('detects manual deletion, records conflict and never advertises the local slot', async () => {
-    const created = await createScheduled();
+  it('accepts manual deletion, cancels locally and records a patient-facing fact', async () => {
+    const created = await createLegacyOutboxScheduled();
     await servicesA.outbox.drainOnce(tenantId);
     calendar.remote.delete(deterministicGoogleEventId(created.id));
 
@@ -552,25 +619,37 @@ describe('Point 12 — real PostgreSQL Calendar outbox and reconciliation', () =
     const conflict = await clientA.calendarSyncConflict.findFirstOrThrow({
       where: { tenantId, eventId: created.id },
     });
-    expect(stored.status).toBe('scheduled');
-    expect(stored.calendarSyncStatus).toBe(CalendarSyncStatus.CONFLICT);
+    expect(stored.status).toBe('cancelled');
+    expect(stored.calendarSyncStatus).toBe(CalendarSyncStatus.SYNCED);
     expect(conflict).toMatchObject({
       type: CalendarConflictType.REMOTE_MISSING,
-      status: CalendarConflictStatus.OPEN,
+      status: CalendarConflictStatus.RESOLVED,
+    });
+    await expect(
+      clientA.calendarPatientNotice.findFirstOrThrow({
+        where: { tenantId, eventId: created.id },
+      }),
+    ).resolves.toMatchObject({
+      type: 'MANUAL_CANCELLATION',
+      reasonCode: 'GOOGLE_MANUAL_DELETE_REASON_UNKNOWN',
     });
     const slots = await servicesA.events.getAvailableSlots(
       tenantId,
       '2035-07-16',
       professionalId,
     );
-    expect(slots).not.toContain(SLOT_A);
+    expect(slots).toContain(SLOT_A);
   });
 
   it('converges a safe manual time move and retains an audited resolved record', async () => {
-    const created = await createScheduled();
+    const created = await createLegacyOutboxScheduled();
     await servicesA.outbox.drainOnce(tenantId);
     const externalId = deterministicGoogleEventId(created.id);
-    calendar.remote.get(externalId)!.startsAt = SLOT_C;
+    const movedRemote = calendar.remote.get(externalId)!;
+    movedRemote.startsAt = SLOT_C;
+    movedRemote.endsAt = new Date(
+      Date.parse(SLOT_C) + 30 * 60_000,
+    ).toISOString();
 
     await servicesB.reconciliation.reconcileTenantEvents(tenantId, [
       created.id,
@@ -596,24 +675,27 @@ describe('Point 12 — real PostgreSQL Calendar outbox and reconciliation', () =
   });
 
   it('records a manual move collision without freeing either PostgreSQL slot', async () => {
-    const first = await createScheduled(SLOT_A);
+    const first = await createLegacyOutboxScheduled(SLOT_A);
     await servicesA.outbox.drainOnce(tenantId);
-    const second = await createScheduled(SLOT_B);
+    const second = await createLegacyOutboxScheduled(SLOT_B);
     await servicesA.outbox.drainOnce(tenantId);
-    calendar.remote.get(deterministicGoogleEventId(first.id))!.startsAt =
-      SLOT_B;
+    const collidingRemote = calendar.remote.get(
+      deterministicGoogleEventId(first.id),
+    )!;
+    collidingRemote.startsAt = SLOT_B;
+    collidingRemote.endsAt = new Date(
+      Date.parse(SLOT_B) + 30 * 60_000,
+    ).toISOString();
 
     await servicesB.reconciliation.reconcileTenantEvents(tenantId, [first.id]);
 
-    const rows = await clientA.event.findMany({
-      where: { id: { in: [first.id, second.id] } },
-      orderBy: { startsAt: 'asc' },
-    });
-    expect(rows.map((row) => row.startsAt.toISOString())).toEqual([
-      SLOT_A,
-      SLOT_B,
+    const [moved, existing] = await Promise.all([
+      clientA.event.findUniqueOrThrow({ where: { id: first.id } }),
+      clientA.event.findUniqueOrThrow({ where: { id: second.id } }),
     ]);
-    expect(rows[0].calendarSyncStatus).toBe(CalendarSyncStatus.CONFLICT);
+    expect(moved.startsAt.toISOString()).toBe(SLOT_B);
+    expect(existing.startsAt.toISOString()).toBe(SLOT_B);
+    expect(moved.calendarSyncStatus).toBe(CalendarSyncStatus.CONFLICT);
     const conflict = await clientA.calendarSyncConflict.findFirstOrThrow({
       where: { tenantId, eventId: first.id },
     });
@@ -623,12 +705,12 @@ describe('Point 12 — real PostgreSQL Calendar outbox and reconciliation', () =
       '2035-07-16',
       professionalId,
     );
-    expect(slots).not.toContain(SLOT_A);
+    expect(slots).toContain(SLOT_A);
     expect(slots).not.toContain(SLOT_B);
   });
 
   it('keeps reconciliation tenant-scoped even when foreign ids are supplied', async () => {
-    const own = await createScheduled();
+    const own = await createLegacyOutboxScheduled();
     await servicesA.outbox.drainOnce(tenantId);
 
     const suffix = randomUUID().slice(0, 8);

@@ -19,6 +19,10 @@ export interface GoogleCalendarStatus {
   calendarName: string | null;
   connectedAt: string | null;
   connectedEmail: string | null;
+  syncStatus?: string | null;
+  lastSyncedAt?: string | null;
+  watchExpiresAt?: string | null;
+  syncHealthy?: boolean;
 }
 
 export interface TenantSettings {
@@ -63,14 +67,65 @@ const mockTenant: TenantSettings = {
 };
 
 const mockPacks: VerticalPack[] = [
-  { vertical: "healthcare", label: "Healthcare", description: "Recepção, agenda, pré-consulta, documentação clínica e follow-up.", agents: ["Recepção", "Pré-consulta", "Follow-up", "Compliance"], documentTypes: ["Anamnese", "Protocolo", "Termo", "Exame", "Orientação"], safetyRules: ["Não diagnosticar", "Não prescrever", "Não interpretar exame autonomamente", "Aprovação humana para resposta clínica"] },
-  { vertical: "legal", label: "Legal", description: "Triagem jurídica, contratos, prazos e andamentos.", agents: ["Triagem", "Contratos", "Prazos", "Compliance"], documentTypes: ["Procuração", "Petição", "Contrato", "Parecer"], safetyRules: ["Não garantir resultado", "Não inventar jurisprudência", "Exigir revisão de advogado"] },
-  { vertical: "accounting", label: "Accounting", description: "Obrigações, documentos fiscais e calendário tributário.", agents: ["Atendimento", "Obrigações", "Documentos"], documentTypes: ["Nota", "Guia", "Relatório"], safetyRules: ["Não emitir parecer fiscal sem revisão", "Não acessar dados sem permissão"] },
-  { vertical: "real_estate", label: "Real Estate", description: "Captação, visitas e documentação imobiliária.", agents: ["Atendimento", "Agenda de visitas", "Documentos"], documentTypes: ["Proposta", "Contrato", "Vistoria"], safetyRules: ["Não negociar valor sem aprovação", "Não comprometer disponibilidade sem confirmar"] },
-  { vertical: "education", label: "Education", description: "Matrículas, comunicação com alunos/responsáveis e materiais.", agents: ["Atendimento", "Matrículas", "Acadêmico"], documentTypes: ["Matrícula", "Boletim", "Comunicado"], safetyRules: ["Proteger dados de menores", "Não divulgar nota sem autorização"] },
+  {
+    vertical: "healthcare",
+    label: "Healthcare",
+    description: "Recepção, agenda, pré-consulta, documentação clínica e follow-up.",
+    agents: ["Recepção", "Pré-consulta", "Follow-up", "Compliance"],
+    documentTypes: ["Anamnese", "Protocolo", "Termo", "Exame", "Orientação"],
+    safetyRules: [
+      "Não diagnosticar",
+      "Não prescrever",
+      "Não interpretar exame autonomamente",
+      "Aprovação humana para resposta clínica",
+    ],
+  },
+  {
+    vertical: "legal",
+    label: "Legal",
+    description: "Triagem jurídica, contratos, prazos e andamentos.",
+    agents: ["Triagem", "Contratos", "Prazos", "Compliance"],
+    documentTypes: ["Procuração", "Petição", "Contrato", "Parecer"],
+    safetyRules: [
+      "Não garantir resultado",
+      "Não inventar jurisprudência",
+      "Exigir revisão de advogado",
+    ],
+  },
+  {
+    vertical: "accounting",
+    label: "Accounting",
+    description: "Obrigações, documentos fiscais e calendário tributário.",
+    agents: ["Atendimento", "Obrigações", "Documentos"],
+    documentTypes: ["Nota", "Guia", "Relatório"],
+    safetyRules: ["Não emitir parecer fiscal sem revisão", "Não acessar dados sem permissão"],
+  },
+  {
+    vertical: "real_estate",
+    label: "Real Estate",
+    description: "Captação, visitas e documentação imobiliária.",
+    agents: ["Atendimento", "Agenda de visitas", "Documentos"],
+    documentTypes: ["Proposta", "Contrato", "Vistoria"],
+    safetyRules: [
+      "Não negociar valor sem aprovação",
+      "Não comprometer disponibilidade sem confirmar",
+    ],
+  },
+  {
+    vertical: "education",
+    label: "Education",
+    description: "Matrículas, comunicação com alunos/responsáveis e materiais.",
+    agents: ["Atendimento", "Matrículas", "Acadêmico"],
+    documentTypes: ["Matrícula", "Boletim", "Comunicado"],
+    safetyRules: ["Proteger dados de menores", "Não divulgar nota sem autorização"],
+  },
 ];
 
 export const tenantService = {
+  async getGoogleConnectUrl(): Promise<string> {
+    const response = await apiFetch<{ url: string }>("/calendar/google/connect-url");
+    return response.url;
+  },
   async getSettings(): Promise<TenantSettings> {
     if (USE_MOCKS) return mockDelay({ ...mockTenant });
     return apiFetch<TenantSettings>("/tenant/settings");
@@ -96,7 +151,9 @@ export const tenantService = {
     return apiFetch("/calendar/google/calendars");
   },
   async selectGoogleCalendar(calendarId: string, calendarName: string): Promise<void> {
-    await apiFetch(`/calendar/google/select?calendarId=${encodeURIComponent(calendarId)}&calendarName=${encodeURIComponent(calendarName)}`);
+    await apiFetch(
+      `/calendar/google/select?calendarId=${encodeURIComponent(calendarId)}&calendarName=${encodeURIComponent(calendarName)}`,
+    );
   },
   async disconnectGoogle(): Promise<void> {
     await apiFetch("/calendar/google/disconnect", { method: "DELETE" });

@@ -47,3 +47,20 @@ cp apps/ai-service/.env.example apps/ai-service/.env
 Fill real values locally, start API and worker as separate processes, and use
 `pnpm verify:stack` to confirm readiness. Only the API process should fail
 startup when the Meta App Secret is absent.
+
+## Google Calendar runtime ownership
+
+- `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` and `GOOGLE_REDIRECT_URI` belong
+  to the Core API/worker environment and must come from the local secret file
+  or deployment secret manager.
+- `GOOGLE_CALENDAR_WEBHOOK_URL` is a public HTTPS URL ending in
+  `/calendar/google/notifications`; locally it may point to ngrok. It contains
+  no channel token.
+- OAuth access/refresh tokens remain tenant/professional scoped in PostgreSQL
+  metadata for backward compatibility. Connection, sync-token, watch-token
+  hash and lease metadata live in dedicated tables. Plain watch tokens are
+  never persisted or logged.
+- `GOOGLE_CALENDAR_SYNC_FALLBACK_MS=60000` is the fallback poll interval. The
+  operational propagation objective is 30 seconds when push is healthy; it is
+  not a provider SLA and does not replace the live availability check made at
+  booking time.

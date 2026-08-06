@@ -5,15 +5,14 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { CalendarService } from '../calendar/calendar.service';
-import { calendarCommandKey } from '../calendar-consistency/calendar-consistency.helpers';
+import { CalendarAuthorityService } from '../calendar/calendar-authority.service';
+import { CalendarMutationService } from '../calendar/calendar-mutation.service';
 import {
   ConversationLockLostError,
   IdempotencyKeyReusedError,
 } from '../conversations/agent-state.errors';
 import { Prisma } from '../generated/prisma/client';
 import {
-  CalendarCommandOperation,
   CalendarSyncStatus,
   EventMutationOperation,
   EventRescheduleStatus,
@@ -59,16 +58,19 @@ const BRT_DATE = new Intl.DateTimeFormat('en-CA', {
  * Point 13 transactional rescheduling.
  *
  * A replacement Event in `reserved` state owns the target slot while the
- * original appointment remains scheduled. Confirmation atomically cancels
- * that hold, moves the original Event with a version CAS, and persists the
- * Calendar outbox command. No Google call is made in this request.
+ * original appointment remains scheduled. Confirmation first applies and
+ * verifies the authoritative Google mutation, then atomically cancels the
+ * hold, moves the original Event with a version CAS, settles idempotency and
+ * commits the durable provider attempt. A failed local commit restores Google
+ * to the old time or preserves a compensation reference for the worker.
  */
 @Injectable()
 export class EventRescheduleService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly events: EventsService,
-    private readonly calendar: CalendarService,
+    private readonly calendarAuthority: CalendarAuthorityService,
+    private readonly calendarMutations: CalendarMutationService,
     private readonly locks: ConversationLockService,
     private readonly config: ConfigService,
   ) {}
@@ -157,159 +159,185 @@ export class EventRescheduleService {
       ? Math.max(1, Math.round(durationMs / 60_000))
       : undefined;
     const targetIso = target.toISOString();
-    const available = await this.events.getAvailableSlots(
-      tenantId,
-      this.brtDate(target),
-      original.professionalId,
-      durationMins,
-    );
-    if (
-      !available.some((slot) => new Date(slot).getTime() === target.getTime())
-    ) {
-      throw new RescheduleConflictError(
-        'RESCHEDULE_SLOT_UNAVAILABLE',
-        'O novo horário não está mais disponível.',
-      );
-    }
-
-    const expiresAt = new Date(Date.now() + this.reservationTtlMs());
-    try {
-      return await this.prisma.$transaction(
-        async (tx) => {
-          await tx.eventMutation.create({
-            data: {
-              tenantId,
-              eventId,
-              idempotencyKey: dto.idempotencyKey,
-              operation: EventMutationOperation.RESCHEDULE_RESERVE,
-              requestHash,
-              responseSnapshot: {},
-            },
-          });
-
-          const conversation = await tx.conversation.findFirst({
-            where: {
-              id: dto.conversationId,
-              tenantId,
-              contactId: original.contactId,
-            },
-            select: { id: true },
-          });
-          if (!conversation)
-            throw new NotFoundException('Consulta não encontrada');
-
-          const current = await tx.event.findFirst({
-            where: { id: eventId, tenantId },
-            select: {
-              id: true,
-              status: true,
-              version: true,
-              startsAt: true,
-            },
-          });
-          if (!current) throw new NotFoundException('Consulta não encontrada');
-          if (current.version !== dto.expectedEventVersion) {
-            throw new EventVersionConflictError(
-              dto.expectedEventVersion,
-              current.version,
-            );
-          }
-          if (current.status !== 'scheduled') {
-            throw new RescheduleConflictError(
-              'RESCHEDULE_EVENT_NOT_SCHEDULED',
-              'A consulta deixou de estar agendada.',
-            );
-          }
-
-          const advanced = await tx.event.updateMany({
-            where: {
-              id: eventId,
-              tenantId,
-              status: 'scheduled',
-              version: dto.expectedEventVersion,
-            },
-            data: { version: { increment: 1 } },
-          });
-          if (advanced.count !== 1) {
-            const latest = await tx.event.findUnique({
-              where: { id: eventId },
-              select: { version: true },
-            });
-            throw new EventVersionConflictError(
-              dto.expectedEventVersion,
-              latest?.version ?? dto.expectedEventVersion,
-            );
-          }
-
-          const reservation = await tx.event.create({
-            data: {
-              tenantId,
-              contactId: original.contactId,
-              caseId: original.caseId,
-              professionalId: original.professionalId,
-              title: original.title,
-              type: original.type,
-              startsAt: target,
-              endsAt: durationMs
-                ? new Date(target.getTime() + durationMs)
-                : null,
-              status: 'reserved',
-              reservedUntil: expiresAt,
-              metadata: {
-                purpose: 'reschedule_hold',
-                originalEventId: eventId,
-              },
-            },
-          });
-          const attempt = await tx.eventReschedule.create({
-            data: {
-              tenantId,
-              originalEventId: eventId,
-              reservationEventId: reservation.id,
-              originalEventVersion: dto.expectedEventVersion + 1,
-              reservationEventVersion: reservation.version,
-              newStartsAt: target,
-              newEndsAt: reservation.endsAt,
-              expiresAt,
-            },
-          });
-          const response: RescheduleResponse = {
-            id: attempt.id,
-            status: attempt.status,
-            eventId,
-            eventVersion: dto.expectedEventVersion + 1,
-            startsAt: targetIso,
-            endsAt: reservation.endsAt?.toISOString() ?? null,
-            reservationId: reservation.id,
-            reservationVersion: reservation.version,
-            reservedUntil: expiresAt.toISOString(),
-          };
-          await tx.eventMutation.update({
-            where: {
-              tenantId_idempotencyKey: {
-                tenantId,
-                idempotencyKey: dto.idempotencyKey,
-              },
-            },
-            data: {
-              rescheduleId: attempt.id,
-              responseSnapshot: response,
-            },
-          });
-          return response;
-        },
-        { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
-      );
-    } catch (error: unknown) {
-      return this.replayOrTranslate(
-        error,
+    const targetEnd = new Date(target.getTime() + (durationMs ?? 30 * 60_000));
+    return this.calendarAuthority.withAuthority(
+      {
         tenantId,
-        dto.idempotencyKey,
-        EventMutationOperation.RESCHEDULE_RESERVE,
-        requestHash,
-        'Este horário acabou de ser reservado por outro paciente.',
-      );
-    }
+        professionalId: original.professionalId,
+        startsAt: target,
+      },
+      async () => {
+        const available = await this.events.getAvailableSlots(
+          tenantId,
+          this.brtDate(target),
+          original.professionalId ?? undefined,
+          durationMins,
+        );
+        if (
+          !available.some(
+            (slot) => new Date(slot).getTime() === target.getTime(),
+          )
+        ) {
+          throw new RescheduleConflictError(
+            'RESCHEDULE_SLOT_UNAVAILABLE',
+            'O novo horário não está mais disponível.',
+          );
+        }
+        await this.calendarAuthority.assertIntervalAvailable({
+          tenantId,
+          professionalId: original.professionalId ?? undefined,
+          startsAt: target,
+          endsAt: targetEnd,
+        });
+
+        const expiresAt = new Date(Date.now() + this.reservationTtlMs());
+        try {
+          return await this.prisma.$transaction(
+            async (tx) => {
+              await this.calendarAuthority.lockAndAssertLocalIntervalAvailable(
+                tx,
+                {
+                  tenantId,
+                  professionalId: original.professionalId ?? undefined,
+                  startsAt: target,
+                  endsAt: targetEnd,
+                },
+              );
+              await tx.eventMutation.create({
+                data: {
+                  tenantId,
+                  eventId,
+                  idempotencyKey: dto.idempotencyKey,
+                  operation: EventMutationOperation.RESCHEDULE_RESERVE,
+                  requestHash,
+                  responseSnapshot: {},
+                },
+              });
+
+              const conversation = await tx.conversation.findFirst({
+                where: {
+                  id: dto.conversationId,
+                  tenantId,
+                  contactId: original.contactId,
+                },
+                select: { id: true },
+              });
+              if (!conversation)
+                throw new NotFoundException('Consulta não encontrada');
+
+              const current = await tx.event.findFirst({
+                where: { id: eventId, tenantId },
+                select: {
+                  id: true,
+                  status: true,
+                  version: true,
+                  startsAt: true,
+                },
+              });
+              if (!current)
+                throw new NotFoundException('Consulta não encontrada');
+              if (current.version !== dto.expectedEventVersion) {
+                throw new EventVersionConflictError(
+                  dto.expectedEventVersion,
+                  current.version,
+                );
+              }
+              if (current.status !== 'scheduled') {
+                throw new RescheduleConflictError(
+                  'RESCHEDULE_EVENT_NOT_SCHEDULED',
+                  'A consulta deixou de estar agendada.',
+                );
+              }
+
+              const advanced = await tx.event.updateMany({
+                where: {
+                  id: eventId,
+                  tenantId,
+                  status: 'scheduled',
+                  version: dto.expectedEventVersion,
+                },
+                data: { version: { increment: 1 } },
+              });
+              if (advanced.count !== 1) {
+                const latest = await tx.event.findUnique({
+                  where: { id: eventId },
+                  select: { version: true },
+                });
+                throw new EventVersionConflictError(
+                  dto.expectedEventVersion,
+                  latest?.version ?? dto.expectedEventVersion,
+                );
+              }
+
+              const reservation = await tx.event.create({
+                data: {
+                  tenantId,
+                  contactId: original.contactId,
+                  caseId: original.caseId,
+                  professionalId: original.professionalId,
+                  title: original.title,
+                  type: original.type,
+                  startsAt: target,
+                  endsAt: targetEnd,
+                  status: 'reserved',
+                  reservedUntil: expiresAt,
+                  metadata: {
+                    purpose: 'reschedule_hold',
+                    originalEventId: eventId,
+                  },
+                },
+              });
+              const attempt = await tx.eventReschedule.create({
+                data: {
+                  tenantId,
+                  originalEventId: eventId,
+                  reservationEventId: reservation.id,
+                  originalEventVersion: dto.expectedEventVersion + 1,
+                  reservationEventVersion: reservation.version,
+                  newStartsAt: target,
+                  newEndsAt: reservation.endsAt,
+                  expiresAt,
+                },
+              });
+              const response: RescheduleResponse = {
+                id: attempt.id,
+                status: attempt.status,
+                eventId,
+                eventVersion: dto.expectedEventVersion + 1,
+                startsAt: targetIso,
+                endsAt: reservation.endsAt?.toISOString() ?? null,
+                reservationId: reservation.id,
+                reservationVersion: reservation.version,
+                reservedUntil: expiresAt.toISOString(),
+              };
+              await tx.eventMutation.update({
+                where: {
+                  tenantId_idempotencyKey: {
+                    tenantId,
+                    idempotencyKey: dto.idempotencyKey,
+                  },
+                },
+                data: {
+                  rescheduleId: attempt.id,
+                  responseSnapshot: response,
+                },
+              });
+              return response;
+            },
+            { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+          );
+        } catch (error: unknown) {
+          return this.replayOrTranslate(
+            error,
+            tenantId,
+            dto.idempotencyKey,
+            EventMutationOperation.RESCHEDULE_RESERVE,
+            requestHash,
+            'Este horário acabou de ser reservado por outro paciente.',
+          );
+        }
+      },
+    );
   }
 
   async confirm(
@@ -342,12 +370,9 @@ export class EventRescheduleService {
       where: { id: rescheduleId, tenantId, originalEventId: eventId },
       include: {
         originalEvent: {
-          select: {
-            id: true,
-            contactId: true,
-            professionalId: true,
-            calendarEventId: true,
-            calendarSyncVersion: true,
+          include: {
+            contact: { select: { id: true, name: true, phone: true } },
+            professional: { select: { name: true } },
           },
         },
       },
@@ -358,6 +383,19 @@ export class EventRescheduleService {
       dto.conversationId,
       preflight.originalEvent.contactId,
     );
+    if (preflight.status === EventRescheduleStatus.CONFIRMED) {
+      return {
+        id: rescheduleId,
+        status: EventRescheduleStatus.CONFIRMED,
+        eventId,
+        eventVersion: preflight.originalEvent.version,
+        startsAt: preflight.originalEvent.startsAt.toISOString(),
+        endsAt: preflight.originalEvent.endsAt?.toISOString() ?? null,
+        reservationId: preflight.reservationEventId,
+        reservationVersion: preflight.reservationEventVersion,
+        reservedUntil: null,
+      };
+    }
     if (preflight.status !== EventRescheduleStatus.PENDING) {
       throw new RescheduleConflictError(
         'RESCHEDULE_ALREADY_SETTLED',
@@ -371,17 +409,18 @@ export class EventRescheduleService {
         'A reserva do novo horário expirou. Consulte a disponibilidade novamente.',
       );
     }
-    const mirrorRequired =
-      preflight.originalEvent.calendarEventId !== null ||
-      preflight.originalEvent.calendarSyncVersion > 0 ||
-      (await this.calendar.shouldMirrorToGoogle(
-        tenantId,
-        preflight.originalEvent.professionalId ?? undefined,
-      ));
-
     try {
-      return await this.prisma.$transaction(
-        async (tx) => {
+      return await this.calendarMutations.updateScheduledWithCommit(
+        preflight.originalEvent,
+        {
+          startsAt: preflight.newStartsAt,
+          endsAt:
+            preflight.newEndsAt ??
+            new Date(preflight.newStartsAt.getTime() + 30 * 60_000),
+          ignoreLocalEventIds: [preflight.reservationEventId],
+          rescheduleId,
+        },
+        async (tx, calendarContext) => {
           await tx.eventMutation.create({
             data: {
               tenantId,
@@ -490,11 +529,6 @@ export class EventRescheduleService {
             );
           }
 
-          const operation =
-            attempt.originalEvent.calendarEventId === null &&
-            attempt.originalEvent.calendarSyncVersion === 0
-              ? CalendarCommandOperation.CREATE
-              : CalendarCommandOperation.UPDATE;
           const moved = await tx.event.updateMany({
             where: {
               id: eventId,
@@ -503,13 +537,17 @@ export class EventRescheduleService {
               version: dto.expectedEventVersion,
             },
             data: {
-              startsAt: attempt.newStartsAt,
-              endsAt: attempt.newEndsAt,
+              startsAt: calendarContext.startsAt,
+              endsAt: calendarContext.endsAt,
               version: { increment: 1 },
-              ...(mirrorRequired
+              ...(calendarContext.connected
                 ? {
-                    calendarSyncStatus: CalendarSyncStatus.PENDING,
-                    calendarSyncVersion: { increment: 1 },
+                    calendarEventId: calendarContext.googleEventId,
+                    calendarSyncStatus: CalendarSyncStatus.SYNCED,
+                    calendarSyncVersion: calendarContext.nextCalendarVersion!,
+                    calendarSyncedVersion: calendarContext.nextCalendarVersion!,
+                    calendarLastSyncedAt: new Date(),
+                    calendarLastCheckedAt: new Date(),
                   }
                 : {}),
             },
@@ -530,24 +568,8 @@ export class EventRescheduleService {
               version: true,
               startsAt: true,
               endsAt: true,
-              calendarSyncVersion: true,
             },
           });
-          if (mirrorRequired) {
-            await tx.calendarOutboxCommand.create({
-              data: {
-                tenantId,
-                eventId,
-                operation,
-                aggregateVersion: updatedEvent.calendarSyncVersion,
-                idempotencyKey: calendarCommandKey(
-                  eventId,
-                  updatedEvent.calendarSyncVersion,
-                  operation,
-                ),
-              },
-            });
-          }
           await tx.eventReschedule.update({
             where: { id: rescheduleId },
             data: {
@@ -581,7 +603,15 @@ export class EventRescheduleService {
           });
           return response;
         },
-        { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+        {
+          findReplay: () =>
+            this.findReplay(
+              tenantId,
+              dto.idempotencyKey,
+              EventMutationOperation.RESCHEDULE_CONFIRM,
+              requestHash,
+            ),
+        },
       );
     } catch (error: unknown) {
       return this.replayOrTranslate(

@@ -25,6 +25,21 @@ export interface CalendarEvent {
     | "FAILED";
   calendarSyncVersion?: number;
   calendarSyncedVersion?: number;
+  source?: "platform" | "google_external";
+  readOnly?: boolean;
+  blocking?: boolean;
+  privateEvent?: boolean;
+  allDay?: boolean;
+  cancellationSource?: string | null;
+  cancellationReason?: string | null;
+  cancellationRecordedAt?: string | null;
+  calendarNotices?: Array<{
+    type: "MANUAL_CANCELLATION" | "MANUAL_RESCHEDULE";
+    previousStartsAt: string | null;
+    newStartsAt: string | null;
+    reasonCode: string;
+    occurredAt: string;
+  }>;
 }
 
 export interface CreateEventInput {
@@ -33,6 +48,7 @@ export interface CreateEventInput {
   startsAt: string;
   endsAt?: string;
   contactId?: string;
+  professionalId?: string;
   notes?: string;
 }
 

@@ -235,7 +235,8 @@ Intenções:
 - list_doctors: quer conhecer a lista de profissionais;
 - availability_query: quer consultar datas/horários, sem pedir execução;
 - schedule, reschedule, cancel: quer executar a ação administrativa indicada;
-- list_my_appointments: quer consultar as próprias consultas;
+- list_my_appointments: quer consultar as próprias consultas, inclusive saber
+  se uma consulta sumiu, foi movida ou cancelada manualmente;
 - confirm, decline: resposta afirmativa/negativa a uma proposta;
 - urgent: possível emergência clínica;
 - out_of_scope: assunto claramente alheio à clínica;

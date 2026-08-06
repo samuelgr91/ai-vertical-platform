@@ -16,6 +16,8 @@ export class EventRescheduleExpirationScheduler
   private readonly logger = new Logger(EventRescheduleExpirationScheduler.name);
   private timer?: NodeJS.Timeout;
   private running = false;
+  private activeTask?: Promise<number>;
+  private shuttingDown = false;
 
   constructor(
     private readonly reschedules: EventRescheduleService,
@@ -24,15 +26,17 @@ export class EventRescheduleExpirationScheduler
 
   onApplicationBootstrap(): void {
     this.timer = setInterval(
-      () => void this.runOnce(),
+      () => this.launch(),
       this.positiveConfig('RESCHEDULE_EXPIRATION_POLL_MS', 2_000),
     );
     this.timer.unref();
-    void this.runOnce();
+    this.launch();
   }
 
-  onModuleDestroy(): void {
+  async onModuleDestroy(): Promise<void> {
+    this.shuttingDown = true;
     if (this.timer) clearInterval(this.timer);
+    if (this.activeTask) await this.activeTask;
   }
 
   async runOnce(): Promise<number> {
@@ -55,5 +59,19 @@ export class EventRescheduleExpirationScheduler
   private positiveConfig(name: string, fallback: number): number {
     const value = Number(this.config.get<string>(name, String(fallback)));
     return Number.isSafeInteger(value) && value > 0 ? value : fallback;
+  }
+
+  private launch(): void {
+    if (this.shuttingDown || this.activeTask) return;
+    const task = this.runOnce();
+    this.activeTask = task;
+    void task.then(
+      () => {
+        if (this.activeTask === task) this.activeTask = undefined;
+      },
+      () => {
+        if (this.activeTask === task) this.activeTask = undefined;
+      },
+    );
   }
 }

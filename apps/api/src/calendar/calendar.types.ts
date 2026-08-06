@@ -19,3 +19,35 @@ export interface GoogleCalendarConfig {
 }
 
 export type CalendarProvider = 'internal' | 'google';
+
+export interface GoogleBusyInterval {
+  googleEventId: string;
+  startsAt: string;
+  endsAt: string;
+  platformEventId?: string;
+}
+
+export interface GoogleRemoteEventChange {
+  googleEventId: string;
+  status: string;
+  startsAt?: string;
+  endsAt?: string;
+  allDay: boolean;
+  blocking: boolean;
+  privateEvent: boolean;
+  displayTitle: string;
+  platformEventId?: string;
+  etag?: string;
+  updatedAt?: string;
+}
+
+export interface GoogleEventChangesPage {
+  items: GoogleRemoteEventChange[];
+  nextPageToken?: string;
+  nextSyncToken?: string;
+}
+
+export interface GoogleWatchRegistration {
+  resourceId: string;
+  expiresAt: Date;
+}

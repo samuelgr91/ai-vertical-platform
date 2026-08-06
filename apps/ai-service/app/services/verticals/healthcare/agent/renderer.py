@@ -225,16 +225,39 @@ def next_available(
 
 # ── My appointments ──────────────────────────────────────────────────────────
 
-def my_appointments(appointments: list[dict]) -> str:
+def my_appointments(
+    appointments: list[dict], calendar_notices: list[dict] | None = None
+) -> str:
+    notices = calendar_notices or []
+    sections: list[str] = []
+    if notices:
+        notice_lines = []
+        for ev in notices[:3]:
+            when = fmt_datetime_brt_from_iso(ev["startsAt"])
+            prof = ev.get("professionalName")
+            who = f" com {prof}" if prof else ""
+            if ev.get("type") == "MANUAL_RESCHEDULE" and ev.get("newStartsAt"):
+                new_when = fmt_datetime_brt_from_iso(ev["newStartsAt"])
+                notice_lines.append(
+                    f"• A consulta{who} de {when} foi movida manualmente na agenda do Google para {new_when}."
+                )
+            else:
+                notice_lines.append(
+                    f"• A consulta{who} de {when} foi cancelada manualmente na agenda do Google. "
+                    "O motivo não foi informado; entre em contato com a clínica para saber o motivo."
+                )
+        sections.append("Aviso importante:\n" + "\n".join(notice_lines))
     if not appointments:
-        return "Você não tem consultas futuras agendadas. Quer agendar uma? 😊"
-    lines = []
+        sections.append("Você não tem consultas futuras agendadas. Quer agendar uma? 😊")
+        return "\n\n".join(sections)
+    lines: list[str] = []
     for ev in appointments[:5]:
         when = fmt_datetime_brt_from_iso(ev["startsAt"])
         prof = ev.get("professionalName") or ev.get("professional", {}).get("name") if isinstance(ev.get("professional"), dict) else None
         with_part = f" — Consulta com {prof}" if prof else ""
         lines.append(f"• {when}{with_part}")
-    return "Suas próximas consultas:\n" + "\n".join(lines)
+    sections.append("Suas próximas consultas:\n" + "\n".join(lines))
+    return "\n\n".join(sections)
 
 
 # ── Confirmation dialogs ─────────────────────────────────────────────────────

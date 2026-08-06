@@ -64,6 +64,31 @@ function subject(options: { queueUnavailable?: boolean } = {}) {
     calendarSyncConflict: {
       count: jest.fn().mockResolvedValue(1),
     },
+    googleCalendarConnection: {
+      findMany: jest.fn().mockResolvedValue([
+        {
+          status: 'ACTIVE',
+          lastSyncedAt: new Date(),
+          watchExpiresAt: new Date(Date.now() + 60_000),
+        },
+      ]),
+    },
+    calendarMutationAttempt: {
+      groupBy: jest
+        .fn()
+        .mockResolvedValue([{ status: 'COMMITTED', _count: { _all: 3 } }]),
+      count: jest.fn().mockResolvedValue(0),
+    },
+    calendarPatientNotice: {
+      groupBy: jest
+        .fn()
+        .mockResolvedValue([
+          { type: 'MANUAL_RESCHEDULE', _count: { _all: 1 } },
+        ]),
+    },
+    googleCalendarRemoteEvent: {
+      count: jest.fn().mockResolvedValue(2),
+    },
     $queryRaw: jest
       .fn()
       .mockResolvedValue([
@@ -146,6 +171,24 @@ describe('OperationsService', () => {
       failedMessages: 2,
       ambiguousDeliveries: 1,
       calendarConflicts: 1,
+      staleGoogleConnections: 0,
+      pendingCalendarCompensations: 0,
+    });
+    expect(result.calendar.googleAuthority).toMatchObject({
+      targetLatencyMs: 30_000,
+      fallbackPollMs: 60_000,
+      connections: {
+        total: 1,
+        byStatus: { ACTIVE: 1 },
+        stale: 0,
+        activeWatchChannels: 1,
+      },
+      externalBusyBlocks: 2,
+      mutations: { total: 3, byStatus: { COMMITTED: 3 } },
+      patientNotices: {
+        total: 1,
+        byType: { MANUAL_RESCHEDULE: 1 },
+      },
     });
     expect(prisma.message.groupBy).toHaveBeenCalledWith(
       expect.objectContaining({

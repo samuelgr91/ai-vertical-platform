@@ -24,6 +24,20 @@ export interface OperationsOverview {
   calendar: {
     outbox: { total: number; byStatus: Record<string, number> };
     openConflicts: number;
+    googleAuthority: {
+      targetLatencyMs: number;
+      fallbackPollMs: number;
+      connections: {
+        total: number;
+        byStatus: Record<string, number>;
+        stale: number;
+        activeWatchChannels: number;
+        maxObservedLagMs: number | null;
+      };
+      externalBusyBlocks: number;
+      mutations: { total: number; byStatus: Record<string, number> };
+      patientNotices: { total: number; byType: Record<string, number> };
+    };
   };
   reschedules: { total: number; byStatus: Record<string, number> };
   observability: {
@@ -44,6 +58,8 @@ export interface OperationsOverview {
     ambiguousDeliveries: number;
     failedCalendarCommands: number;
     calendarConflicts: number;
+    staleGoogleConnections: number;
+    pendingCalendarCompensations: number;
     expiredPendingReschedules: number;
   };
 }
@@ -110,7 +126,24 @@ const mockOverview: OperationsOverview = {
   },
   processing: { total: 128, byStatus: { COMPLETED: 124, RETRY_SCHEDULED: 2, FAILED: 2 } },
   deliveries: { total: 126, byStatus: { SENT: 124, RETRY_SCHEDULED: 1, FAILED: 1 } },
-  calendar: { outbox: { total: 14, byStatus: { COMPLETED: 13, RETRY: 1 } }, openConflicts: 0 },
+  calendar: {
+    outbox: { total: 14, byStatus: { COMPLETED: 13, RETRY: 1 } },
+    openConflicts: 0,
+    googleAuthority: {
+      targetLatencyMs: 30_000,
+      fallbackPollMs: 60_000,
+      connections: {
+        total: 2,
+        byStatus: { ACTIVE: 2 },
+        stale: 0,
+        activeWatchChannels: 2,
+        maxObservedLagMs: 4_200,
+      },
+      externalBusyBlocks: 3,
+      mutations: { total: 8, byStatus: { COMMITTED: 8 } },
+      patientNotices: { total: 1, byType: { MANUAL_RESCHEDULE: 1 } },
+    },
+  },
   reschedules: { total: 8, byStatus: { CONFIRMED: 6, DECLINED: 1, PENDING: 1 } },
   observability: {
     total: 402,
@@ -125,6 +158,8 @@ const mockOverview: OperationsOverview = {
     ambiguousDeliveries: 0,
     failedCalendarCommands: 0,
     calendarConflicts: 0,
+    staleGoogleConnections: 0,
+    pendingCalendarCompensations: 0,
     expiredPendingReschedules: 0,
   },
 };

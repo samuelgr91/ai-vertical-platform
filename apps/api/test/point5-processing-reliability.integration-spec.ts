@@ -365,7 +365,8 @@ describe('Point 5 — durable processing reliability', () => {
 
   it('bootstraps and closes the standalone Nest worker context', async () => {
     const app = await NestFactory.createApplicationContext(AgentWorkerModule, {
-      logger: false,
+      logger: ['error'],
+      abortOnError: false,
     });
     try {
       expect(app.get(InboundMessageProcessor)).toBeDefined();

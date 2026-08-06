@@ -116,6 +116,33 @@ enum CalendarSyncStatus {
   FAILED
 }
 
+enum GoogleCalendarConnectionStatus {
+  ACTIVE
+  REQUIRES_FULL_SYNC
+  REQUIRES_RECONNECT
+  ERROR
+  DISCONNECTED
+}
+
+enum CalendarRemoteEventSource {
+  PLATFORM
+  EXTERNAL
+}
+
+enum CalendarPatientNoticeType {
+  MANUAL_CANCELLATION
+  MANUAL_RESCHEDULE
+}
+
+enum CalendarMutationAttemptStatus {
+  PREPARED
+  PROVIDER_APPLIED
+  COMMITTED
+  COMPENSATION_PENDING
+  FAILED
+  CONFLICT
+}
+
 enum CalendarCommandOperation {
   CREATE
   UPDATE
@@ -176,30 +203,35 @@ model Tenant {
   planExpiresAt DateTime?
   metadata      Json?
 
-  users                   User[]
-  roles                   Role[]
-  permissions             Permission[]
-  contacts                Contact[]
-  professionals           Professional[]
-  cases                   CaseRecord[]
-  events                  Event[]
-  documents               Document[]
-  conversations           Conversation[]
-  agents                  Agent[]
-  approvals               Approval[]
-  auditLogs               AuditLog[]
-  observabilityEvents     AgentObservabilityEvent[]
-  notifications           Notification[]
-  tenantAgents            TenantAgent[]
-  waitlistEntries         Waitlist[]
-  studentProfiles         StudentProfile[]
-  studioProjects          StudioProject[]
-  conversationAgentStates ConversationAgentState[]
-  agentStateMutations     ConversationAgentStateMutation[]
-  calendarOutboxCommands  CalendarOutboxCommand[]
-  calendarSyncConflicts   CalendarSyncConflict[]
-  eventReschedules        EventReschedule[]
-  eventMutations          EventMutation[]
+  users                      User[]
+  roles                      Role[]
+  permissions                Permission[]
+  contacts                   Contact[]
+  professionals              Professional[]
+  cases                      CaseRecord[]
+  events                     Event[]
+  documents                  Document[]
+  conversations              Conversation[]
+  agents                     Agent[]
+  approvals                  Approval[]
+  auditLogs                  AuditLog[]
+  observabilityEvents        AgentObservabilityEvent[]
+  notifications              Notification[]
+  tenantAgents               TenantAgent[]
+  waitlistEntries            Waitlist[]
+  studentProfiles            StudentProfile[]
+  studioProjects             StudioProject[]
+  conversationAgentStates    ConversationAgentState[]
+  agentStateMutations        ConversationAgentStateMutation[]
+  calendarOutboxCommands     CalendarOutboxCommand[]
+  calendarSyncConflicts      CalendarSyncConflict[]
+  eventReschedules           EventReschedule[]
+  eventMutations             EventMutation[]
+  googleCalendarConnections  GoogleCalendarConnection[]
+  googleCalendarOAuthStates  GoogleCalendarOAuthState[]
+  googleCalendarRemoteEvents GoogleCalendarRemoteEvent[]
+  calendarPatientNotices     CalendarPatientNotice[]
+  calendarMutationAttempts   CalendarMutationAttempt[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -298,14 +330,15 @@ model Contact {
   documentNumber String?
   metadata       Json?
 
-  tenant          Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  cases           CaseRecord[]
-  events          Event[]
-  documents       Document[]
-  conversations   Conversation[]
-  waitlistEntries Waitlist[]
-  studentProfile  StudentProfile?
-  studioProjects  StudioProject[]
+  tenant                 Tenant                  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  cases                  CaseRecord[]
+  events                 Event[]
+  documents              Document[]
+  conversations          Conversation[]
+  waitlistEntries        Waitlist[]
+  calendarPatientNotices CalendarPatientNotice[]
+  studentProfile         StudentProfile?
+  studioProjects         StudioProject[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -352,9 +385,13 @@ model Professional {
   // Consultation slot size (also the grid alignment for offered slots).
   slotDurationMins Int     @default(30)
 
-  tenant          Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  events          Event[]
-  waitlistEntries Waitlist[]
+  tenant                     Tenant                      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  events                     Event[]
+  waitlistEntries            Waitlist[]
+  googleCalendarConnections  GoogleCalendarConnection[]
+  googleCalendarOAuthStates  GoogleCalendarOAuthState[]
+  googleCalendarRemoteEvents GoogleCalendarRemoteEvent[]
+  calendarPatientNotices     CalendarPatientNotice[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -415,15 +452,17 @@ model Event {
   calendarLastSyncedAt  DateTime?
   calendarLastCheckedAt DateTime?
 
-  tenant                 Tenant                  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  contact                Contact?                @relation(fields: [contactId], references: [id], onDelete: SetNull)
-  caseRecord             CaseRecord?             @relation(fields: [caseId], references: [id], onDelete: SetNull)
-  professional           Professional?           @relation(fields: [professionalId], references: [id], onDelete: SetNull)
-  calendarOutboxCommands CalendarOutboxCommand[]
-  calendarSyncConflicts  CalendarSyncConflict[]
-  originalReschedules    EventReschedule[]        @relation("OriginalEventReschedules")
-  reservationReschedule  EventReschedule?         @relation("ReservationEventReschedule")
-  eventMutations         EventMutation[]
+  tenant                   Tenant                    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  contact                  Contact?                  @relation(fields: [contactId], references: [id], onDelete: SetNull)
+  caseRecord               CaseRecord?               @relation(fields: [caseId], references: [id], onDelete: SetNull)
+  professional             Professional?             @relation(fields: [professionalId], references: [id], onDelete: SetNull)
+  calendarOutboxCommands   CalendarOutboxCommand[]
+  calendarSyncConflicts    CalendarSyncConflict[]
+  originalReschedules      EventReschedule[]         @relation("OriginalEventReschedules")
+  reservationReschedule    EventReschedule?          @relation("ReservationEventReschedule")
+  eventMutations           EventMutation[]
+  calendarPatientNotices   CalendarPatientNotice[]
+  calendarMutationAttempts CalendarMutationAttempt[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -442,22 +481,23 @@ model Event {
 // Point 13: durable replacement hold. The original Event remains scheduled
 // while this row is PENDING; reservationEvent is the short-lived slot hold.
 model EventReschedule {
-  id                       String                @id @default(uuid()) @db.Uuid
-  tenantId                 String                @db.Uuid
-  originalEventId          String                @db.Uuid
-  reservationEventId       String                @unique @db.Uuid
-  status                   EventRescheduleStatus @default(PENDING)
-  originalEventVersion     Int
+  id                      String                @id @default(uuid()) @db.Uuid
+  tenantId                String                @db.Uuid
+  originalEventId         String                @db.Uuid
+  reservationEventId      String                @unique @db.Uuid
+  status                  EventRescheduleStatus @default(PENDING)
+  originalEventVersion    Int
   reservationEventVersion Int                   @default(1)
-  newStartsAt              DateTime
-  newEndsAt                DateTime?
-  expiresAt                DateTime
-  completedAt              DateTime?
+  newStartsAt             DateTime
+  newEndsAt               DateTime?
+  expiresAt               DateTime
+  completedAt             DateTime?
 
-  tenant           Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  originalEvent    Event  @relation("OriginalEventReschedules", fields: [originalEventId], references: [id], onDelete: Cascade)
-  reservationEvent Event  @relation("ReservationEventReschedule", fields: [reservationEventId], references: [id], onDelete: Cascade)
-  mutations        EventMutation[]
+  tenant                   Tenant                    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  originalEvent            Event                     @relation("OriginalEventReschedules", fields: [originalEventId], references: [id], onDelete: Cascade)
+  reservationEvent         Event                     @relation("ReservationEventReschedule", fields: [reservationEventId], references: [id], onDelete: Cascade)
+  mutations                EventMutation[]
+  calendarMutationAttempts CalendarMutationAttempt[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -546,6 +586,159 @@ model CalendarSyncConflict {
   @@index([tenantId, status, lastDetectedAt])
   @@index([eventId, status])
   @@map("calendar_sync_conflicts")
+}
+
+// Selected Google calendar and its incremental-sync/push-channel cursor.
+// OAuth credentials remain in the existing owner metadata for compatibility;
+// this row never stores access tokens, refresh tokens or patient content.
+model GoogleCalendarConnection {
+  id             String                         @id @default(uuid()) @db.Uuid
+  tenantId       String                         @db.Uuid
+  professionalId String?                        @db.Uuid
+  calendarId     String                         @db.VarChar(1024)
+  calendarName   String?                        @db.VarChar(256)
+  connectedEmail String?                        @db.VarChar(320)
+  status         GoogleCalendarConnectionStatus @default(REQUIRES_FULL_SYNC)
+
+  syncToken          String?   @db.Text
+  fullSyncRequired   Boolean   @default(true)
+  lastSyncedAt       DateTime?
+  lastNotificationAt DateTime?
+  syncRequestedAt    DateTime?
+  syncClaimedAt      DateTime?
+  syncLeaseExpiresAt DateTime?
+  syncClaimedBy      String?   @db.VarChar(100)
+  lastErrorCode      String?   @db.VarChar(64)
+
+  watchChannelId    String?   @unique @db.VarChar(128)
+  watchResourceId   String?   @db.VarChar(256)
+  watchTokenHash    String?   @db.VarChar(64)
+  watchExpiresAt    DateTime?
+  watchRegisteredAt DateTime?
+
+  tenant       Tenant                      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  professional Professional?               @relation(fields: [professionalId], references: [id], onDelete: Cascade)
+  remoteEvents GoogleCalendarRemoteEvent[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([tenantId, professionalId, calendarId], map: "google_calendar_connections_owner_calendar")
+  @@index([tenantId, professionalId])
+  @@index([status, lastSyncedAt])
+  @@index([watchExpiresAt])
+  @@map("google_calendar_connections")
+}
+
+// Short-lived, one-time OAuth correlation. Only a hash of the random browser
+// state is stored, so a database read cannot be used to forge a callback.
+model GoogleCalendarOAuthState {
+  stateHash      String    @id @db.VarChar(64)
+  tenantId       String    @db.Uuid
+  professionalId String?   @db.Uuid
+  expiresAt      DateTime
+  consumedAt     DateTime?
+
+  tenant       Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  professional Professional? @relation(fields: [professionalId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@index([expiresAt])
+  @@map("google_calendar_oauth_states")
+}
+
+// Privacy-minimised projection of provider events. PLATFORM rows map to an
+// Event; EXTERNAL rows are personal/administrative read-only busy blocks.
+model GoogleCalendarRemoteEvent {
+  id              String                    @id @default(uuid()) @db.Uuid
+  connectionId    String                    @db.Uuid
+  tenantId        String                    @db.Uuid
+  professionalId  String?                   @db.Uuid
+  googleEventId   String                    @db.VarChar(1024)
+  platformEventId String?                   @db.Uuid
+  source          CalendarRemoteEventSource
+  status          String                    @db.VarChar(32)
+  startsAt        DateTime
+  endsAt          DateTime
+  allDay          Boolean                   @default(false)
+  blocking        Boolean                   @default(true)
+  privateEvent    Boolean                   @default(false)
+  displayTitle    String                    @db.VarChar(256)
+  etag            String?                   @db.VarChar(256)
+  remoteUpdatedAt DateTime?
+  deletedAt       DateTime?
+  firstSeenAt     DateTime                  @default(now())
+  lastSeenAt      DateTime                  @default(now())
+
+  connection   GoogleCalendarConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  tenant       Tenant                   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  professional Professional?            @relation(fields: [professionalId], references: [id], onDelete: Cascade)
+
+  @@unique([connectionId, googleEventId], map: "google_remote_events_connection_event")
+  @@index([tenantId, professionalId, startsAt])
+  @@index([platformEventId])
+  @@index([source, deletedAt, startsAt])
+  @@map("google_calendar_remote_events")
+}
+
+// Deterministic patient-facing facts from authoritative manual Google
+// changes. The agent may state what happened, but must never invent why.
+model CalendarPatientNotice {
+  id                String                    @id @default(uuid()) @db.Uuid
+  tenantId          String                    @db.Uuid
+  eventId           String                    @db.Uuid
+  contactId         String?                   @db.Uuid
+  professionalId    String?                   @db.Uuid
+  type              CalendarPatientNoticeType
+  sourceFingerprint String                    @db.VarChar(64)
+  previousStartsAt  DateTime?
+  newStartsAt       DateTime?
+  reasonCode        String                    @db.VarChar(64)
+  occurredAt        DateTime
+
+  tenant       Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  event        Event         @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  contact      Contact?      @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  professional Professional? @relation(fields: [professionalId], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+
+  @@unique([tenantId, sourceFingerprint], map: "calendar_patient_notices_fingerprint")
+  @@index([tenantId, contactId, occurredAt])
+  @@index([eventId, occurredAt])
+  @@map("calendar_patient_notices")
+}
+
+// Durable recovery point around synchronous provider writes. It closes the
+// crash window between Google success and the PostgreSQL commit and preserves
+// the event reference when compensation cannot be completed immediately.
+model CalendarMutationAttempt {
+  id              String                        @id @default(uuid()) @db.Uuid
+  tenantId        String                        @db.Uuid
+  eventId         String                        @db.Uuid
+  rescheduleId    String?                       @db.Uuid
+  attemptKey      String                        @db.VarChar(200)
+  operation       CalendarCommandOperation
+  status          CalendarMutationAttemptStatus @default(PREPARED)
+  requestHash     String                        @db.VarChar(64)
+  expectedVersion Int
+  googleEventId   String                        @db.VarChar(1024)
+  lastErrorCode   String?                       @db.VarChar(64)
+  completedAt     DateTime?
+
+  tenant     Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  event      Event            @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  reschedule EventReschedule? @relation(fields: [rescheduleId], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([tenantId, attemptKey], map: "calendar_mutation_attempts_tenant_key")
+  @@index([eventId, status])
+  @@index([rescheduleId, status])
+  @@index([status, updatedAt])
+  @@map("calendar_mutation_attempts")
 }
 
 model Document {

@@ -11,6 +11,8 @@ import {
 
 const DEFAULT_RANGE_MS = 24 * 60 * 60 * 1000;
 const MAX_RANGE_MS = 90 * 24 * 60 * 60 * 1000;
+const GOOGLE_SYNC_TARGET_MS = 30_000;
+const GOOGLE_SYNC_FALLBACK_MS = 60_000;
 
 type CountRow<T extends string> = { key: T | null; count: number };
 
@@ -47,6 +49,11 @@ export class OperationsService {
       openCalendarConflicts,
       ambiguousDeliveries,
       staleReschedules,
+      googleConnections,
+      calendarMutationGroups,
+      calendarNoticeGroups,
+      externalBusyBlocks,
+      pendingCalendarCompensations,
     ] = await Promise.all([
       this.health.readiness(),
       this.queueSnapshot(),
@@ -102,6 +109,37 @@ export class OperationsService {
           expiresAt: { lt: new Date() },
         },
       }),
+      this.prisma.googleCalendarConnection.findMany({
+        where: { tenantId, status: { not: 'DISCONNECTED' } },
+        select: {
+          status: true,
+          lastSyncedAt: true,
+          watchExpiresAt: true,
+        },
+      }),
+      this.prisma.calendarMutationAttempt.groupBy({
+        by: ['status'],
+        where: { tenantId, updatedAt: whereUpdated },
+        _count: { _all: true },
+      }),
+      this.prisma.calendarPatientNotice.groupBy({
+        by: ['type'],
+        where: { tenantId, occurredAt: whereCreated },
+        _count: { _all: true },
+      }),
+      this.prisma.googleCalendarRemoteEvent.count({
+        where: {
+          tenantId,
+          source: 'EXTERNAL',
+          blocking: true,
+          deletedAt: null,
+          status: { not: 'cancelled' },
+          endsAt: { gt: new Date() },
+        },
+      }),
+      this.prisma.calendarMutationAttempt.count({
+        where: { tenantId, status: 'COMPENSATION_PENDING' },
+      }),
     ]);
 
     const processing = this.toCountMap(
@@ -134,6 +172,44 @@ export class OperationsService {
         count: row._count._all,
       })),
     );
+    const connectionStatuses = googleConnections.reduce<Record<string, number>>(
+      (counts, connection) => {
+        counts[connection.status] = (counts[connection.status] ?? 0) + 1;
+        return counts;
+      },
+      {},
+    );
+    const calendarMutations = this.toCountMap(
+      calendarMutationGroups.map((row) => ({
+        key: row.status,
+        count: row._count._all,
+      })),
+    );
+    const calendarNotices = this.toCountMap(
+      calendarNoticeGroups.map((row) => ({
+        key: row.type,
+        count: row._count._all,
+      })),
+    );
+    const nowMs = Date.now();
+    const staleGoogleConnections = googleConnections.filter(
+      (connection) =>
+        connection.status !== 'ACTIVE' ||
+        !connection.lastSyncedAt ||
+        nowMs - connection.lastSyncedAt.getTime() > GOOGLE_SYNC_FALLBACK_MS,
+    ).length;
+    const activeWatchChannels = googleConnections.filter(
+      (connection) =>
+        connection.watchExpiresAt &&
+        connection.watchExpiresAt.getTime() > nowMs,
+    ).length;
+    const syncLags = googleConnections
+      .map((connection) =>
+        connection.lastSyncedAt
+          ? Math.max(0, nowMs - connection.lastSyncedAt.getTime())
+          : null,
+      )
+      .filter((lag): lag is number => lag !== null);
     const totalOutcomes = Object.values(outcomes).reduce(
       (sum, count) => sum + count,
       0,
@@ -162,6 +238,27 @@ export class OperationsService {
           byStatus: calendarOutbox,
         },
         openConflicts: openCalendarConflicts,
+        googleAuthority: {
+          targetLatencyMs: GOOGLE_SYNC_TARGET_MS,
+          fallbackPollMs: GOOGLE_SYNC_FALLBACK_MS,
+          connections: {
+            total: googleConnections.length,
+            byStatus: connectionStatuses,
+            stale: staleGoogleConnections,
+            activeWatchChannels,
+            maxObservedLagMs:
+              syncLags.length === 0 ? null : Math.max(...syncLags),
+          },
+          externalBusyBlocks,
+          mutations: {
+            total: this.total(calendarMutations),
+            byStatus: calendarMutations,
+          },
+          patientNotices: {
+            total: this.total(calendarNotices),
+            byType: calendarNotices,
+          },
+        },
       },
       reschedules: {
         total: this.total(reschedules),
@@ -183,6 +280,8 @@ export class OperationsService {
         ambiguousDeliveries,
         failedCalendarCommands: calendarOutbox.FAILED ?? 0,
         calendarConflicts: openCalendarConflicts,
+        staleGoogleConnections,
+        pendingCalendarCompensations,
         expiredPendingReschedules: staleReschedules,
       },
     };

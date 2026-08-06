@@ -1,8 +1,14 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  NotFoundException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { safeErrorSummary } from '../common/security/safe-error';
 import { GoogleCalendarService } from './google-calendar.service';
 import { CalendarProvider, GoogleCalendarConfig } from './calendar.types';
+import { GoogleBusyInterval } from './calendar.types';
 
 /**
  * Typed provider failure consumed by the durable Calendar outbox. The domain
@@ -75,6 +81,15 @@ export class CalendarService {
   async getStatus(tenantId: string) {
     const { meta } = await this.getMeta(tenantId);
     const gc = meta.googleCalendar ?? {};
+    const connection =
+      gc.calendarId && gc.accessToken && gc.refreshToken && !gc.disconnectedAt
+        ? await this.upsertConnection({
+            tenantId,
+            calendarId: gc.calendarId,
+            calendarName: gc.calendarName,
+            connectedEmail: gc.connectedEmail,
+          })
+        : null;
     return {
       provider: meta.calendarProvider ?? 'internal',
       google: {
@@ -83,6 +98,13 @@ export class CalendarService {
         calendarName: gc.calendarName ?? null,
         connectedAt: gc.connectedAt ?? null,
         connectedEmail: gc.connectedEmail ?? null,
+        syncStatus: connection?.status ?? null,
+        lastSyncedAt: connection?.lastSyncedAt?.toISOString() ?? null,
+        watchExpiresAt: connection?.watchExpiresAt?.toISOString() ?? null,
+        syncHealthy:
+          connection?.status === 'ACTIVE' &&
+          !!connection.lastSyncedAt &&
+          Date.now() - connection.lastSyncedAt.getTime() < 2 * 60_000,
       },
     };
   }
@@ -97,7 +119,12 @@ export class CalendarService {
 
   async saveGoogleTokens(
     tenantId: string,
-    tokens: { accessToken: string; refreshToken: string; expiry: number },
+    tokens: {
+      accessToken: string;
+      refreshToken: string;
+      expiry: number;
+      email?: string;
+    },
   ): Promise<void> {
     const { meta } = await this.getMeta(tenantId);
     const existing = meta.googleCalendar ?? {};
@@ -113,8 +140,17 @@ export class CalendarService {
         refreshToken: tokens.refreshToken,
         tokenExpiry: tokens.expiry,
         connectedAt: new Date().toISOString(),
+        connectedEmail: tokens.email ?? existing.connectedEmail,
       },
     });
+    if (existing.calendarId) {
+      await this.upsertConnection({
+        tenantId,
+        calendarId: existing.calendarId,
+        calendarName: existing.calendarName,
+        connectedEmail: tokens.email ?? existing.connectedEmail,
+      });
+    }
   }
 
   async listGoogleCalendars(tenantId: string) {
@@ -161,6 +197,12 @@ export class CalendarService {
         calendarName,
       },
     });
+    await this.upsertConnection({
+      tenantId,
+      calendarId,
+      calendarName,
+      connectedEmail: meta.googleCalendar?.connectedEmail,
+    });
   }
 
   async disconnectGoogle(tenantId: string): Promise<void> {
@@ -169,6 +211,18 @@ export class CalendarService {
       ...meta,
       calendarProvider: 'internal',
       googleCalendar: {},
+    });
+    await this.prisma.googleCalendarConnection.updateMany({
+      where: { tenantId, professionalId: null },
+      data: {
+        status: 'DISCONNECTED',
+        syncToken: null,
+        fullSyncRequired: true,
+        watchChannelId: null,
+        watchResourceId: null,
+        watchTokenHash: null,
+        watchExpiresAt: null,
+      },
     });
   }
 
@@ -283,11 +337,23 @@ export class CalendarService {
         ),
       },
     });
+    if (calendarId) {
+      await this.upsertConnection({
+        tenantId: prof.tenantId,
+        professionalId,
+        calendarId,
+        calendarName,
+        connectedEmail: tokens.email ?? existing.connectedEmail,
+      });
+    }
   }
 
-  async listGoogleCalendarsForProfessional(professionalId: string) {
-    const prof = await this.prisma.professional.findUnique({
-      where: { id: professionalId },
+  async listGoogleCalendarsForProfessional(
+    tenantId: string,
+    professionalId: string,
+  ) {
+    const prof = await this.prisma.professional.findFirst({
+      where: { id: professionalId, tenantId },
     });
     const meta = (prof?.metadata ?? {}) as ProfessionalMeta;
     const gc = meta.googleCalendar;
@@ -299,12 +365,13 @@ export class CalendarService {
   }
 
   async setGoogleCalendarForProfessional(
+    tenantId: string,
     professionalId: string,
     calendarId: string,
     calendarName: string,
   ): Promise<void> {
-    const prof = await this.prisma.professional.findUnique({
-      where: { id: professionalId },
+    const prof = await this.prisma.professional.findFirst({
+      where: { id: professionalId, tenantId },
     });
     if (!prof) throw new NotFoundException('Profissional não encontrado');
     const meta = (prof.metadata ?? {}) as ProfessionalMeta;
@@ -325,15 +392,35 @@ export class CalendarService {
         ),
       },
     });
+    await this.upsertConnection({
+      tenantId,
+      professionalId,
+      calendarId,
+      calendarName,
+      connectedEmail: meta.googleCalendar?.connectedEmail,
+    });
   }
 
-  async getProfessionalCalendarStatus(professionalId: string) {
-    const prof = await this.prisma.professional.findUnique({
-      where: { id: professionalId },
+  async getProfessionalCalendarStatus(
+    tenantId: string,
+    professionalId: string,
+  ) {
+    const prof = await this.prisma.professional.findFirst({
+      where: { id: professionalId, tenantId },
     });
     const meta = (prof?.metadata ?? {}) as ProfessionalMeta;
     const gc = meta.googleCalendar ?? {};
     const disconnected = !!gc.disconnectedAt;
+    const connection =
+      gc.calendarId && gc.accessToken && gc.refreshToken && !gc.disconnectedAt
+        ? await this.upsertConnection({
+            tenantId,
+            professionalId,
+            calendarId: gc.calendarId,
+            calendarName: gc.calendarName,
+            connectedEmail: gc.connectedEmail,
+          })
+        : null;
     return {
       connected: !!(gc.accessToken && gc.refreshToken) && !disconnected,
       calendarId: gc.calendarId ?? null,
@@ -342,12 +429,22 @@ export class CalendarService {
       connectedAt: gc.connectedAt ?? null,
       disconnectedAt: gc.disconnectedAt ?? null,
       disconnectedReason: gc.disconnectedReason ?? null,
+      syncStatus: connection?.status ?? null,
+      lastSyncedAt: connection?.lastSyncedAt?.toISOString() ?? null,
+      watchExpiresAt: connection?.watchExpiresAt?.toISOString() ?? null,
+      syncHealthy:
+        connection?.status === 'ACTIVE' &&
+        !!connection.lastSyncedAt &&
+        Date.now() - connection.lastSyncedAt.getTime() < 2 * 60_000,
     };
   }
 
-  async disconnectProfessionalGoogle(professionalId: string): Promise<void> {
-    const prof = await this.prisma.professional.findUnique({
-      where: { id: professionalId },
+  async disconnectProfessionalGoogle(
+    tenantId: string,
+    professionalId: string,
+  ): Promise<void> {
+    const prof = await this.prisma.professional.findFirst({
+      where: { id: professionalId, tenantId },
     });
     if (!prof) throw new NotFoundException('Profissional não encontrado');
     const meta = (prof.metadata ?? {}) as ProfessionalMeta;
@@ -358,6 +455,18 @@ export class CalendarService {
     await this.prisma.professional.update({
       where: { id: professionalId },
       data: { metadata: JSON.parse(JSON.stringify(rest)) },
+    });
+    await this.prisma.googleCalendarConnection.updateMany({
+      where: { tenantId, professionalId },
+      data: {
+        status: 'DISCONNECTED',
+        syncToken: null,
+        fullSyncRequired: true,
+        watchChannelId: null,
+        watchResourceId: null,
+        watchTokenHash: null,
+        watchExpiresAt: null,
+      },
     });
   }
 
@@ -521,6 +630,169 @@ export class CalendarService {
     return meta.calendarProvider ?? 'internal';
   }
 
+  async getConnectionFor(tenantId: string, professionalId?: string) {
+    if (professionalId) {
+      const professional = await this.prisma.professional.findFirst({
+        where: { id: professionalId, tenantId },
+        select: { metadata: true },
+      });
+      if (!professional)
+        throw new NotFoundException('Profissional não encontrado');
+      const meta = (professional.metadata ?? {}) as ProfessionalMeta;
+      const gc = meta.googleCalendar;
+      if (
+        gc?.accessToken &&
+        gc.refreshToken &&
+        gc.calendarId &&
+        !gc.disconnectedAt
+      ) {
+        return this.upsertConnection({
+          tenantId,
+          professionalId,
+          calendarId: gc.calendarId,
+          calendarName: gc.calendarName,
+          connectedEmail: gc.connectedEmail,
+        });
+      }
+    }
+
+    const { meta } = await this.getMeta(tenantId);
+    const gc = meta.googleCalendar;
+    if (
+      meta.calendarProvider === 'google' &&
+      gc?.accessToken &&
+      gc.refreshToken &&
+      gc.calendarId &&
+      !gc.disconnectedAt
+    ) {
+      return this.upsertConnection({
+        tenantId,
+        calendarId: gc.calendarId,
+        calendarName: gc.calendarName,
+        connectedEmail: gc.connectedEmail,
+      });
+    }
+    throw new CalendarConfigurationError(
+      'Google Calendar não configurado para esta agenda',
+    );
+  }
+
+  async requestConnectionSync(connectionId: string): Promise<void> {
+    await this.prisma.googleCalendarConnection.update({
+      where: { id: connectionId },
+      data: { syncRequestedAt: new Date() },
+    });
+  }
+
+  async discoverConfiguredConnections(): Promise<number> {
+    let discovered = 0;
+    const tenants = await this.prisma.tenant.findMany({
+      select: { id: true, metadata: true },
+    });
+    for (const tenant of tenants) {
+      const meta = (tenant.metadata ?? {}) as TenantMeta;
+      const gc = meta.googleCalendar;
+      if (
+        meta.calendarProvider === 'google' &&
+        gc?.accessToken &&
+        gc.refreshToken &&
+        gc.calendarId &&
+        !gc.disconnectedAt
+      ) {
+        await this.upsertConnection({
+          tenantId: tenant.id,
+          calendarId: gc.calendarId,
+          calendarName: gc.calendarName,
+          connectedEmail: gc.connectedEmail,
+        });
+        discovered += 1;
+      }
+    }
+    const professionals = await this.prisma.professional.findMany({
+      select: { id: true, tenantId: true, metadata: true },
+    });
+    for (const professional of professionals) {
+      const meta = (professional.metadata ?? {}) as ProfessionalMeta;
+      const gc = meta.googleCalendar;
+      if (
+        gc?.accessToken &&
+        gc.refreshToken &&
+        gc.calendarId &&
+        !gc.disconnectedAt
+      ) {
+        await this.upsertConnection({
+          tenantId: professional.tenantId,
+          professionalId: professional.id,
+          calendarId: gc.calendarId,
+          calendarName: gc.calendarName,
+          connectedEmail: gc.connectedEmail,
+        });
+        discovered += 1;
+      }
+    }
+    return discovered;
+  }
+
+  private async upsertConnection(input: {
+    tenantId: string;
+    professionalId?: string;
+    calendarId: string;
+    calendarName?: string;
+    connectedEmail?: string;
+  }) {
+    const ownerWhere = {
+      tenantId: input.tenantId,
+      professionalId: input.professionalId ?? null,
+      status: { not: 'DISCONNECTED' as const },
+    };
+    const existing = await this.prisma.googleCalendarConnection.findFirst({
+      where: ownerWhere,
+    });
+    if (existing?.calendarId === input.calendarId) {
+      return this.prisma.googleCalendarConnection.update({
+        where: { id: existing.id },
+        data: {
+          calendarName: input.calendarName ?? existing.calendarName,
+          connectedEmail: input.connectedEmail ?? existing.connectedEmail,
+          ...(existing.status === 'REQUIRES_RECONNECT'
+            ? {
+                status: 'REQUIRES_FULL_SYNC',
+                fullSyncRequired: true,
+                syncRequestedAt: new Date(),
+              }
+            : {}),
+        },
+      });
+    }
+    return this.prisma.$transaction(async (tx) => {
+      if (existing) {
+        await tx.googleCalendarConnection.update({
+          where: { id: existing.id },
+          data: {
+            status: 'DISCONNECTED',
+            syncToken: null,
+            watchChannelId: null,
+            watchResourceId: null,
+            watchTokenHash: null,
+            watchExpiresAt: null,
+          },
+        });
+      }
+      return tx.googleCalendarConnection.create({
+        data: {
+          tenantId: input.tenantId,
+          professionalId: input.professionalId ?? null,
+          calendarId: input.calendarId,
+          calendarName: input.calendarName,
+          connectedEmail: input.connectedEmail,
+          status: 'REQUIRES_FULL_SYNC',
+          fullSyncRequired: true,
+          syncRequestedAt: new Date(),
+        },
+      });
+    });
+  }
+
   async professionalHasGoogleCalendar(
     professionalId: string,
     tenantId?: string,
@@ -547,8 +819,7 @@ export class CalendarService {
     date: string,
     durationMins = 30,
   ): Promise<string[]> {
-    const provider = await this.getProvider(tenantId);
-    if (provider === 'google') {
+    if (await this.shouldMirrorToGoogle(tenantId)) {
       try {
         const { accessToken, refreshToken, calendarId } =
           await this.getGoogleTokens(tenantId);
@@ -560,8 +831,16 @@ export class CalendarService {
           durationMins,
         );
       } catch (err) {
+        const status = providerStatus(err);
+        const summary = safeErrorSummary(err);
         this.logger.warn(
-          `Google Calendar slots failed, falling back to internal: ${String(err)}`,
+          `Google Calendar availability failed closed (${summary})`,
+        );
+        throw new GoogleCalendarSyncError(
+          'read',
+          `Google Calendar availability failed (${summary})`,
+          status,
+          providerRetryable(err, status),
         );
       }
     }
@@ -574,13 +853,45 @@ export class CalendarService {
     tenantId: string,
     professionalId?: string,
   ): Promise<boolean> {
-    if (
-      professionalId &&
-      (await this.professionalHasGoogleCalendar(professionalId, tenantId))
-    ) {
-      return true;
+    if (professionalId) {
+      const professional = await this.prisma.professional.findFirst({
+        where: { id: professionalId, tenantId },
+        select: { metadata: true },
+      });
+      if (!professional)
+        throw new NotFoundException('Profissional não encontrado');
+      const professionalMeta = (professional.metadata ??
+        {}) as ProfessionalMeta;
+      const professionalCalendar = professionalMeta.googleCalendar;
+      if (
+        professionalCalendar?.disconnectedAt &&
+        (professionalCalendar.accessToken ||
+          professionalCalendar.refreshToken ||
+          professionalCalendar.calendarId)
+      ) {
+        throw calendarUnavailable('PROFESSIONAL_GOOGLE_CALENDAR_DISCONNECTED');
+      }
+      if (
+        professionalCalendar?.accessToken &&
+        professionalCalendar.refreshToken &&
+        professionalCalendar.calendarId
+      ) {
+        return true;
+      }
     }
-    return (await this.getProvider(tenantId)) === 'google';
+
+    const { meta } = await this.getMeta(tenantId);
+    if (meta.calendarProvider !== 'google') return false;
+    const tenantCalendar = meta.googleCalendar;
+    if (
+      tenantCalendar?.disconnectedAt ||
+      !tenantCalendar?.accessToken ||
+      !tenantCalendar.refreshToken ||
+      !tenantCalendar.calendarId
+    ) {
+      throw calendarUnavailable('TENANT_GOOGLE_CALENDAR_UNAVAILABLE');
+    }
+    return true;
   }
 
   async createGoogleEvent(
@@ -591,6 +902,7 @@ export class CalendarService {
       durationMins?: number;
       contactName?: string;
       externalId?: string;
+      platformEventId?: string;
     },
     professionalId?: string,
   ): Promise<{ googleEventId: string; htmlLink: string }> {
@@ -681,7 +993,12 @@ export class CalendarService {
     tenantId: string,
     googleEventId: string,
     professionalId?: string,
-  ): Promise<{ startsAt: string; status: string } | null> {
+  ): Promise<{
+    startsAt: string;
+    endsAt: string;
+    status: string;
+    platformEventId?: string;
+  } | null> {
     const { accessToken, refreshToken, calendarId } =
       await this.getGoogleTokensFor(tenantId, professionalId);
     return this.google.getEvent(
@@ -692,17 +1009,41 @@ export class CalendarService {
     );
   }
 
+  async getBusyIntervalsFor(
+    tenantId: string,
+    timeMin: string,
+    timeMax: string,
+    professionalId?: string,
+  ): Promise<GoogleBusyInterval[]> {
+    try {
+      const { accessToken, refreshToken, calendarId } =
+        await this.getGoogleTokensFor(tenantId, professionalId);
+      return await this.google.getBusyIntervals(
+        accessToken,
+        refreshToken,
+        calendarId,
+        timeMin,
+        timeMax,
+      );
+    } catch (err) {
+      const status = providerStatus(err);
+      const summary = safeErrorSummary(err);
+      throw new GoogleCalendarSyncError(
+        'read',
+        `Google Calendar busy query failed (${summary})`,
+        status,
+        providerRetryable(err, status),
+      );
+    }
+  }
+
   async getAvailableSlotsFor(
     tenantId: string,
     date: string,
     durationMins = 30,
     professionalId?: string,
   ): Promise<string[]> {
-    const provider = await this.getProvider(tenantId);
-    const profHasGoogle = professionalId
-      ? await this.professionalHasGoogleCalendar(professionalId, tenantId)
-      : false;
-    if (provider === 'google' || profHasGoogle) {
+    if (await this.shouldMirrorToGoogle(tenantId, professionalId)) {
       try {
         const { accessToken, refreshToken, calendarId } =
           await this.getGoogleTokensFor(tenantId, professionalId);
@@ -727,6 +1068,14 @@ export class CalendarService {
     }
     return [];
   }
+}
+
+function calendarUnavailable(code: string): ServiceUnavailableException {
+  return new ServiceUnavailableException({
+    code,
+    message:
+      'A agenda do Google está desconectada ou incompleta. Reconecte-a antes de consultar ou alterar horários.',
+  });
 }
 
 function providerStatus(error: unknown): number | undefined {

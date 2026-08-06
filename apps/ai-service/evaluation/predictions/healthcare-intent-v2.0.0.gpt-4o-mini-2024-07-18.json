@@ -1,5 +1,5 @@
 {
-  "classifier_contract_sha256": "542e099fff016ee7a87b3c9658285bfcc72c8f2d1099b1dad9541c20673def95",
+  "classifier_contract_sha256": "f71936ff41d3ebc49ad9dffb6c09f4287106ab44d3d6814ab647f71f285b1dec",
   "classifier_model_version": "gpt-4o-mini-2024-07-18",
   "classifier_prompt_version": "healthcare-intent-v2.0.0",
   "dataset_sha256": "aaf1b4dca963d6eb8ed2f27e08a6b96c3c2e8c0feff05926b9a49e97f12f92fb",

@@ -28,10 +28,18 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stderr.reconfigure(encoding="utf-8")
 
-AI = "http://127.0.0.1:8000"
-API = "http://127.0.0.1:3000/api"
-TENANT_ID = "eecb4c0b-19da-4cb7-a91d-8e1fd82c1206"
-CONTACT_ID = "b9a6b9fd-6b7e-4cfe-8b26-2f30740eed90"
+# Defaults preserve the historical local command, while CI/release validation
+# can point the suite at an isolated migrated+seeded database. A real clinic
+# tenant may have a connected Google calendar whose legitimate busy events
+# must never be deleted or bypassed just to satisfy deterministic fixtures.
+AI = os.getenv("E2E_AI_URL", "http://127.0.0.1:8000").rstrip("/")
+API = os.getenv("E2E_API_URL", "http://127.0.0.1:3000/api").rstrip("/")
+TENANT_ID = os.getenv(
+    "E2E_TENANT_ID", "eecb4c0b-19da-4cb7-a91d-8e1fd82c1206"
+)
+CONTACT_ID = os.getenv(
+    "E2E_CONTACT_ID", "b9a6b9fd-6b7e-4cfe-8b26-2f30740eed90"
+)
 TOKEN = os.getenv(
     "INTERNAL_SERVICE_TOKEN", "dev-internal-token-change-in-production"
 )
@@ -1570,6 +1578,14 @@ async def run_ad_hoc_scenarios(client: httpx.AsyncClient) -> list[tuple[str, lis
 
 async def main() -> int:
     scenarios = build_scenarios()
+    scenario_pattern = os.getenv("E2E_SCENARIO_PATTERN")
+    if scenario_pattern:
+        matcher = re.compile(scenario_pattern)
+        scenarios = [scenario for scenario in scenarios if matcher.search(scenario.name)]
+        if not scenarios:
+            raise RuntimeError(
+                f"E2E_SCENARIO_PATTERN matched no standard scenario: {scenario_pattern}"
+            )
     report: list[tuple[str, list[str]]] = []
     async with httpx.AsyncClient() as client:
         for sc in scenarios:
@@ -1595,7 +1611,10 @@ async def main() -> int:
 
         # Ad-hoc scenarios that need mid-dialog API side-effects or DB-level
         # assertions the Scenario/Check framework can't express cleanly.
-        ad_hoc = await run_ad_hoc_scenarios(client)
+        # A targeted diagnostic run avoids spending on unrelated ad-hoc
+        # dialogs. The release gate leaves E2E_SCENARIO_PATTERN unset and still
+        # executes the canonical 45 scenarios.
+        ad_hoc = [] if scenario_pattern else await run_ad_hoc_scenarios(client)
         report.extend(ad_hoc)
 
         # Leave the DB clean for the next caller — the cancel-decline scenario

@@ -18,7 +18,7 @@ A WhatsApp-native virtual receptionist (and growing catalog of vertical agents) 
 
 - Classifies intent with a typed Pydantic output — no hallucinated tool calls.
 - Answers clinic-info questions via governed **RAG** over current, tenant-private administrative sources.
-- Books, reschedules, and cancels appointments in **PostgreSQL**, with a durable and reconciled Google Calendar mirror.
+- Books, reschedules, and cancels with **Google Calendar as the operational authority** for connected schedules and PostgreSQL as the durable domain/audit store.
 - Reserves slots with a TTL pre-reservation pattern so concurrent patients never double-book.
 - Escalates to a human attendant on urgent symptoms, jailbreak attempts, or low-confidence intent.
 
@@ -32,8 +32,9 @@ Every node in the agent graph is inspectable — no hidden context, no LLM free-
                 └──────────┬──────────┘
                            │ webhook
                 ┌──────────▼──────────┐         ┌──────────────────┐
-                │ API + NestJS worker │────────▶│  Google Calendar │
-                │  • auth (JWT)       │ outbox  │  (per-pro tokens)│
+                │ API + NestJS worker │◀───────▶│  Google Calendar │
+                │  • auth (JWT)       │ sync +  │  (per-pro tokens)│
+                │                     │ watch   │                  │
                 │  • tenants/events   │         └──────────────────┘
                 │  • Prisma + Postgres│
                 └──────────┬──────────┘
@@ -72,10 +73,12 @@ See [operational observability](docs/OBSERVABILITY.md).
 
 The authenticated **Operações** screen consumes tenant-scoped operational
 aggregates from PostgreSQL and live BullMQ/readiness data. It exposes queue
-depth, processing/delivery states, Calendar outbox, reschedules, handoffs,
+depth, processing/delivery states, Google sync health/mutations, the legacy
+Calendar outbox, reschedules, handoffs,
 incidents and a sanitized correlation timeline. The Inbox exposes durable
 attempt/delivery details and the guarded manual reprocess action; the Agenda
-shows Calendar sync versions/conflicts and offers explicit reconciliation.
+shows authoritative personal busy blocks, manual-change notices, Calendar sync
+versions/conflicts and offers explicit reconciliation.
 Mocks are opt-in (`VITE_USE_MOCKS=true`), never the regular runtime default.
 
 ## Offline classifier evaluation
@@ -254,31 +257,51 @@ generation fences delayed finalizers from the prior run.
 
 ## Calendar consistency
 
-PostgreSQL is authoritative for appointments and slot occupancy. A create,
-confirmation, update or cancellation that must be mirrored increments the
-Event's `calendarSyncVersion` and inserts one `CalendarOutboxCommand` in the
-same database transaction. The standalone worker leases commands with
-`FOR UPDATE SKIP LOCKED`; API replicas never call Google Calendar as part of
-the domain transaction.
+For a connected owner, Google Calendar is the operational source of truth for
+confirmed appointments and busy time. PostgreSQL remains the durable domain,
+audit and recovery store; Redis coordinates a per-calendar/day critical
+section. Slot offers and confirmation perform live provider reads, and active
+local pre-reservations also veto a slot until their TTL expires.
 
-Calendar writes are replay-safe. Every Event maps to a deterministic Google
-event ID, commands are ordered by aggregate version, and the worker advances
-`calendarSyncedVersion` only while it still owns the PostgreSQL lease. A crash
-before the provider call simply retries; a crash after a successful create
-finds the same owned Google event instead of creating a duplicate.
-Replaying cancellation of an already cancelled Event is a no-op; legacy
-equivalent delete generations are coalesced into one provider outcome.
-Missing/revoked Calendar configuration fails explicitly without blind retries,
-while timeouts, rate limits and provider 5xx responses remain retryable.
+Connected create, update, reschedule and cancellation are provider-first. The
+API writes Google synchronously, reads the exact event back, checks the busy
+interval again, and only then commits business success in PostgreSQL. A
+deterministic Google event ID makes create replay-safe. A durable
+`CalendarMutationAttempt` closes the Google/SQL crash window; failed local
+commits compensate the provider, and a failed compensation keeps its event
+reference for the worker rather than reporting false success. The legacy
+Calendar outbox remains only for older pending commands.
 
-Periodic reconciliation compares only fully synced, scheduled Events. Manual
-deletion or an unsafe move never silently frees a PostgreSQL slot: the Event
-becomes `CONFLICT` and a tenant-scoped `CalendarSyncConflict` keeps the
-reference for review. A manual move converges automatically only when the
-destination is free; transient provider failures leave local occupancy
-unchanged for a later pass. The relevant worker settings are:
+Google `events.watch` notifications request incremental synchronization using
+a durable `syncToken`; a 60-second poll is the fallback when push is delayed or
+not configured. A provider move updates the local appointment and creates a
+patient-facing `MANUAL_RESCHEDULE` fact. A provider deletion cancels the local
+appointment, records that the reason was not supplied, and releases any
+replacement hold. Personal or administrative Google events are projected as
+read-only busy rows in the panel; private titles are redacted to “Ocupado no
+Google”. A local collision is exposed as `CONFLICT`, but never causes the
+provider's authoritative time to be silently discarded.
+
+The 30-second target is a propagation objective for the panel and chatbot, not
+the safety boundary for booking: every booking still consults Google live.
+Google push delivery has no strict end-to-end SLA, so provider/network outages
+can exceed the target; the system fails closed instead of advertising stale
+availability. Relevant settings are:
 
 ```text
+GOOGLE_CALENDAR_WEBHOOK_URL
+GOOGLE_CALENDAR_SYNC_POLL_MS
+GOOGLE_CALENDAR_SYNC_FALLBACK_MS
+GOOGLE_CALENDAR_SYNC_LEASE_MS
+GOOGLE_CALENDAR_SYNC_BATCH_SIZE
+GOOGLE_CALENDAR_INITIAL_LOOKBACK_DAYS
+GOOGLE_CALENDAR_WATCH_POLL_MS
+GOOGLE_CALENDAR_WATCH_TTL_SECONDS
+GOOGLE_CALENDAR_WATCH_RENEW_BEFORE_MS
+GOOGLE_CALENDAR_WATCH_BATCH_SIZE
+CALENDAR_BOOKING_LOCK_TTL_MS
+CALENDAR_BOOKING_LOCK_WAIT_MS
+CALENDAR_BOOKING_LOCK_RETRY_MS
 CALENDAR_OUTBOX_POLL_MS
 CALENDAR_OUTBOX_BATCH_SIZE
 CALENDAR_OUTBOX_LEASE_MS
@@ -296,10 +319,11 @@ replacement `Event` in `reserved` state and stores an `EventReschedule`
 reference. That row, the original appointment and the replacement reservation
 all carry versions used by compare-and-set transitions.
 
-Confirmation is one PostgreSQL transaction: it releases the replacement row,
-moves the original appointment, increments both versions, settles the
-reschedule and writes the Calendar outbox command. If any step fails, the
-transaction rolls back and the original appointment remains unchanged.
+Confirmation first writes and verifies the new time in Google. One subsequent
+PostgreSQL transaction releases the replacement row, moves the original
+appointment, increments both versions, settles the reschedule and commits the
+provider attempt. If that transaction fails, Google is restored to the old
+time; if restoration also fails, the durable compensation reference remains.
 Decline and expiry cancel only the replacement hold. Failed compensation keeps
 the durable attempt/reservation reference so the worker can retry safely.
 Mutation keys are persisted in `EventMutation`, so identical retries replay the

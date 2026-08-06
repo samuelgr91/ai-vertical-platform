@@ -42,12 +42,24 @@ reaproveite o token e não force uma escrita com a versão atual.
 
 ## Calendar atrasado ou em conflito
 
-- `PENDING`/`RETRY_PENDING`: confirme worker e outbox; não edite o Google para
-  “adiantar”.
-- `FAILED`: verifique configuração/revogação e o código sanitizado.
-- `CONFLICT`: a ocupação PostgreSQL continua válida. Use a reconciliação
-  explícita na Agenda; nunca libere o slot apenas porque o evento remoto sumiu.
-- O worker usa lease e IDs determinísticos; reiniciar é seguro.
+- Agenda conectada usa o Google como fonte operacional. Não confirme
+  manualmente apenas no PostgreSQL.
+- `REQUIRES_FULL_SYNC`/`ERROR`: verifique worker, OAuth e o código sanitizado;
+  a oferta de horários falha fechada enquanto a leitura ao vivo não funciona.
+- `COMPENSATION_PENDING`: não apague a tentativa. Ela conserva o ID do evento
+  remoto para restaurar/remover a mutação; confirme o ciclo de recuperação.
+- `CONFLICT`: o horário exibido continua sendo o horário do Google. Investigue
+  o compromisso local concorrente antes de resolver o incidente.
+- Exclusão manual no Google cancela a consulta local e gera o fato
+  `GOOGLE_MANUAL_DELETE_REASON_UNKNOWN`; a equipe deve contatar o paciente se
+  ele perguntar o motivo, sem inventar uma justificativa.
+- Movimento manual gera `GOOGLE_MANUAL_MOVE`. Eventos pessoais são somente
+  leitura no painel e bloqueiam disponibilidade; títulos privados aparecem
+  como “Ocupado no Google”.
+- Objetivo de propagação: até 30 s com push; polling de segurança: 60 s. Essa
+  janela não permite double booking porque confirmação consulta o Google ao
+  vivo. Falha do provedor pode superar 60 s e deve aparecer como indisponível.
+- O worker usa lease, `syncToken` e IDs determinísticos; reiniciar é seguro.
 
 ## Reagendamento abandonado
 
